@@ -97,7 +97,8 @@ def main():
     try:
         modules = base / "modules_loaded"
         modules.mkdir(parents=True)
-        for name in ("hikka_example.py", "heroku_example.py"):
+        for name in ("hikka_example.py", "heroku_example.py",
+                     "hikka_complex.py", "heroku_complex.py"):
             shutil.copy(EXAMPLES / name, modules / name)
         extract_sidecar(base / "shim.py")
         sidecar = Sidecar(base)
@@ -107,7 +108,8 @@ def main():
                   ready.get("commands"), ready.get("errors"))
             check("modules loaded",
                   set(ready.get("modules") or [])
-                  >= {"HikkaExample", "HerokuExample"},
+                  >= {"HikkaExample", "HerokuExample",
+                      "HikkaComplex", "HerokuComplex"},
                   str(ready))
             check("no load errors", not ready.get("errors"),
                   str(ready.get("errors")))
@@ -136,6 +138,18 @@ def main():
             out = sidecar.command("dynmod")
             print("dynmod (register_module):", out)
             check("register_module command", "dyn-ok" in out, out)
+
+            out = sidecar.command("complexhikka")
+            print("complexhikka:", out)
+            check("complex hikka checks all true",
+                  "complex-hikka:" in out
+                  and "=False" not in out, out)
+
+            out = sidecar.command("complexheroku")
+            print("complexheroku:", out)
+            check("complex heroku checks all true",
+                  "complex-heroku:" in out
+                  and "=False" not in out, out)
         finally:
             sidecar.close()
     finally:

@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.17";
+pub const VERSION: &str = "2.4.18";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -7811,11 +7811,13 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
         .map(|(_, out)| out.trim().to_string())
         .unwrap_or_default();
     if head == target {
-        return flow.finish(format!(
-            "{} {} {VERSION}",
-            tg_href("5118861066981344121", "✅"),
-            tr2(lang, "Уже последняя версия", "Already the latest version")
-        ));
+        return flow.finish(already_latest_footer(lang, &ReleaseInfo {
+            tag: format!("v{VERSION}"),
+            asset_url: String::new(),
+            digest: String::new(),
+            html_url: format!(
+                "https://github.com/{UPDATE_REPO}/releases/tag/v{VERSION}"),
+        }));
     }
     flow.active("signature");
     // Signature check against the pinned mcub.pub keys (fail closed).
@@ -8219,9 +8221,11 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     }
 }
 
-/// Already-latest text, exactly:
-///   ✅ Already the latest version X
-///   ❗ Latest release: vX   (release link hidden in the tag)
+/// Already-latest footer, exactly:
+///   ✅ Already the latest version
+///   ❗ Latest release: vX.Y.Z   (release link hidden in the tag)
+/// No version after "Already..." and none in the header either:
+/// the tag on the last line is the only version shown.
 fn already_latest_footer(lang: &str, release: &ReleaseInfo) -> String {
     let url = if release.html_url.starts_with(
         "https://github.com/emilyyessheis/RCUB/releases/")
@@ -8232,13 +8236,28 @@ fn already_latest_footer(lang: &str, release: &ReleaseInfo) -> String {
             release.tag)
     };
     format!(
-        "{} {} {VERSION}\n{} {}: <a href=\"{}\">{}</a>",
+        "{} {}\n{} {}: <a href=\"{}\">{}</a>",
         tg_href("5118861066981344121", "✅"),
         tr2(lang, "Уже последняя версия", "Already the latest version"),
         tg_href("5253864872780769235", "❗"),
         tr2(lang, "Последний релиз", "Latest release"),
         esc(&url),
         esc(&release.tag),
+    )
+}
+
+/// Whole already-latest message, exactly:
+///   🔃 RCUB
+///   ✅ Already the latest version
+///   ❗ Latest release: vX.Y.Z
+/// (href premium emoji, repo/release links masked, edits are
+/// no-preview). Shared by .update (via UpdateFlow::finish with no
+/// tag set, which renders the same header) and .checkupdate.
+fn already_latest_text(lang: &str, release: &ReleaseInfo) -> String {
+    format!(
+        "{} <a href=\"https://github.com/{UPDATE_REPO}\">RCUB</a>\n{}",
+        tg_href("5253464392850221514", "🔃"),
+        already_latest_footer(lang, release),
     )
 }
 
@@ -8256,12 +8275,14 @@ fn apply_update_release(force: bool, lang: &str) -> String {
             ))
         }
     };
-    flow.tag = Some(release.tag.clone());
     flow.done("check");
     let newer = version_tuple(&release.tag) > version_tuple(VERSION);
     if !newer && !force {
+        // No flow.tag: the already-latest header is plain
+        // "🔃 RCUB", the version lives only in the footer tag.
         return flow.finish(already_latest_footer(lang, &release));
     }
+    flow.tag = Some(release.tag.clone());
     if !cfg!(target_arch = "aarch64") && !force {
         return flow.fail("download", format!(
             "{} {}", tg_href("5388785832956016892", "❌"),
@@ -8301,7 +8322,10 @@ fn check_update_release(lang: &str) -> String {
                         "An RCUB update is available; apply with update."),
                 )
             } else {
-                format!("{header}\n{}", already_latest_footer(lang, &release))
+                // Up to date: same exact already-latest text as
+                // .update (plain "🔃 RCUB" header, no version
+                // after "Already..."), not the versioned header.
+                already_latest_text(lang, &release)
             }
         }
         Err(e) => format!(
@@ -10602,27 +10626,39 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.17"), "{after}");
+            "Restart successful! Current version: v2.4.18"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.17"), "{bare}");
-        // Already-latest exact format with hidden release link.
+            "Restart successful! Current version: v2.4.18"), "{bare}");
+        // Already-latest exact format, verbatim: plain header
+        // (no version), no version after "Already...", the tag
+        // alone carries the hidden release link.
         let release = ReleaseInfo {
             tag: "v2.4.17".into(),
             asset_url: String::new(),
             digest: String::new(),
             html_url: "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17".into(),
         };
-        let latest = already_latest_footer("en", &release);
-        assert!(latest.contains("Already the latest version 2.4.17"),
-            "{latest}");
-        assert!(latest.contains(
-            "Latest release: <a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17\">v2.4.17</a>"),
-            "{latest}");
-        assert!(!latest.contains("latest release:"), "{latest}");
-        assert!(!latest.contains(">github.com"), "{latest}");
-        assert!(latest.contains("<a href=\"tg://emoji?id="), "{latest}");
+        let expected = concat!(
+            "<a href=\"tg://emoji?id=5253464392850221514\">🔃</a> ",
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB</a>\n",
+            "<a href=\"tg://emoji?id=5118861066981344121\">✅</a> ",
+            "Already the latest version\n",
+            "<a href=\"tg://emoji?id=5253864872780769235\">❗</a> ",
+            "Latest release: ",
+            "<a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17\">v2.4.17</a>",
+        );
+        // .checkupdate up-to-date text.
+        assert_eq!(already_latest_text("en", &release), expected);
+        // .update path: flow with no tag set + footer renders
+        // the identical three lines.
+        let mut latest_flow = UpdateFlow::new("en", &["check"]);
+        assert_eq!(
+            latest_flow.finish(already_latest_footer("en", &release)),
+            expected);
+        assert!(!expected.contains("RCUB v"), "{expected}");
+        assert!(!expected.contains("latest version 2"), "{expected}");
     }
 
     #[test]

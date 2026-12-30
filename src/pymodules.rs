@@ -98,7 +98,9 @@ pub struct PyButton {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PyOutput {
     /// `edit` | `edit_rich` | `reply` | `inline_form` | `rich_form` |
-    /// `inline` | `inline_temp` | `callback_answer` | `delete_form`
+    /// `inline` | `inline_temp` | `callback_answer` | `delete_form` |
+    /// `live_edit` (already executed via RPC mid-handler; final text
+    /// for pipeline/result consumers, renderers skip it)
     pub kind: String,
     pub chat_id: Option<i64>,
     pub html: String,
@@ -1522,8 +1524,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.17"
-_VERSION_TUPLE = (2, 4, 17)
+_VERSION = "2.4.18"
+_VERSION_TUPLE = (2, 4, 18)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -5761,9 +5763,15 @@ class Collector:
             return len(_STATE.pending_outputs) - 1
         if spec_kwargs.get("_sealed"):
             output["_sealed"] = True
-        if kind == "edit" and not spec_kwargs.get("new_output"):
+        if kind in ("edit", "live_edit") \
+                and not spec_kwargs.get("new_output"):
+            # Repeated edits of one message collapse in the result
+            # (final text wins for pipeline/dispatch consumers);
+            # live_edit markers are edits already executed via RPC
+            # mid-handler, recorded only for that result shape and
+            # skipped by the Rust renderers.
             for existing in self.outputs:
-                if existing["kind"] == "edit" and \
+                if existing["kind"] == kind and \
                         not existing.get("_sealed") and \
                         existing.get("message_id") == output["message_id"]:
                     existing.update(output)
@@ -6439,9 +6447,12 @@ def _raw_update_from_value(value):
 
 class Event(_TLObject):
     """Message/event object handed to handlers (= types.Message and
-    events.*.Event). edit/reply accumulate into the handler result
-    (rendered by Rust with buttons); delete/pin/forward/download
-    execute immediately via client-action RPC. Also accepts the
+    events.*.Event). edit of a real own message executes
+    immediately via client-action RPC (intermediate edits are
+    visible mid-handler, like Telethon); reply and edits that
+    cannot go live accumulate into the handler result (rendered
+    by Rust with buttons); delete/pin/forward/download execute
+    immediately via client-action RPC. Also accepts the
     Telethon TL form Message(id, peer_id, date, message, ...) /
     Message(id=..., peer_id=..., message=..., out=...)."""
 
@@ -6717,11 +6728,70 @@ class Event(_TLObject):
             kwargs["file"] = _media_payload(file, kwargs)
         return buttons, kwargs
 
+    def _can_edit_live(self, spec):
+        """True when edit() can execute on Telegram right now, the
+        way Telethon/Hikka message.edit does. Collector outputs are
+        only rendered after the handler returns and repeated edits
+        collapse into one, so an intermediate edit (Speedtest
+        strings["running"] before the long measurement) was never
+        visible. Live edit is only for a real own message on the
+        owner channel: guest/bot/incoming/synthetic messages keep
+        the collector path their renderers expect, and a pending
+        reply output (_output_index) is rewritten in place."""
+        return bool(
+            self.id and self.chat_id and self.outgoing
+            and self._output_index is None
+            and getattr(self, "channel", None) in (None, "command")
+            and not spec.get("form") and not spec.get("rich")
+            and not spec.get("keep_text")
+            and not spec.get("inline_message_id"))
+
+    async def _edit_live(self, text, buttons, spec):
+        # Same action shape as Client.edit_message; Rust renders
+        # buttons/media/premium exactly like the output path.
+        action = {
+            "kind": "edit_message", "chat_id": self.chat_id,
+            "message_id": self.id, **_msg_spec(text, spec),
+            "buttons": _normalize_buttons_with(
+                buttons, spec.get("_button_defaults")),
+            "buttons_set": buttons is not None,
+        }
+        if spec.get("file") is not None:
+            action["file"] = spec["file"]
+            action.update(spec["file"])
+        for key, value in spec.items():
+            if key not in action and not key.startswith("_") \
+                    and key not in ("buttons", "reply_markup",
+                                    "parse_mode", "entities",
+                                    "formatting_entities"):
+                action[key] = _jsonable(value)
+        await _rpc(action)
+
     async def edit(self, text="", *args, **kwargs):
         if args and not text:
             text = args[0]
         buttons, spec = self._output_kwargs(kwargs)
         spec.setdefault("message_id", self.id or None)
+        if self._can_edit_live(spec):
+            try:
+                await self._edit_live(text, buttons, spec)
+            except RPCError as e:
+                if "RCUB_NO_CLIENT" not in str(e):
+                    raise
+                # No Telegram client wired (host tests/offline):
+                # fall through to the collector output below.
+            else:
+                if not self._collector.closed:
+                    # Already on Telegram; the marker only keeps
+                    # the handler result/pipeline shape (final
+                    # text, buttons) the collapsed edit output
+                    # used to provide. Renderers skip it.
+                    self._collector.add(
+                        "live_edit", text, self.chat_id, buttons,
+                        **spec)
+                self.text = "" if text is None else str(text)
+                self.raw_text = _strip_html(self.text)
+                return self
         if self._output_index is not None:
             self._collector.replace(
                 self._output_index, text, buttons, **spec)
@@ -7286,7 +7356,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.17"})
+        url, headers={"User-Agent": "RCUB/2.4.18"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -13657,7 +13727,30 @@ async def _animate(message, frames, interval=0.5, inline=False,
             edit_kwargs.update({k: v for k, v in frame.items()
                                 if k != "text"})
             frame = frame.get("text") or ""
-        if isinstance(message, Event):
+        if isinstance(message, Event) and not isinstance(
+                message, InlineMessage):
+            # Live edit per frame (sleep below is between real
+            # edits); sealed collector frames only rendered after
+            # the handler, back-to-back, so nothing animated.
+            buttons = edit_kwargs.pop("buttons", None)
+            if buttons is None:
+                buttons = edit_kwargs.pop("reply_markup", None)
+            else:
+                edit_kwargs.pop("reply_markup", None)
+            if buttons is not None:
+                edit_kwargs["buttons"] = buttons
+            try:
+                await message.edit(str(frame), **edit_kwargs)
+            except Exception:
+                pass
+            if message.id and message._output_index is not None:
+                # Collector fallback (no client): seal the frame
+                # so the next one does not collapse into it.
+                outputs = message._collector.outputs
+                if 0 <= message._output_index < len(outputs):
+                    outputs[message._output_index]["_sealed"] = True
+                message._output_index = None
+        elif isinstance(message, Event):
             buttons = edit_kwargs.pop("buttons", None)
             if buttons is None:
                 buttons = edit_kwargs.pop("reply_markup", None)
@@ -20702,7 +20795,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.17:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.18:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -23710,6 +23803,155 @@ class TlProbe(ModuleBase):
         // Raw also sees new messages (synthesized update).
         let watched = py.watcher("rawcheck", 555, 888, false).await;
         assert_eq!(watched, vec!["rawnew True rawcheck".to_string()]);
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn utils_answer_intermediate_edit_is_live_not_collapsed() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        // Speedtest shape: answer(running), long work, answer(done).
+        // The running edit must reach Telegram (RPC) before the
+        // handler continues, not collapse into the final output.
+        let module = r#"
+from heroku import loader, utils
+
+class SpeedProbe(loader.Module):
+    strings = {"name": "SpeedProbe", "running": "RUNNING",
+               "done": "DONE"}
+
+    async def speedcmd(self, message):
+        message = await utils.answer(
+            message, self.strings("running"))
+        me = await self.client.get_me()
+        await utils.answer(
+            message,
+            self.strings("done") + ":" + str(me.username))
+
+    async def plaincmd(self, message):
+        await utils.answer(message, self.strings("running"))
+        await utils.answer(message, self.strings("done"))
+
+    async def replyeditcmd(self, message):
+        sent = await message.reply("draft")
+        await sent.edit("final-reply")
+
+    async def animatecmd(self, message):
+        await utils.animate(message, ["F1", "F2"], interval=0.01)
+"#;
+        let base = temp_base("live-edit");
+        std::fs::write(
+            base.join("modules_loaded/speedprobe.py"), module)
+            .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_handler = Arc::clone(&seen);
+        let handler: ActionHandler = Arc::new(move |action: Value| {
+            let seen = Arc::clone(&seen_handler);
+            Box::pin(async move {
+                let kind = action.get("kind")
+                    .and_then(Value::as_str).unwrap_or("").to_string();
+                // get_me proves ordering: it only reports
+                // seen-running if the RUNNING edit RPC already
+                // arrived before the handler asked.
+                let running_seen = seen.lock().unwrap().iter().any(|a| {
+                    a.get("kind").and_then(Value::as_str)
+                        == Some("edit_message")
+                        && a.get("text").and_then(Value::as_str)
+                            == Some("RUNNING")
+                });
+                seen.lock().unwrap().push(action.clone());
+                Ok(match kind.as_str() {
+                    "get_me" => json!({
+                        "id": 777, "chat_id": 777, "kind": "user",
+                        "username": if running_seen {
+                            "seen-running"
+                        } else {
+                            "not-seen"
+                        },
+                        "first_name": "Owner"}),
+                    "edit_message" => json!({
+                        "id": action.get("message_id").cloned()
+                            .unwrap_or(json!(0)),
+                        "chat_id": action.get("chat_id").cloned()
+                            .unwrap_or(json!(0)),
+                        "text": action.get("text").cloned()
+                            .unwrap_or(json!("")),
+                        "outgoing": true}),
+                    _ => json!(true),
+                })
+            })
+        });
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(), Some(handler)).await.unwrap();
+        assert!(py.load_errors().is_empty(), "{:?}", py.load_errors());
+        let outputs = py.dispatch_full(
+            "speed", "", ".speed", 555, 777, 10).await
+            .expect("speed outputs");
+        let edits: Vec<Value> = seen.lock().unwrap().iter()
+            .filter(|a| a.get("kind").and_then(Value::as_str)
+                == Some("edit_message"))
+            .cloned().collect();
+        let texts: Vec<&str> = edits.iter()
+            .map(|a| a.get("text").and_then(Value::as_str)
+                .unwrap_or(""))
+            .collect();
+        assert_eq!(texts, ["RUNNING", "DONE:seen-running"],
+                   "live edits: {edits:?}");
+        assert!(edits.iter().all(|a|
+            a.get("chat_id").and_then(Value::as_i64) == Some(555)
+            && a.get("message_id").and_then(Value::as_i64)
+                == Some(10)),
+            "edit targets: {edits:?}");
+        assert!(!outputs.iter().any(|o| o.kind == "edit"),
+                "live edits must not also render as outputs: \
+                 {outputs:?}");
+        // Result shape kept: one live_edit marker with the final
+        // text (pipeline/dispatch consumers), renderers skip it.
+        let markers: Vec<&PyOutput> = outputs.iter()
+            .filter(|o| o.kind == "live_edit").collect();
+        assert_eq!(markers.len(), 1, "markers: {outputs:?}");
+        assert!(markers[0].text.contains("DONE:seen-running"),
+                "marker: {:?}", markers[0]);
+        // Editing a not-yet-sent reply still rewrites that pending
+        // reply output instead of RPC-editing a synthetic message.
+        let outputs = py.dispatch_full(
+            "replyedit", "", ".replyedit", 555, 777, 11).await
+            .expect("replyedit outputs");
+        assert!(outputs.iter().any(|o| o.kind == "reply"
+            && o.text.contains("final-reply")),
+            "replyedit: {outputs:?}");
+        // animate frames are live edits too, in frame order.
+        let before = seen.lock().unwrap().len();
+        py.dispatch_full("animate", "", ".animate", 555, 777, 12)
+            .await.expect("animate outputs");
+        let frames: Vec<String> = seen.lock().unwrap()[before..]
+            .iter()
+            .filter(|a| a.get("kind").and_then(Value::as_str)
+                == Some("edit_message"))
+            .map(|a| a.get("text").and_then(Value::as_str)
+                .unwrap_or("").to_string())
+            .collect();
+        assert_eq!(frames, ["F1", "F2"], "animate frames");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // No client wired: edits fall back to the collector output
+        // (host tests / offline), final text still delivered.
+        let base = temp_base("live-edit-noclient");
+        std::fs::write(
+            base.join("modules_loaded/speedprobe.py"), module)
+            .unwrap();
+        let py = PyModules::start(base.to_str().unwrap())
+            .await.unwrap();
+        let outputs = py.dispatch_full(
+            "plain", "", ".plain", 555, 777, 10).await
+            .expect("plain outputs");
+        assert!(outputs.iter().any(|o| o.kind == "edit"
+            && o.text.contains("DONE")),
+            "no-client fallback: {outputs:?}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

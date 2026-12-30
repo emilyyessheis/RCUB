@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.17";
+const VERSION: &str = "2.4.18";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2749,11 +2749,11 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos()).unwrap_or(0)));
-    match reply.download_media(&temp).await {
+    match download_message_media_resilient(client, &reply, &temp).await {
         Ok(true) => {}
         other => {
             let err = match other {
-                Err(e) => e.to_string(),
+                Err(e) => e,
                 _ => "no media".into(),
             };
             let _ = std::fs::remove_file(&temp);
@@ -7517,6 +7517,498 @@ async fn finish_download(path: &PathBuf, want_bytes: bool) -> Result<Json, Strin
     }
 }
 
+// ---------------------------------------------------------------------------
+// Resilient media download (upload.getFile), replacing grammers'
+// Client::download_media / iter_download in the core.
+//
+// Root cause of «download_media: got N bytes, expected M» (fewer
+// bytes than expected): grammers 0.12 treats ANY chunk shorter
+// than the requested limit as EOF (`bytes.len() < limit` sets
+// done) and advances the offset by `limit`, not by the bytes
+// actually returned. A short non-final chunk (server/CDN-side
+// part smaller than 512 KiB) therefore truncated the file while
+// download_media still returned Ok, and our strict size check
+// then failed the whole download with no retry. Its >10 MiB
+// concurrent path additionally pre-sized the file with set_len
+// and never verified per-chunk lengths, so holes passed the size
+// check as zeros. A FileCdnRedirect panicked the process.
+//
+// Here: sequential getFile with precise=true, cdn_supported=false
+// (the master DC serves the file; a redirect despite that is a
+// bounded-retry error, never a panic or a silent truncation).
+// The offset advances by the bytes actually received, a short
+// chunk is not EOF while more is expected (or size is unknown:
+// only an empty reply ends the file), transient errors and
+// empty replies retry the SAME offset, FILE_MIGRATE switches DC
+// and AUTH_KEY_UNREGISTERED copies auth to the file DC, both
+// resuming at the same offset. If the server persistently
+// answers empty before the metadata size, the file it actually
+// has is whole-but-smaller (stale/progressive size metadata):
+// accept it instead of failing got != expected. A persistent
+// empty reply at offset 0 with a known non-zero size still fails.
+// ---------------------------------------------------------------------------
+
+const DOWNLOAD_CHUNK_BYTES: u64 = 512 * 1024;
+/// precise=true alignment for upload.getFile offset/limit.
+const DOWNLOAD_ALIGN_BYTES: u64 = 1024;
+/// A getFile part must stay inside one 1 MiB window.
+const DOWNLOAD_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Empty/no-progress replies at one offset before EOF is believed.
+const DOWNLOAD_EMPTY_REPLIES: u32 = 3;
+/// Transient-error retries at one offset.
+const DOWNLOAD_ERROR_RETRIES: u32 = 5;
+
+/// Next getFile request for `offset` bytes already written:
+/// (request_offset, limit, skip). The request offset is floored
+/// to the 1 KiB precise alignment — a short chunk may have left
+/// `offset` unaligned, so the aligned prefix is re-fetched and
+/// `skip` bytes of the reply are already on disk. The limit is
+/// 1 KiB-aligned, capped at the 1 MiB window end and, when the
+/// size is known, at the remaining bytes rounded up.
+fn download_chunk_plan(
+    offset: u64,
+    expected: Option<u64>,
+) -> Option<(i64, i32, u64)> {
+    if let Some(expected) = expected {
+        if offset >= expected {
+            return None;
+        }
+    }
+    let request_offset = offset & !(DOWNLOAD_ALIGN_BYTES - 1);
+    let skip = offset - request_offset;
+    let window_left =
+        DOWNLOAD_WINDOW_BYTES - (request_offset % DOWNLOAD_WINDOW_BYTES);
+    let mut limit = (skip + DOWNLOAD_CHUNK_BYTES).min(window_left);
+    if let Some(expected) = expected {
+        let remaining = skip + (expected - offset);
+        let remaining = remaining.div_ceil(DOWNLOAD_ALIGN_BYTES)
+            * DOWNLOAD_ALIGN_BYTES;
+        limit = limit.min(remaining);
+    }
+    // skip + chunk need not be aligned; the limit itself must be.
+    let limit = limit.div_ceil(DOWNLOAD_ALIGN_BYTES) * DOWNLOAD_ALIGN_BYTES;
+    let limit = limit.max(DOWNLOAD_ALIGN_BYTES).min(window_left);
+    Some((request_offset as i64, limit as i32, skip))
+}
+
+/// Bytes of a reply chunk to append: everything past the
+/// re-fetched aligned prefix, truncated at the known size so a
+/// reply longer than the metadata cannot overrun the file.
+fn download_accept_len(
+    offset: u64,
+    expected: Option<u64>,
+    skip: u64,
+    chunk_len: usize,
+) -> usize {
+    let available = (chunk_len as u64).saturating_sub(skip);
+    let available = match expected {
+        Some(expected) => available.min(expected.saturating_sub(offset)),
+        None => available,
+    };
+    available as usize
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadEmpty {
+    /// Ask again at the same offset: one empty reply may be a
+    /// truncated stream, not EOF.
+    Retry,
+    /// EOF confirmed: accept what is on disk, even when it is
+    /// smaller than the metadata size.
+    Accept,
+    /// Nothing at all arrived for a known non-zero file.
+    Fail,
+}
+
+fn download_empty_decision(
+    offset: u64,
+    expected: Option<u64>,
+    hint: Option<u64>,
+    empty_streak: u32,
+) -> DownloadEmpty {
+    // An empty reply is only suspicious while bytes are still
+    // owed: below the trusted size, or below the approximate
+    // size hint (photo/thumbnail metadata). At or past it, it
+    // is plain EOF and is believed at once, with no retry delay
+    // on every ordinary download.
+    let owed = expected.is_some_and(|size| offset < size)
+        || (expected.is_none()
+            && hint.is_some_and(|size| offset < size));
+    if owed && empty_streak < DOWNLOAD_EMPTY_REPLIES {
+        DownloadEmpty::Retry
+    } else if offset > 0 || expected.is_none_or(|size| size == 0) {
+        DownloadEmpty::Accept
+    } else {
+        DownloadEmpty::Fail
+    }
+}
+
+fn download_retry_delay(streak: u32) -> Duration {
+    let shift = streak.saturating_sub(1).min(4);
+    Duration::from_millis((250u64 << shift).min(4000))
+}
+
+fn download_error_is_transient(
+    error: &grammers_client::InvocationError,
+) -> bool {
+    use grammers_client::InvocationError as E;
+    match error {
+        E::Io(_) | E::Transport(_) => true,
+        E::Rpc(rpc) => {
+            rpc.code >= 500
+                || rpc.name.contains("TIMEOUT")
+                || rpc.name.contains("INTERDC")
+                || rpc.name.starts_with("NETWORK")
+        }
+        _ => false,
+    }
+}
+
+/// AUTH_KEY_UNREGISTERED on the file DC: export auth from the
+/// home DC and import it there (what grammers does internally;
+/// copy_auth_to_dc is crate-private), then resume the download.
+async fn download_copy_auth(client: &Client, dc_id: i32) -> Result<(), String> {
+    use grammers_tl_types::functions as f;
+    let exported = client
+        .invoke(&f::auth::ExportAuthorization { dc_id })
+        .await
+        .map_err(|e| format!("download_media: export auth to DC {dc_id}: {e}"))?;
+    let grammers_tl_types::enums::auth::ExportedAuthorization::Authorization(
+        exported,
+    ) = exported;
+    client
+        .invoke_in_dc(
+            dc_id,
+            &f::auth::ImportAuthorization {
+                id: exported.id,
+                bytes: exported.bytes,
+            },
+        )
+        .await
+        .map_err(|e| format!("download_media: import auth to DC {dc_id}: {e}"))?;
+    Ok(())
+}
+
+/// Download `downloadable` to `path`, resuming by offset as
+/// described above. `expected` is the trusted metadata size
+/// (documents); pass None for photos/thumbs/profile photos,
+/// whose metadata size is only approximate. Returns the number
+/// of bytes written, which may be smaller than `expected` when
+/// the server confirms EOF early.
+async fn download_media_resilient<D>(
+    client: &Client,
+    downloadable: &D,
+    path: &std::path::Path,
+    expected: Option<u64>,
+) -> Result<u64, String>
+where
+    D: grammers_client::media::Downloadable,
+{
+    use tokio::io::AsyncWriteExt as _;
+    // Embedded thumbnail bytes: no request, already whole.
+    if let Some(data) = downloadable.to_data() {
+        tokio::fs::write(path, &data)
+            .await
+            .map_err(|e| format!("download_media: write {}: {e}",
+                path.to_string_lossy()))?;
+        return Ok(data.len() as u64);
+    }
+    let Some(location) = downloadable.to_raw_input_location() else {
+        return Err("download_media: media not downloadable".into());
+    };
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| format!("download_media: create {}: {e}",
+            path.to_string_lossy()))?;
+    let hint = downloadable.size()
+        .filter(|size| *size > 0).map(|size| size as u64);
+    let mut offset: u64 = 0;
+    let mut empty_streak: u32 = 0;
+    let mut error_streak: u32 = 0;
+    let mut dc_id = downloadable.dc_id();
+    let mut auth_copied_to: Option<i32> = None;
+    let mut migrate_hops: u32 = 0;
+    loop {
+        let Some((request_offset, limit, skip)) =
+            download_chunk_plan(offset, expected)
+        else {
+            break;
+        };
+        let request = grammers_tl_types::functions::upload::GetFile {
+            precise: true,
+            cdn_supported: false,
+            location: location.clone(),
+            offset: request_offset,
+            limit,
+        };
+        let result = match dc_id {
+            Some(dc) => client.invoke_in_dc(dc, &request).await,
+            None => client.invoke(&request).await,
+        };
+        match result {
+            Ok(grammers_tl_types::enums::upload::File::File(part)) => {
+                let write_len = download_accept_len(
+                    offset, expected, skip, part.bytes.len());
+                if write_len == 0 {
+                    // Empty reply, or only the already-written
+                    // aligned prefix came back: no progress.
+                    empty_streak += 1;
+                    match download_empty_decision(
+                        offset, expected, hint, empty_streak) {
+                        DownloadEmpty::Retry => {
+                            tokio::time::sleep(
+                                download_retry_delay(empty_streak)).await;
+                            continue;
+                        }
+                        DownloadEmpty::Accept => break,
+                        DownloadEmpty::Fail => {
+                            return Err(format!(
+                                "download_media: got 0 bytes, expected {}",
+                                expected.unwrap_or(0)));
+                        }
+                    }
+                }
+                let start = skip as usize;
+                file.write_all(&part.bytes[start..start + write_len])
+                    .await
+                    .map_err(|e| format!(
+                        "download_media: write {}: {e}",
+                        path.to_string_lossy()))?;
+                // Advance by the bytes actually received, never
+                // by the requested limit; a short chunk simply
+                // means the next request resumes here.
+                offset += write_len as u64;
+                empty_streak = 0;
+                error_streak = 0;
+            }
+            Ok(grammers_tl_types::enums::upload::File::CdnRedirect(
+                redirect,
+            )) => {
+                // cdn_supported=false: the master DC must serve
+                // the file itself. Retry the same offset a few
+                // times, then fail loudly — grammers panicked
+                // here, and silently stopping would truncate.
+                error_streak += 1;
+                if error_streak > DOWNLOAD_ERROR_RETRIES {
+                    return Err(format!(
+                        "download_media: CDN redirect to DC {} despite \
+                         cdn_supported=false at offset {offset}",
+                        redirect.dc_id));
+                }
+                tokio::time::sleep(download_retry_delay(error_streak)).await;
+            }
+            Err(error) => {
+                if let grammers_client::InvocationError::Rpc(rpc) = &error {
+                    if rpc.code == 303 {
+                        if let Some(target) = rpc.value {
+                            migrate_hops += 1;
+                            if migrate_hops > DOWNLOAD_ERROR_RETRIES {
+                                return Err(format!(
+                                    "download_media: {error} \
+                                     (at offset {offset})"));
+                            }
+                            dc_id = Some(target as i32);
+                            continue;
+                        }
+                    }
+                    if rpc.name == "AUTH_KEY_UNREGISTERED" {
+                        if let Some(target) =
+                            dc_id.filter(|dc| auth_copied_to != Some(*dc))
+                        {
+                            download_copy_auth(client, target).await?;
+                            auth_copied_to = Some(target);
+                            continue;
+                        }
+                    }
+                    if rpc.name.contains("FLOOD") {
+                        if let Some(wait) =
+                            rpc.value.filter(|wait| *wait <= 30)
+                        {
+                            error_streak += 1;
+                            if error_streak <= DOWNLOAD_ERROR_RETRIES {
+                                tokio::time::sleep(
+                                    Duration::from_secs(wait as u64 + 1))
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if download_error_is_transient(&error)
+                    && error_streak < DOWNLOAD_ERROR_RETRIES
+                {
+                    error_streak += 1;
+                    tokio::time::sleep(
+                        download_retry_delay(error_streak)).await;
+                    continue;
+                }
+                return Err(match expected {
+                    Some(expected) => format!(
+                        "download_media: {error} \
+                         (got {offset} bytes, expected {expected})"),
+                    None => format!(
+                        "download_media: {error} (at offset {offset})"),
+                });
+            }
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("download_media: write {}: {e}",
+            path.to_string_lossy()))?;
+    Ok(offset)
+}
+
+/// Message-media download for callers that used
+/// Message::download_media: Ok(false) when there is no media.
+/// Only a document's size is trusted as `expected`.
+pub(crate) async fn download_message_media_resilient(
+    client: &Client,
+    msg: &Message,
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    let Some(media) = msg.media() else {
+        return Ok(false);
+    };
+    let expected = match &media {
+        grammers_client::media::Media::Document(doc) => {
+            doc.size().filter(|size| *size > 0).map(|size| size as u64)
+        }
+        grammers_client::media::Media::Sticker(sticker) => {
+            sticker.document.size()
+                .filter(|size| *size > 0).map(|size| size as u64)
+        }
+        _ => None,
+    };
+    download_media_resilient(client, &media, path, expected).await?;
+    Ok(true)
+}
+
+
+
+#[cfg(test)]
+mod download_media_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_plan_full_and_remaining() {
+        // Start of a big file: one 512 KiB precise part.
+        assert_eq!(download_chunk_plan(0, Some(5_000_000)),
+            Some((0, 512 * 1024, 0)));
+        // Tail smaller than a chunk: limit rounds up to 1 KiB.
+        assert_eq!(download_chunk_plan(1_000_000, Some(1_000_500)),
+            Some((999_424, 2048, 576)));
+        // Reached the known size: no more requests.
+        assert_eq!(download_chunk_plan(100, Some(100)), None);
+        assert_eq!(download_chunk_plan(0, Some(0)), None);
+        // Unknown size still plans a full chunk.
+        assert_eq!(download_chunk_plan(0, None),
+            Some((0, 512 * 1024, 0)));
+    }
+
+    #[test]
+    fn chunk_plan_stays_in_window_and_realigns() {
+        // 512 KiB into a 1 MiB window: only the window tail fits.
+        let (offset, limit, skip) =
+            download_chunk_plan(768 * 1024, None).unwrap();
+        assert_eq!((offset, limit, skip), (768 * 1024, 256 * 1024, 0));
+        // A short chunk left the offset unaligned: re-fetch from
+        // the 1 KiB floor and skip the prefix already on disk.
+        let (offset, limit, skip) =
+            download_chunk_plan(100_000, Some(900_000)).unwrap();
+        assert_eq!(offset, 99_328);
+        assert_eq!(skip, 672);
+        assert_eq!(limit % 1024, 0);
+        assert!(offset / (1024 * 1024)
+            == (offset + limit as i64 - 1) / (1024 * 1024));
+    }
+
+    #[test]
+    fn short_chunk_advances_by_actual_bytes_not_limit() {
+        // The grammers bug: a 128 KiB reply to a 512 KiB request
+        // was EOF. Here all of it is accepted and the next plan
+        // resumes exactly at 128 KiB, still short of expected.
+        let accepted = download_accept_len(
+            0, Some(2_000_000), 0, 128 * 1024);
+        assert_eq!(accepted, 128 * 1024);
+        assert_eq!(download_chunk_plan(accepted as u64, Some(2_000_000)),
+            Some((128 * 1024, 512 * 1024, 0)));
+        // A reply longer than the metadata is truncated to it.
+        assert_eq!(download_accept_len(90, Some(100), 0, 512), 10);
+        // Only the re-fetched aligned prefix: no progress.
+        assert_eq!(download_accept_len(100_000, None, 672, 672), 0);
+        assert_eq!(download_accept_len(100_000, None, 672, 100), 0);
+    }
+
+    #[test]
+    fn empty_reply_retries_then_accepts_smaller_whole_file() {
+        // First empty replies at the same offset are retried:
+        // a truncated stream is not EOF yet.
+        assert_eq!(download_empty_decision(500, Some(1000), None, 1),
+            DownloadEmpty::Retry);
+        assert_eq!(download_empty_decision(500, Some(1000), None, 2),
+            DownloadEmpty::Retry);
+        // Persistently empty after some bytes: the server's file
+        // is whole but smaller than the metadata — accept it
+        // instead of failing got != expected.
+        assert_eq!(download_empty_decision(500, Some(1000), None, 3),
+            DownloadEmpty::Accept);
+        assert_eq!(download_empty_decision(500, None, None, 3),
+            DownloadEmpty::Accept);
+        // Nothing at all for a known non-zero file still fails;
+        // an unknown-size empty file is a plain 0-byte result.
+        assert_eq!(download_empty_decision(0, Some(1000), None, 3),
+            DownloadEmpty::Fail);
+        assert_eq!(download_empty_decision(0, None, None, 3),
+            DownloadEmpty::Accept);
+        // Ordinary EOF at/past the size hint is believed at
+        // once; below the hint an empty reply is retried.
+        assert_eq!(download_empty_decision(1000, None, Some(1000), 1),
+            DownloadEmpty::Accept);
+        assert_eq!(download_empty_decision(500, None, Some(1000), 1),
+            DownloadEmpty::Retry);
+        assert_eq!(download_empty_decision(500, None, Some(1000), 3),
+            DownloadEmpty::Accept);
+    }
+
+    #[test]
+    fn simulated_short_chunk_server_downloads_whole_file() {
+        // Server holds 900_001 bytes (metadata claims more) and
+        // never returns more than 100_000 bytes per request,
+        // whatever the limit — the old code stopped at the first
+        // short chunk. Drive plan/accept/empty like the loop.
+        let server_len = 900_001u64;
+        let expected = Some(1_200_000u64);
+        let mut offset = 0u64;
+        let mut empty_streak = 0u32;
+        let mut requests = 0u32;
+        loop {
+            let Some((request_offset, limit, skip)) =
+                download_chunk_plan(offset, expected)
+            else { break };
+            requests += 1;
+            assert!(requests < 100, "download loop did not converge");
+            let available = server_len
+                .saturating_sub(request_offset as u64)
+                .min(limit as u64)
+                .min(100_000) as usize;
+            let accepted = download_accept_len(
+                offset, expected, skip, available);
+            if accepted == 0 {
+                empty_streak += 1;
+                match download_empty_decision(
+                    offset, expected, None, empty_streak) {
+                    DownloadEmpty::Retry => continue,
+                    DownloadEmpty::Accept => break,
+                    DownloadEmpty::Fail => panic!("unexpected Fail"),
+                }
+            }
+            offset += accepted as u64;
+            empty_streak = 0;
+        }
+        assert_eq!(offset, server_len);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Rich payloads (sidecar rich dict) -> TL InputRichMessage with files.
@@ -8234,22 +8726,16 @@ async fn execute_py_action(
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
                 api_gate("GetFile")?;
-                client.download_media(&downloadable, &path).await
-                    .map_err(err)?;
-                if action.get("thumb").is_none_or(|t| t.is_null())
-                    && kind != "photo"
+                let expected = if action.get("thumb")
+                    .is_none_or(|t| t.is_null()) && kind != "photo"
                 {
-                    if let Some(expected) = media_ref.get("size")
-                        .and_then(Json::as_i64).filter(|v| *v > 0)
-                    {
-                        let got = tokio::fs::metadata(&path).await
-                            .map(|m| m.len() as i64).unwrap_or(0);
-                        if got != expected {
-                            return Err(format!(
-                                "download_media: got {got} bytes, expected {expected} ({default_name})"));
-                        }
-                    }
-                }
+                    downloadable.size
+                        .filter(|size| *size > 0).map(|size| size as u64)
+                } else {
+                    None
+                };
+                download_media_resilient(
+                    &client, &downloadable, &path, expected).await?;
                 return finish_download(&path, want_bytes).await;
             }
             let peer_ref = peer(&action).await?;
@@ -8284,12 +8770,28 @@ async fn execute_py_action(
             let thumb = action.get("thumb").cloned().unwrap_or(Json::Null);
             let thumb_index = thumb.as_i64().map(|i| i as usize)
                 .or_else(|| thumb.as_bool().filter(|b| *b).map(|_| usize::MAX));
+            // Document size is the trusted expected size (the
+            // downloader resumes short chunks by offset and only
+            // accepts a smaller file on confirmed EOF, so a
+            // truncated stream no longer surfaces as a bare
+            // got != expected failure with no retry). Photo and
+            // thumb sizes are approximate: no expected size.
+            let expected = if thumb_index.is_none()
+                && info.get("kind").and_then(Json::as_str) != Some("photo")
+            {
+                info.get("size").and_then(Json::as_i64)
+                    .filter(|size| *size > 0).map(|size| size as u64)
+            } else {
+                None
+            };
             let downloaded = match (thumb_index, &media) {
                 (Some(index), grammers_client::media::Media::Photo(photo)) => {
                     let thumbs = photo.thumbs();
                     let size = if index == usize::MAX { thumbs.last() } else { thumbs.get(index) };
                     match size {
-                        Some(size) => client.download_media(size, &path).await.map_err(err),
+                        Some(size) => download_media_resilient(
+                            &client, size, &path,
+                            Some(size.size() as u64)).await.map(|_| ()),
                         None => Err("download_media: no such thumb".into()),
                     }
                 }
@@ -8297,31 +8799,16 @@ async fn execute_py_action(
                     let thumbs = doc.thumbs();
                     let size = if index == usize::MAX { thumbs.last() } else { thumbs.get(index) };
                     match size {
-                        Some(size) => client.download_media(size, &path).await.map_err(err),
+                        Some(size) => download_media_resilient(
+                            &client, size, &path,
+                            Some(size.size() as u64)).await.map(|_| ()),
                         None => Err("download_media: no such thumb".into()),
                     }
                 }
-                _ => client.download_media(&media, &path).await.map_err(err),
+                _ => download_media_resilient(
+                    &client, &media, &path, expected).await.map(|_| ()),
             };
             downloaded?;
-            // Document size is exact: a short/empty file here is a
-            // truncated download, not the module/backup the caller
-            // asked for. Fail honestly so the caller can retry via
-            // another route (Hotaru ld falls back to a str path).
-            if thumb_index.is_none()
-                && info.get("kind").and_then(Json::as_str) != Some("photo")
-            {
-                if let Some(expected) = info.get("size")
-                    .and_then(Json::as_i64).filter(|s| *s > 0)
-                {
-                    let got = tokio::fs::metadata(&path).await
-                        .map(|m| m.len() as i64).unwrap_or(0);
-                    if got != expected {
-                        return Err(format!(
-                            "download_media: got {got} bytes, expected {expected} ({default_name})"));
-                    }
-                }
-            }
             finish_download(&path, want_bytes).await
         }
         "download_profile_photo" => {
@@ -8340,7 +8827,7 @@ async fn execute_py_action(
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
             api_gate("GetFile")?;
-            client.download_media(&photo, &path).await.map_err(err)?;
+            download_media_resilient(&client, &photo, &path, None).await?;
             finish_download(&path, want_bytes).await
         }
         "get_profile_photos" => {
@@ -12949,9 +13436,13 @@ async fn render_py_outputs(
             "click" => {
                 handle_click_output(client, st, &o, chat_id, msg.id()).await;
             }
-            "inline" | "inline_temp" | "callback_answer" | "delete_form" => {
+            "inline" | "inline_temp" | "callback_answer" | "delete_form"
+            | "live_edit" => {
                 // Inline-query/callback outputs are rendered by their
-                // own paths, never as chat messages.
+                // own paths, never as chat messages. live_edit was
+                // already executed via RPC mid-handler; the output
+                // only carries the final text for pipeline/result
+                // consumers and must not be re-rendered.
             }
             other => eprintln!(" [py] unknown output kind {other}"),
         }
@@ -13010,7 +13501,8 @@ async fn render_py_outputs_detached(
             "click" => {
                 handle_click_output(client, st, &o, chat_id, 0).await;
             }
-            "inline" | "inline_temp" | "callback_answer" | "delete_form" => {}
+            "inline" | "inline_temp" | "callback_answer" | "delete_form"
+            | "live_edit" => {}
             other => eprintln!(
                 " [py] detached event output {other} not rendered (chat_id={chat_id})"),
         }
@@ -14178,6 +14670,63 @@ fn cfg_resolve_key_id(id: &str) -> Option<CfgKeyRef> {
     map.get(id).cloned()
 }
 
+/// Saved cfg key-view form messages (config.py InlineMessageManager
+/// `msg_manager.save_event(key_id, event)`): key-view screen data
+/// (`cfg_view_<idx>` / `cfg_mview_<midx>_<kidx>`, the same string a
+/// fcfg confirm carries as back_data) -> inline_message_id of the
+/// form showing that key. Without this, a switch-inline fcfg set
+/// edited only the confirm article it arrived on and the cfg form
+/// kept showing the old value until the user re-entered the key.
+static CFG_FORM_MESSAGES: std::sync::Mutex<
+    Option<HashMap<String, Vec<String>>>,
+> = std::sync::Mutex::new(None);
+
+fn cfg_remember_form_message(screen_data: &str, inline_id: &str) {
+    // Reveal is the same key view/message as cfg_view_<idx>.
+    let screen_data = match screen_data.strip_prefix("cfg_reveal_") {
+        Some(idx) => format!("cfg_view_{idx}"),
+        None => screen_data.to_string(),
+    };
+    if !(screen_data.starts_with("cfg_view_")
+        || screen_data.starts_with("cfg_mview_"))
+    {
+        return;
+    }
+    let mut guard = CFG_FORM_MESSAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 1024 {
+        map.clear();
+    }
+    // Several messages can show the same key view (the original
+    // form plus a chosen fcfg article turned into the form); all
+    // of them are redrawn on the next set, newest last, capped.
+    let ids = map.entry(screen_data).or_default();
+    ids.retain(|id| id != inline_id);
+    ids.push(inline_id.to_string());
+    if ids.len() > 4 {
+        ids.remove(0);
+    }
+}
+
+fn cfg_saved_form_messages(screen_data: &str) -> Vec<String> {
+    CFG_FORM_MESSAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(screen_data).cloned())
+        .unwrap_or_default()
+}
+
+fn cfg_forget_form_message(screen_data: &str) {
+    if let Some(map) = CFG_FORM_MESSAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        map.remove(screen_data);
+    }
+}
+
 fn cfg_truncate(text: &str, max: usize) -> String {
     if text.chars().count() > max {
         format!("{}...", text.chars().take(max - 3).collect::<String>())
@@ -14645,6 +15194,9 @@ async fn cfg_form_cmd(
             if let Ok(Ok(inline_id)) =
                 tokio::time::timeout(Duration::from_secs(5), rx).await
             {
+                // msg_manager.save_event: a later fcfg set edits
+                // THIS form message with the live value.
+                cfg_remember_form_message(&screen_data, &inline_id);
                 rich_edit_inline(st, &inline_id, &text, &kb).await;
             }
         }
@@ -16085,7 +16637,7 @@ async fn addalias_cmd_main(
 }
 
 async fn iloadalias_cmd_main(
-    _client: &Client,
+    client: &Client,
     msg: &Message,
     _st: &Arc<State>,
     args: &str,
@@ -16094,7 +16646,8 @@ async fn iloadalias_cmd_main(
     // Reply file/text first (settings.py), else URL/raw JSON in system.
     if let Ok(Some(reply)) = msg.get_reply().await {
         let dest = std::env::temp_dir().join("rcub_aliases_import.json");
-        if reply.download_media(&dest).await.is_ok() {
+        if download_message_media_resilient(client, &reply, &dest)
+            .await.is_ok_and(|downloaded| downloaded) {
             if let Ok(text) = std::fs::read_to_string(&dest) {
                 let out = system::import_aliases_json(&text, lang);
                 let _ = std::fs::remove_file(&dest);
@@ -17758,6 +18311,32 @@ async fn handle_new_callback(
                 }
             }
         };
+        // msg_manager.save_event equivalent: remember which inline
+        // message shows each key view, so a switch-inline fcfg set
+        // can redraw that same form from the live config at once
+        // instead of leaving the old value until re-entry. Bool /
+        // reset callbacks re-render the key view on the same
+        // message, so they refresh the mapping too.
+        if let Some(inline_id) = &cb.inline_message_id {
+            let screen_data = if data.starts_with("cfg_view_")
+                || data.starts_with("cfg_mview_")
+                || data.starts_with("cfg_reveal_")
+            {
+                Some(data.to_string())
+            } else if let Some(idx) = data.strip_prefix("cfg_bool_") {
+                Some(format!("cfg_view_{idx}"))
+            } else if let Some(rest) = data
+                .strip_prefix("cfg_mbool_")
+                .or_else(|| data.strip_prefix("cfg_mreset_"))
+            {
+                Some(format!("cfg_mview_{rest}"))
+            } else {
+                None
+            };
+            if let Some(screen_data) = screen_data {
+                cfg_remember_form_message(&screen_data, inline_id);
+            }
+        }
         if data == "cfg_close" {
             close_form(st, cb);
             if let (Some(chat_id), Some(message_id)) = (cb.chat_id, cb.message_id) {
@@ -17862,6 +18441,7 @@ async fn handle_new_callback(
                 }
                 write_config_value(&cfg);
                 reload_cfg(st).await;
+                cfg_forget_form_message(&format!("cfg_view_{idx}"));
             }
             if let Some((text, kb, rich)) =
                 cfg_screen(&format!("cfg_kernel_{}", idx / 16), prefix, lang)
@@ -18644,6 +19224,51 @@ fn fcfg_apply_confirm(confirm: &FcfgConfirm, lang: &str) -> (String, inline::Inl
     (text, kb)
 }
 
+/// The cfg form for a just-applied fcfg confirm, rendered AFTER the
+/// write: cfg_screen re-reads config.json (kernel keys, module
+/// stored values over schema defaults -- the live config, like
+/// config.py update_live_config_schema + show_*_key_view), so the
+/// form shows the new value immediately instead of after the user
+/// presses 🔙 / re-enters the key. None only when the back screen
+/// no longer resolves (indices shifted), caller then keeps the
+/// Was/Now text with its 🔙 button.
+fn fcfg_refreshed_form(
+    confirm: &FcfgConfirm,
+    prefix: &str,
+    lang: &str,
+) -> Option<(String, inline::InlineKeyboard, bool)> {
+    cfg_screen(&confirm.back_data, prefix, lang)
+}
+
+/// Edit one inline message to a cfg screen, rich-aware exactly
+/// like the cfg callback edit (rich key views via MTProto, plain
+/// Bot API fallback with the rich HTML flattened).
+async fn cfg_edit_inline_message(
+    bot: &inline::BotApiClient,
+    st: &Arc<State>,
+    inline_id: &str,
+    text: &str,
+    kb: &inline::InlineKeyboard,
+    rich: bool,
+) {
+    if rich && rich_edit_inline_kb(st, inline_id, text, kb).await {
+        return;
+    }
+    let plain = if rich {
+        inline::parse_rich_form(text).text_html
+    } else {
+        text.to_string()
+    };
+    let _ = bot
+        .edit_message_text(
+            &inline::EditTarget::InlineMessage(inline_id.to_string()),
+            &plain,
+            Some("HTML"),
+            Some(kb),
+        )
+        .await;
+}
+
 /// Switch-inline system heads: config writes (fcfg), terminal stdin,
 /// module catalog/install, language install. Privileged
 /// (owner/sudo/admin) ONLY -- a narrow inline grant (`inline:*`,
@@ -18767,11 +19392,45 @@ async fn handle_switch_chosen(
         if let Some(confirm) = fcfg_take_confirm(head) {
             let (text, kb) = fcfg_apply_confirm(&confirm, lang);
             reload_cfg(st).await;
-            if let Some(id) = &chosen.inline_message_id {
-                let _ = bot.edit_message_text(
-                    &inline::EditTarget::InlineMessage(id.clone()),
-                    &text, Some("HTML"), Some(&kb),
-                ).await;
+            // Redraw the form from the live config right away:
+            // the chosen message becomes the key view with the
+            // new value (no 🔙 re-entry), and the saved cfg form
+            // message the Edit button came from -- a different
+            // message, tracked like config.py msg_manager -- is
+            // edited to the same fresh screen, so neither keeps
+            // showing the old value.
+            match fcfg_refreshed_form(&confirm, prefix, lang) {
+                Some((form_text, form_kb, rich)) => {
+                    // Read the saved form messages BEFORE
+                    // remembering the chosen one, or it would
+                    // shadow the original form in the map.
+                    let saved_ids =
+                        cfg_saved_form_messages(&confirm.back_data);
+                    if let Some(id) = &chosen.inline_message_id {
+                        cfg_edit_inline_message(
+                            bot, st, id, &form_text, &form_kb, rich,
+                        ).await;
+                        cfg_remember_form_message(&confirm.back_data, id);
+                    }
+                    for saved_id in &saved_ids {
+                        if Some(saved_id)
+                            != chosen.inline_message_id.as_ref()
+                        {
+                            cfg_edit_inline_message(
+                                bot, st, saved_id, &form_text, &form_kb,
+                                rich,
+                            ).await;
+                        }
+                    }
+                }
+                None => {
+                    if let Some(id) = &chosen.inline_message_id {
+                        let _ = bot.edit_message_text(
+                            &inline::EditTarget::InlineMessage(id.clone()),
+                            &text, Some("HTML"), Some(&kb),
+                        ).await;
+                    }
+                }
             }
             return true;
         }
@@ -20438,6 +21097,65 @@ mod integrator_tests {
         cfg.api_hash = "realhash".into();
         cfg.phone = Some("+70000000000".into());
         assert!(!config_is_placeholder(&cfg));
+    }
+
+    #[test]
+    fn fcfg_set_redraws_form_from_live_config() {
+        // Temp config via RCUB_CONFIG (restored after): kernel key
+        // aaa_key sorts first, so its key view is cfg_view_0.
+        let dir = std::env::temp_dir().join(format!(
+            "rcub-cfg-live-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"aaa_key":"old_value","zzz":1}"#).unwrap();
+        let prev = std::env::var("RCUB_CONFIG").ok();
+        std::env::set_var("RCUB_CONFIG", &path);
+
+        let confirm = FcfgConfirm {
+            action: "set".into(),
+            module: None,
+            key: "aaa_key".into(),
+            value: json!("new_value"),
+            subkey: None,
+            index: None,
+            back_data: "cfg_view_0".into(),
+        };
+        // Before the set the form shows the old value...
+        let (before, _, rich) =
+            fcfg_refreshed_form(&confirm, ".", "en").expect("key view");
+        assert!(before.contains("old_value"), "{before}");
+        assert!(rich);
+        // ...the write lands in the live config...
+        let _ = fcfg_apply_confirm(&confirm, "en");
+        assert_eq!(fcfg_current_value(None, "aaa_key"),
+            Some(json!("new_value")));
+        // ...and the form re-rendered after the set (what the
+        // chosen handler edits into the same messages) already
+        // shows the new value, no re-entry needed.
+        let (after, kb, _) =
+            fcfg_refreshed_form(&confirm, ".", "en").expect("key view");
+        assert!(after.contains("new_value"), "{after}");
+        assert!(!after.contains("old_value"), "{after}");
+        assert!(!kb.rows.is_empty());
+
+        // Saved form messages: original form + chosen article
+        // both tracked for the same key view, reveal aliases to
+        // cfg_view, non-key screens are not tracked.
+        cfg_forget_form_message("cfg_view_0");
+        cfg_remember_form_message("cfg_view_0", "form-inline-1");
+        cfg_remember_form_message("cfg_reveal_0", "chosen-inline-2");
+        cfg_remember_form_message("cfg_menu", "menu-inline");
+        assert_eq!(cfg_saved_form_messages("cfg_view_0"),
+            vec!["form-inline-1".to_string(),
+                 "chosen-inline-2".to_string()]);
+        assert!(cfg_saved_form_messages("cfg_menu").is_empty());
+        cfg_forget_form_message("cfg_view_0");
+
+        match prev {
+            Some(v) => std::env::set_var("RCUB_CONFIG", v),
+            None => std::env::remove_var("RCUB_CONFIG"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

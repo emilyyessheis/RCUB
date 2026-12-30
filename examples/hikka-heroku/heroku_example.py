@@ -72,7 +72,8 @@ class HerokuExample(loader.Module):
             == "HerokuExample",
             "dyn": dyn is not None
             and self.lookup("dynexample") is dyn,
-            "types": bool(HerokuReplyMarkup([[1]]))
+            "types": isinstance([[{"text": "x"}]],
+                                HerokuReplyMarkup)
             and SafeClientProxy(self.client) is not None,
             "owner_flag": bool(loader.OWNER),
             "utils": utils.get_args_raw(message) == ""

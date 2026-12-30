@@ -3589,7 +3589,8 @@ async fn handle_telegram(req: &Request, state: &Arc<WebState>, rest: &str) -> Re
                 base.push_str(ext);
             }
             let path = Path::new(&out_dir).join(&base);
-            match msg.download_media(&path).await {
+            match crate::download_message_media_resilient(
+                &client, &msg, &path).await {
                 Ok(true) => Response::success(json!({
                     "success": true,
                     "path": path.to_string_lossy(),
