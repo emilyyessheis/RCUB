@@ -178,6 +178,7 @@ pub struct PyModuleMeta {
     pub description: String,
     pub banner: String,
     pub framework: String,
+    pub style: String,
 }
 
 pub struct PyModules {
@@ -833,6 +834,7 @@ impl PyModules {
                         description: get("description"),
                         banner: get("banner"),
                         framework: get("framework"),
+                        style: get("style"),
                     })
                 }).collect())
                 .unwrap_or_default();
@@ -1519,8 +1521,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.11"
-_VERSION_TUPLE = (2, 4, 11)
+_VERSION = "2.4.12"
+_VERSION_TUPLE = (2, 4, 12)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -6617,9 +6619,13 @@ class InlineMessage(Event):
         self._message = None
 
     async def click(self, *args, **kwargs):
-        raise AttributeError(
-            "'%s' object has no clickable message"
-            % type(self).__name__)
+        self._collector.action(
+            "click", chat_id=self.chat_id, message_id=self.id,
+            inline_message_id=self.inline_message_id,
+            index=args[0] if args else kwargs.get("index"),
+            text=kwargs.get("text"), data=_jsonable(kwargs.get("data")),
+            buttons=_normalize_buttons(getattr(self, "buttons", None) or []))
+        return None
 
     @classmethod
     def from_event(cls, event, kernel=None):
@@ -6955,7 +6961,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.11"})
+        url, headers={"User-Agent": "RCUB/2.4.12"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -18256,7 +18262,18 @@ def _meta_payload(commands, event_types, errors):
             "description": str(_desc),
             "banner": _banner,
             "framework": str(getattr(_i, "_rcub_framework", "")
-                             or "mcub")})
+                             or "mcub"),
+            "style": ("library" if isinstance(_i, Library) else
+                      "class" if isinstance(_i, ModuleBase) else
+                      str(getattr(_i, "_rcub_style", "") or ""))})
+    for _stem, _style in list(getattr(
+            _STATE, "functional_styles", {}).items()):
+        if not any(m["stem"].lower() == _stem.lower()
+                   for m in module_meta):
+            module_meta.append({
+                "name": _stem, "stem": _stem, "author": "",
+                "version": "", "description": "", "banner": "",
+                "framework": "mcub", "style": _style})
     _hotaru = getattr(_STATE, "hotaru_compat", None)
     for _mid, _entry in list(
             getattr(_hotaru, "_modules", {}).items() if _hotaru else []):
@@ -18668,6 +18685,17 @@ async def _load_all():
             if not instances:
                 _reg = vars(module).get("register")
                 if callable(_reg):
+                    try:
+                        _rp = list(inspect.signature(
+                            _reg).parameters.values())
+                        _style = ("kernel" if _rp and
+                                  _rp[0].name == "kernel"
+                                  else "client_old")
+                    except Exception:
+                        _style = "kernel"
+                    if not hasattr(_STATE, "functional_styles"):
+                        _STATE.functional_styles = {}
+                    _STATE.functional_styles[stem] = _style
                     try:
                         await _maybe_await(_call_with_arity(
                             _reg, vars(module).get("kernel") or _KERNEL))
@@ -20116,7 +20144,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.11:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.12:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(

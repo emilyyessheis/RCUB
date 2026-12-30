@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.11";
+const VERSION: &str = "2.4.12";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -11399,6 +11399,74 @@ fn form_session_from_output(
     session
 }
 
+
+async fn handle_click_output(
+    client: &Client, st: &Arc<State>, o: &pymodules::PyOutput,
+    fallback_chat: i64, fallback_msg: i32,
+) {
+    let extra = &o.extra;
+    let mut data: Option<Vec<u8>> = match extra.get("data") {
+        Some(Json::String(s)) if !s.is_empty() => Some(s.as_bytes().to_vec()),
+        Some(Json::Array(a)) => Some(a.iter()
+            .filter_map(|v| v.as_u64().map(|n| n as u8)).collect()),
+        _ => None,
+    };
+    if data.is_none() {
+        // Resolve index/text against buttons carried on the object.
+        let index = extra.get("index").and_then(Json::as_u64)
+            .map(|n| n as usize);
+        let text = extra.get("text").and_then(Json::as_str);
+        let flat: Vec<&pymodules::PyButton> =
+            o.buttons.iter().flatten().collect();
+        let chosen = index.and_then(|i| flat.get(i).copied())
+            .or_else(|| text.and_then(|want| flat.iter().copied()
+                .find(|b| b.text == want)))
+            .or_else(|| flat.first().copied());
+        if let Some(b) = chosen {
+            if let Some(d) = &b.data {
+                if !d.is_empty() {
+                    data = Some(d.as_bytes().to_vec());
+                }
+            }
+        }
+    }
+    let Some(data) = data else {
+        eprintln!(" [py] click: no callback data to press");
+        return;
+    };
+    let inline_id = extra.get("inline_message_id")
+        .and_then(Json::as_str).filter(|s| !s.is_empty());
+    let (chat_id, msg_id) = if let Some(parsed) =
+        inline_id.and_then(inline::InlineMessageId::parse)
+    {
+        (parsed.peer_id.or(parsed.owner_id).unwrap_or(fallback_chat),
+         parsed.id as i32)
+    } else {
+        (o.chat_id.unwrap_or(fallback_chat),
+         o.message_id.map(|i| i as i32).unwrap_or(fallback_msg))
+    };
+    if chat_id == 0 || msg_id == 0 {
+        eprintln!(" [py] click: no peer/message");
+        return;
+    }
+    match resolve_peer_ref(client, &st.ctx.session,
+        &json!({"chat_id": chat_id})).await
+    {
+        Ok(peer_ref) => {
+            let peer: grammers_tl_types::enums::InputPeer = peer_ref.into();
+            if let Err(e) = client.invoke(
+                &grammers_tl_types::functions::messages::GetBotCallbackAnswer {
+                    game: false, peer, msg_id,
+                    data: Some(data), password: None,
+                }).await
+            {
+                eprintln!(" [py] click failed: {e}");
+            }
+        }
+        Err(e) => eprintln!(" [py] click peer: {e}"),
+    }
+}
+
 async fn render_py_outputs(
     client: &Client,
     msg: &Message,
@@ -11498,6 +11566,9 @@ async fn render_py_outputs(
                 let reply = reply_spec_from(&o.extra);
                 send_form(client, st, o.chat_id.unwrap_or(chat_id), session, reply, o.silent, auto_send).await;
             }
+            "click" => {
+                handle_click_output(client, st, &o, chat_id, msg.id()).await;
+            }
             "inline" | "inline_temp" | "callback_answer" | "delete_form" => {
                 // Inline-query/callback outputs are rendered by their
                 // own paths, never as chat messages.
@@ -11555,6 +11626,9 @@ async fn render_py_outputs_detached(
                 let session = form_session_from_output(&o, st, rich);
                 let auto_send = o.form.get("auto_send").and_then(Json::as_bool).unwrap_or(true);
                 send_form(client, st, chat_id, session, None, o.silent, auto_send).await;
+            }
+            "click" => {
+                handle_click_output(client, st, &o, chat_id, 0).await;
             }
             "inline" | "inline_temp" | "callback_answer" | "delete_form" => {}
             other => eprintln!(
@@ -11673,7 +11747,7 @@ fn sync_man_meta(st: &State) {
             system::UserModuleMeta {
                 name: m.name, stem: m.stem, author: m.author,
                 version: m.version, description: m.description,
-                banner: m.banner, framework: m.framework,
+                banner: m.banner, framework: m.framework, style: m.style,
             }
         }).collect());
     }

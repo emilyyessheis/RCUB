@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.11";
+pub const VERSION: &str = "2.4.12";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2309,6 +2309,7 @@ pub struct UserModuleMeta {
     pub description: String,
     pub banner: String,
     pub framework: String,
+    pub style: String,
 }
 
 static USER_MODULE_META: std::sync::RwLock<Vec<UserModuleMeta>> =
@@ -2692,6 +2693,29 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
             .filter(|f| !f.is_empty())
             .unwrap_or_else(|| "mcub".to_string())
     };
+    let style = if entry.system {
+        if matches!(entry.name.as_str(),
+                    "api_protection" | "config" | "terminal") {
+            "kernel".to_string()
+        } else { "class".to_string() }
+    } else {
+        user_module_meta(&entry.name)
+            .map(|m| m.style.to_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let modules_dir = std::env::var("RCUB_MODULES_DIR")
+                    .unwrap_or_else(|_| "modules_loaded".to_string());
+                let src = std::fs::read_to_string(
+                    Path::new(&modules_dir)
+                        .join(format!("{}.py", entry.name)))
+                    .unwrap_or_default();
+                if crate::loader::module_metadata(&src).is_class_style {
+                    "class".into()
+                } else if src.contains("def register(client") {
+                    "client_old".into()
+                } else { "kernel".into() }
+            })
+    };
     let type_text = match framework.as_str() {
         "hotaru" => tr2(lang, "Модуль Hotaru (.hmod), работает через Hotaru compat",
                         "Hotaru module (.hmod), runs via Hotaru compat"),
@@ -2709,8 +2733,16 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
                         "Dragon module, runs via Dragon compat"),
         "tetko" => tr2(lang, "Модуль TETKO, работает через TETKO compat",
                        "TETKO module, runs via TETKO compat"),
-        _ => tr2(lang, "Данный модуль MCUB нативный, использует Kernel стиль",
-                 "This is a native MCUB module using Kernel style"),
+        _ => match style.as_str() {
+            "class" => tr2(lang, "Данный модуль MCUB нативный, использует Class стиль",
+                           "This is a native MCUB module using Class style"),
+            "client_old" => tr2(lang, "Данный модуль MCUB нативный, использует Client (устаревший) стиль",
+                                "This is a native MCUB module using Client (legacy) style"),
+            "library" => tr2(lang, "Библиотека Hikka, работает через Hikka compat",
+                             "Hikka library, runs via Hikka compat"),
+            _ => tr2(lang, "Данный модуль MCUB нативный, использует Kernel стиль",
+                     "This is a native MCUB module using Kernel style"),
+        },
     };
     out += &format!("<blockquote>{tot} <i>{}</i></blockquote>\n", esc(type_text));
     // Config key count: schema defaults ∪ stored keys (no double count).
