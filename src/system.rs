@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.19";
+pub const VERSION: &str = "2.4.20";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -72,7 +72,7 @@ pub const SYSTEM_COMMANDS: &[&str] = &[
     // api_protection
     "api_protection", "api_reset", "api_suspend", "lockdown",
     // tester (ping/freezing stay in main.rs)
-    "teaser", "logs",
+    "teaser", "logs", "compats",
     // switch_inline
     "set_inline_bot", "set_inline_token",
     // loader list/info (dlm only for -list; download stays in main.rs)
@@ -120,6 +120,200 @@ fn tg(id: &str, fallback: &str) -> String {
 /// HTML parser, leaving only the fallback glyph.
 pub fn tg_href(id: &str, fallback: &str) -> String {
     format!("<a href=\"tg://emoji?id={id}\">{fallback}</a>")
+}
+
+/// tester start_emoji is ALWAYS href premium form
+/// (`<a href="tg://emoji?id=ID">fallback</a>`), never `<tg-emoji>`
+/// and never a bare shortcut glyph when a real premium id is known.
+/// Accepts every form a user can paste into .cfg tester start_emoji:
+/// empty (default ✏️), a plain shortcut emoji, `<tg-emoji
+/// emoji-id="ID">fb</tg-emoji>`, `<emoji document_id="ID">fb</emoji>`,
+/// an existing href anchor (re-emitted canonically), a bare
+/// `tg://emoji?id=ID` link, or a bare numeric premium id. Several
+/// premium tags in one value are each converted. A plain emoji with
+/// no known premium id is returned as-is -- ids are never invented.
+pub fn tester_start_emoji_href(raw: &str) -> String {
+    let mut value = raw.trim().to_string();
+    // One pair of wrapping quotes from a pasted cfg value.
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        value = value[1..value.len() - 1].trim().to_string();
+    }
+    if value.is_empty() {
+        return tg_href("5334673106202010226", "✏️");
+    }
+    // Plain shortcut glyphs (tester.py CUSTOM_EMOJI) + the two
+    // Material Expressive glyphs Эми picked for tester.
+    let shortcut = match value.as_str() {
+        "📝" => Some(("5334882760735598374", "📝")),
+        "📁" => Some(("5433653135799228968", "📁")),
+        "📚" => Some(("5373098009640836781", "📚")),
+        "📖" => Some(("5226512880362332956", "📖")),
+        "🖨" | "🖨️" => Some(("5386494631112353009", "🖨")),
+        "☑️" | "☑" => Some(("5454096630372379732", "☑️")),
+        "💬" => Some(("5465300082628763143", "💬")),
+        "🗯" | "🗯️" => Some(("5465132703458270101", "🗯")),
+        "✏️" | "✏" => Some(("5334673106202010226", "✏️")),
+        "🐢" => Some(("5350813992732338949", "🐢")),
+        "🧊" => Some(("5404728536810398694", "🧊")),
+        "❄️" | "❄" => Some(("5431895003821513760", "❄️")),
+        "📎" => Some(("5377844313575150051", "📎")),
+        "🗳" | "🗳️" => Some(("5359741159566484212", "🗳")),
+        "📰" => Some(("5433982607035474385", "📰")),
+        "🛰" | "🛰️" => Some(("5321304062715517873", "🛰")),
+        "🧠" => Some(("5352534827214085081", "🧠")),
+        "💫" => Some(("5352775628850505976", "💫")),
+        _ => None,
+    };
+    if let Some((id, fallback)) = shortcut {
+        return tg_href(id, fallback);
+    }
+    // Bare numeric premium id.
+    if value.len() >= 5 && value.bytes().all(|b| b.is_ascii_digit()) {
+        return tg_href(&value, "✏️");
+    }
+    // Markup forms: convert every premium tag/anchor in place.
+    let converted = convert_premium_markup_to_href(&value);
+    if converted != value {
+        return converted;
+    }
+    // Bare tg://emoji?id=ID link without an anchor.
+    if let Some(id) = value.strip_prefix("tg://emoji?id=") {
+        let id: String = id.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return tg_href(&id, "✏️");
+        }
+    }
+    value
+}
+
+/// Rewrite `<tg-emoji ...>fb</tg-emoji>`, `<emoji ...>fb</emoji>` and
+/// existing tg://emoji anchors to canonical href form, leaving all
+/// other text untouched. Returns the input unchanged when it holds
+/// no premium markup with a numeric id.
+fn convert_premium_markup_to_href(value: &str) -> String {
+    fn attr_id(tag: &str, names: &[&str]) -> Option<String> {
+        for name in names {
+            if let Some(pos) = tag.find(name) {
+                let rest = &tag[pos + name.len()..];
+                let rest = rest.trim_start_matches(['=', ' ', '\t', '"', '\'']);
+                let id: String =
+                    rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+        // tg://emoji?id=ID inside an href attribute.
+        if let Some(pos) = tag.find("tg://emoji?id=") {
+            let rest = &tag[pos + "tg://emoji?id=".len()..];
+            let id: String =
+                rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        None
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut changed = false;
+    loop {
+        // Earliest premium tag start.
+        let starts = ["<tg-emoji", "<emoji", "<a "]
+            .iter()
+            .filter_map(|p| rest.find(p).map(|i| (i, *p)))
+            .min_by_key(|(i, _)| *i);
+        let Some((start, pat)) = starts else {
+            out.push_str(rest);
+            break;
+        };
+        let tag_end = match rest[start..].find('>') {
+            Some(e) => start + e,
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        let open_tag = &rest[start..=tag_end];
+        let close_pat = match pat {
+            "<tg-emoji" => "</tg-emoji>",
+            "<emoji" => "</emoji>",
+            _ => "</a>",
+        };
+        let Some(close_rel) = rest[tag_end + 1..].find(close_pat) else {
+            out.push_str(&rest[..=tag_end]);
+            rest = &rest[tag_end + 1..];
+            continue;
+        };
+        let fallback = &rest[tag_end + 1..tag_end + 1 + close_rel];
+        let id = attr_id(open_tag, &["emoji-id", "document_id", "emoji_id"]);
+        match id {
+            Some(id) if !fallback.contains('<') => {
+                out.push_str(&rest[..start]);
+                let fb = if fallback.trim().is_empty() { "✏️" } else { fallback.trim() };
+                out.push_str(&tg_href(&id, fb));
+                changed = true;
+            }
+            _ => {
+                out.push_str(&rest[..tag_end + 1 + close_rel + close_pat.len()]);
+            }
+        }
+        rest = &rest[tag_end + 1 + close_rel + close_pat.len()..];
+    }
+    if changed { out } else { value.to_string() }
+}
+
+/// start_emoji_dynamically value (JSON string or object text) with
+/// low_emoji/high_emoji normalized to href premium form.
+pub fn tester_dynamic_emojis_href(raw: &str) -> String {
+    let text = raw.trim();
+    if let Some(Json::Obj(mut pairs)) = Json::parse(text) {
+        for (k, v) in pairs.iter_mut() {
+            if matches!(k.as_str(), "low_emoji" | "high_emoji") {
+                if let Json::Str(s) = v {
+                    *v = Json::Str(tester_start_emoji_href(s));
+                }
+            }
+        }
+        return Json::Obj(pairs).stringify();
+    }
+    // Plain glyph/shortcut: original treats it as both ends.
+    let href = tester_start_emoji_href(text);
+    Json::Obj(vec![
+        ("low_emoji".into(), Json::Str(href.clone())),
+        ("high_emoji".into(), Json::Str(href)),
+    ])
+    .stringify()
+}
+
+/// Normalize a tester config value on its way into config.json so
+/// start_emoji (and dynamic low/high) are stored in href form no
+/// matter which cfg path wrote them.
+pub fn normalize_tester_config_value(module: &str, key: &str, value: Json) -> Json {
+    if module != "tester" {
+        return value;
+    }
+    match (key, value) {
+        ("start_emoji", Json::Str(s)) => Json::Str(tester_start_emoji_href(&s)),
+        ("start_emoji", Json::Num(n)) => Json::Str(tester_start_emoji_href(&n)),
+        ("start_emoji_dynamically", Json::Str(s)) => {
+            Json::Str(tester_dynamic_emojis_href(&s))
+        }
+        ("start_emoji_dynamically", Json::Obj(mut pairs)) => {
+            for (k, v) in pairs.iter_mut() {
+                if matches!(k.as_str(), "low_emoji" | "high_emoji") {
+                    if let Json::Str(s) = v {
+                        *v = Json::Str(tester_start_emoji_href(s));
+                    }
+                }
+            }
+            Json::Obj(pairs)
+        }
+        (_, other) => other,
+    }
 }
 
 fn ru(lang: &str) -> bool {
@@ -3856,10 +4050,10 @@ pub fn module_config_defaults(module: &str) -> Vec<(&'static str, &'static str)>
             ("quote_media", "false"), ("invert_media", "false"),
             ("banner_url", ""), ("start_banner_url", ""),
             ("custom_text", ""),
-            ("start_emoji", "<tg-emoji emoji-id=\"5334673106202010226\">✏️</tg-emoji>"),
+            ("start_emoji", "<a href=\"tg://emoji?id=5334673106202010226\">✏️</a>"),
             ("start_emoji_dynamically_enabled", "false"),
             ("start_emoji_dynamically",
-             "{\"low_emoji\": \"<tg-emoji emoji-id=\\\"5321304062715517873\\\">🛰</tg-emoji>\", \"high_emoji\": \"<tg-emoji emoji-id=\\\"5350813992732338949\\\">🐢</tg-emoji>\"}"),
+             "{\"low_emoji\": \"<a href=\\\"tg://emoji?id=5321304062715517873\\\">🛰</a>\", \"high_emoji\": \"<a href=\\\"tg://emoji?id=5350813992732338949\\\">🐢</a>\"}"),
             ("telegram_log_level", "warning"), ("file_log_level", "debug"),
         ],
         _ => vec![],
@@ -3885,6 +4079,21 @@ fn cfg_type_emoji(key: &str, value: &Json, sensitive: bool) -> &'static str {
 /// (man/start emoji defaults) -> (id, fallback).
 fn parse_tg_emoji_value(raw: &str) -> Option<(String, String)> {
     let raw = raw.trim();
+    // Href form (tester start_emoji is stored this way now):
+    // <a href="tg://emoji?id=N">fallback</a>
+    if let Some(rest) = raw.strip_prefix("<a href=\"tg://emoji?id=") {
+        let id_end = rest.find('"')?;
+        let id = &rest[..id_end];
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let gt = rest.find('>')?;
+        let fallback = rest[gt + 1..].strip_suffix("</a>")?.trim();
+        if fallback.is_empty() || fallback.contains('<') {
+            return None;
+        }
+        return Some((id.to_string(), fallback.to_string()));
+    }
     let rest = raw.strip_prefix("<tg-emoji")?;
     let id_start = rest.find("emoji-id=\"")? + "emoji-id=\"".len();
     let id_end = rest[id_start..].find('"')? + id_start;
@@ -4395,6 +4604,14 @@ fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang:
                 Ok(v) => v,
                 Err(()) => return format!("{cross} Validation error"),
             };
+            let value = if module.as_deref() == Some("tester")
+                && key == "start_emoji_dynamically"
+                && matches!(subkey.as_str(), "low_emoji" | "high_emoji")
+            {
+                normalize_tester_config_value("tester", "start_emoji", value)
+            } else {
+                value
+            };
             dict.set(&subkey, value);
             container.set(&key, dict);
             match finish(cfg, container) {
@@ -4475,6 +4692,11 @@ fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang:
                         esc(&key)
                     )
                 }
+            };
+            // tester start_emoji is always stored in href premium form.
+            let value = match &module {
+                Some(m) => normalize_tester_config_value(m, &key, value),
+                None => value,
             };
             container.set(&key, value.clone());
             let shown_value = shown(&value);
@@ -9141,8 +9363,62 @@ pub fn logs_warning_form(
     )
 }
 
+/// `.compats` (tester): list the compats embedded in the core
+/// (pymodules::compat_names, derived from src/compats/<name>/),
+/// in English, with the current count and stable/beta status.
+fn compats_text() -> String {
+    // Display order + names; unknown future compats append as-is.
+    const ORDER: &[(&str, &str)] = &[
+        ("mcub", "MCUB"),
+        ("hikka", "Hikka"),
+        ("heroku", "Heroku"),
+        ("ataraxia", "Ataraxia"),
+        ("elys", "Elys"),
+        ("hotaru", "Hotaru"),
+        ("dragon", "Dragon-Userbot"),
+        ("pixelazer", "Pixelazer"),
+        ("tetko", "TETKO"),
+        ("telethon", "Telethon"),
+    ];
+    // Stable per src/compats/<name>/README.md; the rest are beta.
+    const STABLE: &[&str] = &["hikka", "heroku", "pixelazer", "tetko"];
+    let names = crate::pymodules::compat_names();
+    let mut ordered: Vec<&str> = ORDER
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| names.contains(key))
+        .collect();
+    for name in &names {
+        if !ordered.contains(name) {
+            ordered.push(name);
+        }
+    }
+    let display = |key: &'static str| -> &'static str {
+        ORDER.iter().find(|(k, _)| *k == key)
+            .map(|(_, label)| *label)
+            .unwrap_or(key)
+    };
+    let lines: Vec<String> = ordered
+        .iter()
+        .map(|key| {
+            if STABLE.contains(key) {
+                format!("🟢 {} — stable", display(key))
+            } else {
+                format!("🟡 {} — beta", display(key))
+            }
+        })
+        .collect();
+    format!(
+        "<blockquote>{} Current compats: {}</blockquote>\n<blockquote>{}</blockquote>",
+        tg_href("5352775628850505976", "💫"),
+        names.len(),
+        lines.join("\n"),
+    )
+}
+
 fn tester_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
     match name {
+        "compats" => compats_text(),
         "logs" => {
             // Synchronous fallback; main.rs renders the form/file path.
             let path = kernel_log_path();
@@ -10189,7 +10465,7 @@ pub fn handle_system(name: &str, args: &str, prefix: &str, lang: &str) -> Option
         "api_protection" | "api_reset" | "api_suspend" | "lockdown" => {
             api_protection_cmd(&name, args, prefix, lang)
         }
-        "teaser" | "logs" => tester_cmd(&name, args, prefix, lang),
+        "teaser" | "logs" | "compats" => tester_cmd(&name, args, prefix, lang),
         "set_inline_bot" | "set_inline_token" => {
             switch_inline_cmd(&name, args, prefix, lang)
         }
@@ -10210,6 +10486,87 @@ pub fn handle_system(name: &str, args: &str, prefix: &str, lang: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compats_command_lists_core_compats_in_english() {
+        let out = handle_system("compats", "", ".", "ru").unwrap();
+        assert!(out.contains("Current compats: 10"), "{out}");
+        for name in ["MCUB", "Hikka", "Heroku", "Ataraxia", "Elys",
+                     "Hotaru", "Dragon-Userbot", "Pixelazer", "TETKO",
+                     "Telethon"] {
+            assert!(out.contains(name), "{name} missing in {out}");
+        }
+        assert!(out.contains("🟢 Hikka — stable"), "{out}");
+        assert!(out.contains("🟢 Pixelazer — stable"), "{out}");
+        assert!(out.contains("🟢 TETKO — stable"), "{out}");
+        assert!(out.contains("🟡 MCUB — beta"), "{out}");
+        assert!(out.contains("tg://emoji?id=5352775628850505976"), "{out}");
+        assert!(SYSTEM_COMMANDS.contains(&"compats"));
+    }
+
+    #[test]
+    fn tester_start_emoji_always_href() {
+        let href = |id: &str, fb: &str| format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
+        // Empty -> default premium pencil, href form.
+        assert_eq!(tester_start_emoji_href(""), href("5334673106202010226", "✏️"));
+        assert_eq!(tester_start_emoji_href("  "), href("5334673106202010226", "✏️"));
+        // Plain shortcuts.
+        assert_eq!(tester_start_emoji_href("✏️"), href("5334673106202010226", "✏️"));
+        assert_eq!(tester_start_emoji_href("🧠"), href("5352534827214085081", "🧠"));
+        assert_eq!(tester_start_emoji_href("💫"), href("5352775628850505976", "💫"));
+        assert_eq!(tester_start_emoji_href("🛰"), href("5321304062715517873", "🛰"));
+        // Stored tg-emoji (old default / MCUB import) -> href.
+        assert_eq!(
+            tester_start_emoji_href("<tg-emoji emoji-id=\"5334673106202010226\">✏️</tg-emoji>"),
+            href("5334673106202010226", "✏️"));
+        assert_eq!(
+            tester_start_emoji_href("<tg-emoji emoji-id='5352534827214085081'>🧠</tg-emoji>"),
+            href("5352534827214085081", "🧠"));
+        // Hikka <emoji document_id> form -> href.
+        assert_eq!(
+            tester_start_emoji_href("<emoji document_id=\"5352534827214085081\">🧠</emoji>"),
+            href("5352534827214085081", "🧠"));
+        // Existing href stays canonical; bare link / bare id too.
+        assert_eq!(
+            tester_start_emoji_href("<a href=\"tg://emoji?id=5352534827214085081\">🧠</a>"),
+            href("5352534827214085081", "🧠"));
+        assert_eq!(
+            tester_start_emoji_href("tg://emoji?id=5352534827214085081"),
+            href("5352534827214085081", "✏️"));
+        assert_eq!(
+            tester_start_emoji_href("5352534827214085081"),
+            href("5352534827214085081", "✏️"));
+        // Several premium tags: each converted, text preserved.
+        let multi = tester_start_emoji_href(
+            "<tg-emoji emoji-id=\"1\">🧠</tg-emoji> <tg-emoji emoji-id=\"2\">💫</tg-emoji>");
+        assert_eq!(multi, format!("{} {}", href("1", "🧠"), href("2", "💫")));
+        assert!(!multi.contains("<tg-emoji"));
+        // Unknown plain emoji: no invented id.
+        assert_eq!(tester_start_emoji_href("🦄"), "🦄");
+        // Defaults are href form, dynamic pair included.
+        let defaults = module_config_defaults("tester");
+        let get = |k: &str| defaults.iter().find(|(n, _)| *n == k).unwrap().1;
+        assert_eq!(get("start_emoji"), href("5334673106202010226", "✏️"));
+        assert!(get("start_emoji_dynamically").contains("tg://emoji?id=5321304062715517873"));
+        assert!(!get("start_emoji_dynamically").contains("<tg-emoji"));
+        // Dynamic normalization + config-value normalization.
+        let dyn_href = tester_dynamic_emojis_href(
+            "{\"low_emoji\": \"<tg-emoji emoji-id=\\\"5321304062715517873\\\">🛰</tg-emoji>\", \"high_emoji\": \"🐢\"}");
+        assert!(dyn_href.contains("tg://emoji?id=5321304062715517873"), "{dyn_href}");
+        assert!(dyn_href.contains("tg://emoji?id=5350813992732338949"), "{dyn_href}");
+        assert!(!dyn_href.contains("<tg-emoji"), "{dyn_href}");
+        assert_eq!(
+            normalize_tester_config_value("tester", "start_emoji", Json::Str("🧠".into())),
+            Json::Str(href("5352534827214085081", "🧠")));
+        // Other modules untouched.
+        assert_eq!(
+            normalize_tester_config_value("man", "start_emoji", Json::Str("🧠".into())),
+            Json::Str("🧠".into()));
+        // cfg display parses href form like tg-emoji form.
+        assert_eq!(
+            parse_tg_emoji_value(&href("5352534827214085081", "🧠")),
+            Some(("5352534827214085081".to_string(), "🧠".to_string())));
+    }
 
     #[test]
     fn roles() {
@@ -10626,11 +10983,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.19"), "{after}");
+            "Restart successful! Current version: v2.4.20"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.19"), "{bare}");
+            "Restart successful! Current version: v2.4.20"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.

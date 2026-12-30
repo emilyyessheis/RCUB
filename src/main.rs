@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.19";
+const VERSION: &str = "2.4.20";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -246,6 +246,58 @@ fn migrate_prefix_base(c: &mut Config) -> bool {
     true
 }
 
+/// tester start_emoji is always href premium form: rewrite an
+/// already-stored `<tg-emoji ...>` / plain-shortcut value (and the
+/// dynamic low/high pair) in config.json once, in place. Idempotent:
+/// an already-href value compares equal and nothing is written.
+fn migrate_tester_start_emoji_href(c: &mut Config) -> bool {
+    let Some(tester) = c.extra.get_mut("module_configs")
+        .and_then(|v| v.get_mut("tester"))
+        .and_then(|v| v.as_object_mut())
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(v) = tester.get_mut("start_emoji") {
+        let raw = match &*v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        };
+        if let Some(raw) = raw {
+            let href = system::tester_start_emoji_href(&raw);
+            if v.as_str() != Some(href.as_str()) {
+                *v = serde_json::Value::String(href);
+                changed = true;
+            }
+        }
+    }
+    if let Some(v) = tester.get_mut("start_emoji_dynamically") {
+        match &mut *v {
+            serde_json::Value::String(s) => {
+                let href = system::tester_dynamic_emojis_href(s);
+                if *s != href {
+                    *s = href;
+                    changed = true;
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                for key in ["low_emoji", "high_emoji"] {
+                    if let Some(serde_json::Value::String(s)) = obj.get_mut(key) {
+                        let href = system::tester_start_emoji_href(s);
+                        if *s != href {
+                            *s = href;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 fn load_config() -> R<Config> {
     let p = cfg_path();
     let mut c: Config = if p.exists() {
@@ -265,7 +317,9 @@ fn load_config() -> R<Config> {
         if !v.trim().is_empty() { c.phone = Some(v); }
     }
     import_mcub_config(&mut c);
-    if migrate_prefix_base(&mut c) && !config_is_placeholder(&c) {
+    let prefix_changed = migrate_prefix_base(&mut c);
+    let tester_changed = migrate_tester_start_emoji_href(&mut c);
+    if (prefix_changed || tester_changed) && !config_is_placeholder(&c) {
         save_config(&c);
     }
     // RCUB_PREFIX is an output sync for the Python sidecar, never an
@@ -1163,41 +1217,13 @@ fn tester_config() -> Json {
 }
 
 fn resolve_ping_emoji(raw: &str) -> String {
-    // _resolve_emoji_value: CUSTOM_EMOJI shortcuts by plain emoji.
-    let value = raw.trim();
-    if value.is_empty() {
-        return tg("5334673106202010226", "✏️");
-    }
-    let id = match value {
-        "📝" => Some("5334882760735598374"),
-        "📁" => Some("5433653135799228968"),
-        "📚" => Some("5373098009640836781"),
-        "📖" => Some("5226512880362332956"),
-        "🖨" => Some("5386494631112353009"),
-        "☑️" => Some("5454096630372379732"),
-        "💬" => Some("5465300082628763143"),
-        "🗯" => Some("5465132703458270101"),
-        "✏️" => Some("5334673106202010226"),
-        "🐢" => Some("5350813992732338949"),
-        "🧊" => Some("5404728536810398694"),
-        "❄️" => Some("5431895003821513760"),
-        "📎" => Some("5377844313575150051"),
-        "🗳" => Some("5359741159566484212"),
-        "📰" => Some("5433982607035474385"),
-        "🛰" => Some("5321304062715517873"),
-        _ => None,
-    };
-    match id {
-        Some(id) => tg(id, value),
-        // Stored custom emoji arrives as <tg-emoji ...>; the edit path
-        // wants the href form.
-        None => value
-            .replace("<tg-emoji emoji-id=\"", "<a href=\"tg://emoji?id=")
-            .replace("\">", "\">")
-            .replace("</tg-emoji>", "</a>"),
-    }
+    // tester start_emoji is always href premium form: plain
+    // shortcuts, stored <tg-emoji>, <emoji document_id>, existing
+    // href anchors and bare ids all normalize in one place
+    // (system::tester_start_emoji_href), for the first edit, the
+    // final text and the {start_emoji}/{dynamic_emoji} placeholders.
+    system::tester_start_emoji_href(raw)
 }
-
 fn dynamic_ping_emojis(cfg: &Json) -> Option<(String, String)> {
     let raw = cfg.get("start_emoji_dynamically")?;
     let obj = match raw {
@@ -4396,6 +4422,11 @@ fn dispatch_message(
                 }
             });
         }
+    }
+    if !edited {
+        // Inline-temp/fcfg article cleanup ("This message will be
+        // deleted!"), in parallel with everything else.
+        spawn_btn_cleanup(msg.clone(), Arc::clone(&st));
     }
     let is_owner = msg.outgoing() || msg.sender_id() == Some(st.me_id);
     if is_owner {
@@ -18702,11 +18733,138 @@ fn fcfg_register_confirm(confirm: FcfgConfirm) -> String {
 }
 
 fn fcfg_take_confirm(id: &str) -> Option<FcfgConfirm> {
-    FCFG_CONFIRMS
+    let taken = FCFG_CONFIRMS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
-        .and_then(|m| m.remove(id))
+        .and_then(|m| m.remove(id));
+    if taken.is_some() {
+        // Tombstone: the cleanup watcher may see the sent article
+        // only after chosen consumed the confirm; it must still
+        // recognise (and delete) that message.
+        let mut guard = FCFG_APPLIED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+        map.insert(id.to_string(), Instant::now());
+    }
+    taken
+}
+
+/// Recently applied fcfg confirm ids (cleanup-watcher tombstones).
+static FCFG_APPLIED: std::sync::Mutex<Option<HashMap<String, Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// inline_temp ids answered by this process: their sent article
+/// carries `tg://btn/<temp_id>` and must be deleted on sight,
+/// like the original `_inline_btn_target_exists` cache check.
+static BTN_TEMP_TARGETS: std::sync::Mutex<Option<HashMap<String, Instant>>> =
+    std::sync::Mutex::new(None);
+
+fn btn_remember_temp_target(temp_id: &str) {
+    if temp_id.is_empty() {
+        return;
+    }
+    let mut guard = BTN_TEMP_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 1024 {
+        map.retain(|_, at| at.elapsed() < Duration::from_secs(3600));
+    }
+    map.insert(temp_id.to_string(), Instant::now());
+}
+
+fn btn_target_exists(st: &State, form_id: &str) -> bool {
+    // fcfg confirm articles are our own namespace and promise
+    // "This message will be deleted!": pending, already applied
+    // (tombstone) or even expired, the article is disposable.
+    if form_id.starts_with("fcfg_confirm_") {
+        return true;
+    }
+    if st.inline_shared.forms.get(form_id).is_some() {
+        return true;
+    }
+    BTN_TEMP_TARGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|map| map.contains_key(form_id))
+}
+
+/// `tg://btn/<id>` targets from TextUrl entities
+/// (handlers.py `_extract_btn_form_ids`).
+fn extract_btn_form_ids(msg: &Message) -> Vec<String> {
+    let entities = match &msg.raw {
+        grammers_tl_types::enums::Message::Message(raw) => {
+            raw.entities.as_deref().unwrap_or(&[])
+        }
+        _ => &[],
+    };
+    btn_form_ids_from_entities(entities)
+}
+
+fn btn_form_ids_from_entities(
+    entities: &[grammers_tl_types::enums::MessageEntity],
+) -> Vec<String> {
+    entities
+        .iter()
+        .filter_map(|e| match e {
+            grammers_tl_types::enums::MessageEntity::TextUrl(t) => {
+                t.url.strip_prefix(inline::BTN_URL_PREFIX)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Cleanup decision (handlers.py `mcub_inline_button_cleanup_watcher`):
+/// own message, sent via our inline bot, carrying a tg://btn id
+/// whose target exists. When the bot id is not known yet, only our
+/// own fcfg_confirm_ namespace qualifies.
+fn btn_cleanup_should_delete(
+    own: bool,
+    via_bot_id: Option<i64>,
+    bot_id: Option<i64>,
+    form_ids: &[String],
+    target_exists: impl Fn(&str) -> bool,
+) -> bool {
+    if !own || form_ids.is_empty() {
+        return false;
+    }
+    match (via_bot_id, bot_id) {
+        (Some(via), Some(bot)) if via != bot => return false,
+        (None, _) => return false,
+        (Some(_), None) => {
+            return form_ids.iter().any(|id| id.starts_with("fcfg_confirm_"));
+        }
+        _ => {}
+    }
+    form_ids.iter().any(|id| target_exists(id))
+}
+
+/// Delete a sent inline-temp/fcfg article ("This message will be
+/// deleted!") as soon as the userbot sees it. Without this watcher
+/// the article stayed in the chat forever: chosen only edited it
+/// when an inline_message_id arrived and the edit succeeded.
+fn spawn_btn_cleanup(msg: Message, st: Arc<State>) {
+    let form_ids = extract_btn_form_ids(&msg);
+    if form_ids.is_empty() {
+        return;
+    }
+    let own = msg.outgoing() || msg.sender_id() == Some(st.me_id);
+    let via = msg.via_bot_id();
+    tokio::spawn(async move {
+        let bot_id = *st.bot_id.lock().await;
+        if !btn_cleanup_should_delete(own, via, bot_id, &form_ids, |id| {
+            btn_target_exists(&st, id)
+        }) {
+            return;
+        }
+        if api_gate("DeleteMessages").is_ok() {
+            let _ = msg.delete().await;
+        }
+    });
 }
 
 fn fcfg_confirm_text(confirm_id: &str, is_owner: bool) -> String {
@@ -19197,6 +19355,41 @@ fn fcfg_apply_confirm(confirm: &FcfgConfirm, lang: &str) -> (String, inline::Inl
         }
         _ => {}
     }
+    // tester start_emoji is always stored in href premium form,
+    // whichever cfg path wrote it.
+    if confirm.module.as_deref() == Some("tester") {
+        match confirm.key.as_str() {
+            "start_emoji" => {
+                if let Some(s) = new_value.as_str() {
+                    new_value = json!(system::tester_start_emoji_href(s));
+                } else if let Some(n) = new_value.as_u64() {
+                    new_value = json!(system::tester_start_emoji_href(&n.to_string()));
+                }
+            }
+            "start_emoji_dynamically" => {
+                if matches!(confirm.action.as_str(), "dict_add" | "dict_set") {
+                    if let Some(sub) = &confirm.subkey {
+                        if matches!(sub.as_str(), "low_emoji" | "high_emoji") {
+                            if let Some(s) = new_value.get(sub).and_then(|v| v.as_str()) {
+                                let href = system::tester_start_emoji_href(s);
+                                new_value[sub] = json!(href);
+                            }
+                        }
+                    }
+                } else if let Some(s) = new_value.as_str() {
+                    new_value = json!(system::tester_dynamic_emojis_href(s));
+                } else if let Some(obj) = new_value.as_object_mut() {
+                    for key in ["low_emoji", "high_emoji"] {
+                        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                            let href = system::tester_start_emoji_href(s);
+                            obj.insert(key.into(), json!(href));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     match &confirm.module {
         None => {
             cfg[&confirm.key] = new_value.clone();
@@ -19410,7 +19603,7 @@ async fn handle_switch_chosen(
     }
     if chosen.query.trim_start().starts_with("fcfg") {
         if let Some(confirm) = fcfg_take_confirm(head) {
-            let (text, kb) = fcfg_apply_confirm(&confirm, lang);
+            let (text, _kb) = fcfg_apply_confirm(&confirm, lang);
             reload_cfg(st).await;
             // Redraw the form from the live config right away:
             // the chosen message becomes the key view with the
@@ -19419,23 +19612,16 @@ async fn handle_switch_chosen(
             // message, tracked like config.py msg_manager -- is
             // edited to the same fresh screen, so neither keeps
             // showing the old value.
+            let saved_ids = cfg_saved_form_messages(&confirm.back_data);
             match fcfg_refreshed_form(&confirm, prefix, lang) {
-                Some((form_text, form_kb, rich)) => {
-                    // Read the saved form messages BEFORE
-                    // remembering the chosen one, or it would
-                    // shadow the original form in the map.
-                    let saved_ids =
-                        cfg_saved_form_messages(&confirm.back_data);
-                    if let Some(id) = &chosen.inline_message_id {
-                        cfg_edit_inline_message(
-                            bot, st, id, &form_text, &form_kb, rich,
-                        ).await;
-                        cfg_remember_form_message(&confirm.back_data, id);
-                    }
+                Some((form_text, form_kb, rich)) if !saved_ids.is_empty() => {
+                    // The saved cfg form is redrawn in place with
+                    // the new value. The chosen article itself is
+                    // NOT turned into a second form: it carries
+                    // "This message will be deleted!" and the
+                    // cleanup watcher deletes it on sight.
                     for saved_id in &saved_ids {
-                        if Some(saved_id)
-                            != chosen.inline_message_id.as_ref()
-                        {
+                        if Some(saved_id) != chosen.inline_message_id.as_ref() {
                             cfg_edit_inline_message(
                                 bot, st, saved_id, &form_text, &form_kb,
                                 rich,
@@ -19443,13 +19629,14 @@ async fn handle_switch_chosen(
                         }
                     }
                 }
-                None => {
-                    if let Some(id) = &chosen.inline_message_id {
-                        let _ = bot.edit_message_text(
-                            &inline::EditTarget::InlineMessage(id.clone()),
-                            &text, Some("HTML"), Some(&kb),
-                        ).await;
-                    }
+                _ => {
+                    // No saved form to redraw (manual fcfg query):
+                    // confirmation goes to the owner's bot PM, like
+                    // the original chosen_result_handler, and the
+                    // article message is deleted by the watcher.
+                    let _ = bot.send_message(
+                        st.owner_id(), &text, Some("HTML"), None,
+                    ).await;
                 }
             }
             return true;
@@ -20728,6 +20915,15 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                         .is_some_and(|v| !v.trim().is_empty()));
                 has.then_some(rich)
             };
+            // Sent inline_temp articles carry tg://btn/<temp_id>;
+            // remember the ids so the cleanup watcher deletes them.
+            for output in outputs.iter().take(50) {
+                if let Some(temp_id) =
+                    output.form.get("temp_id").and_then(Json::as_str)
+                {
+                    btn_remember_temp_target(temp_id);
+                }
+            }
             if outputs.iter().take(50).any(|o| rich_of(o).is_some()) {
                 match answer_rich_inline_outputs(st, &q.id, &outputs, &rich_of).await {
                     Ok(()) => return,
@@ -21096,6 +21292,64 @@ fn main() {
 #[cfg(test)]
 mod integrator_tests {
     use super::*;
+
+    #[test]
+    fn btn_cleanup_deletes_will_be_deleted_article() {
+        use grammers_tl_types::{enums::MessageEntity as E, types as t};
+        let entities = vec![
+            E::Bold(t::MessageEntityBold { offset: 0, length: 2 }),
+            E::TextUrl(t::MessageEntityTextUrl {
+                offset: 3, length: 5,
+                url: "tg://btn/fcfg_confirm_abcd1234".into(),
+            }),
+            E::TextUrl(t::MessageEntityTextUrl {
+                offset: 9, length: 5,
+                url: "https://example.com".into(),
+            }),
+        ];
+        let ids = btn_form_ids_from_entities(&entities);
+        assert_eq!(ids, vec!["fcfg_confirm_abcd1234".to_string()]);
+        let exists = |id: &str| id.starts_with("fcfg_confirm_");
+        // Own message via our inline bot: delete.
+        assert!(btn_cleanup_should_delete(true, Some(42), Some(42), &ids, exists));
+        // Someone else's message: never.
+        assert!(!btn_cleanup_should_delete(false, Some(42), Some(42), &ids, exists));
+        // Via a different bot: never.
+        assert!(!btn_cleanup_should_delete(true, Some(7), Some(42), &ids, exists));
+        // Not via bot at all: never.
+        assert!(!btn_cleanup_should_delete(true, None, Some(42), &ids, exists));
+        // Bot id unknown yet: our fcfg namespace still deletes,
+        // a generic temp id does not.
+        assert!(btn_cleanup_should_delete(true, Some(42), None, &ids, exists));
+        let generic = vec!["temp123".to_string()];
+        assert!(!btn_cleanup_should_delete(true, Some(42), None, &generic, exists));
+        assert!(btn_cleanup_should_delete(
+            true, Some(42), Some(42), &generic, |id| id == "temp123"));
+        assert!(!btn_cleanup_should_delete(
+            true, Some(42), Some(42), &generic, |_| false));
+        assert!(!btn_cleanup_should_delete(true, Some(42), Some(42), &[], exists));
+    }
+
+    #[test]
+    fn tester_start_emoji_migration_to_href() {
+        let mut cfg = placeholder_config();
+        cfg.extra.insert("module_configs".into(), json!({
+            "tester": {
+                "start_emoji": "<tg-emoji emoji-id=\"5334673106202010226\">✏️</tg-emoji>",
+                "start_emoji_dynamically": "{\"low_emoji\": \"🛰\", \"high_emoji\": \"<tg-emoji emoji-id=\\\"5350813992732338949\\\">🐢</tg-emoji>\"}"
+            }
+        }));
+        assert!(migrate_tester_start_emoji_href(&mut cfg));
+        let tester = &cfg.extra["module_configs"]["tester"];
+        assert_eq!(tester["start_emoji"],
+            json!("<a href=\"tg://emoji?id=5334673106202010226\">✏️</a>"));
+        let dynamic = tester["start_emoji_dynamically"].as_str().unwrap();
+        assert!(dynamic.contains("tg://emoji?id=5321304062715517873"), "{dynamic}");
+        assert!(dynamic.contains("tg://emoji?id=5350813992732338949"), "{dynamic}");
+        assert!(!dynamic.contains("<tg-emoji"), "{dynamic}");
+        // Idempotent: second run changes nothing.
+        assert!(!migrate_tester_start_emoji_href(&mut cfg));
+    }
 
     #[test]
     fn inline_transport_error_log_throttle() {

@@ -497,6 +497,13 @@
   "doc_ru": "тecтиpoвaть кoмaндy c лoгиpoвaниeм"
  },
  {
+  "module": "tester",
+  "name": "compats",
+  "channel": "command",
+  "doc_en": "list current compats",
+  "doc_ru": "список текущих компатов"
+ },
+ {
   "module": "tr",
   "name": "tr",
   "channel": "command",

@@ -920,12 +920,16 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
         }
         Ok(())
     };
-    // Stamp is a content hash, never lengths: a same-size edit
-    // (the common case in fast iteration) used to leave the old
-    // sidecar/compat generation on the device forever, and modules
-    // then silently failed to register against a mismatched base
-    // class. On-disk files are hashed too, so a corrupted/truncated
-    // copy is healed even when the stamp matches.
+    // Stamp carries the embedded content hashes, never lengths
+    // alone: a same-size edit (the common case in fast iteration)
+    // used to leave the old sidecar/compat generation on the
+    // device forever, and modules then silently failed to register
+    // against a mismatched base class. v3 also records each synced
+    // file's size+mtime_ns, so a restart where the generation is
+    // unchanged only stats the files instead of reading+hashing
+    // ~1.4 MB of sidecar+compats before the python spawn. Any
+    // mismatch (new generation, edited/truncated/missing file)
+    // falls into the full heal path, which re-hashes on disk.
     fn fnv(bytes: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         for b in bytes {
@@ -934,35 +938,77 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
         }
         h
     }
-    let stamp_path = base_dir.join(".rcub_sidecar.stamp");
-    let mut stamp = format!("v2:{:016x}", fnv(SIDECAR_PY.as_bytes()));
-    for (rel, content) in COMPAT_FILES {
-        stamp.push_str(&format!(",{rel}={:016x}", fnv(content.as_bytes())));
+    fn file_stamp(path: &Path) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime_ns = meta.modified().ok()?
+            .duration_since(std::time::UNIX_EPOCH).ok()?
+            .as_nanos();
+        Some(format!("{}:{}", meta.len(), mtime_ns))
     }
-    let disk_ok = std::fs::read(base_dir.join(".rcub_sidecar.py"))
-        .map(|b| fnv(&b) == fnv(SIDECAR_PY.as_bytes()))
-        .unwrap_or(false)
-        && COMPAT_FILES.iter().all(|(rel, content)| {
-            std::fs::read(base_dir.join("compats").join(rel))
-                .map(|b| fnv(&b) == fnv(content.as_bytes()))
-                .unwrap_or(false)
-        });
-    let stamp_ok = disk_ok
-        && std::fs::read_to_string(&stamp_path)
-            .map(|s| s == stamp).unwrap_or(false);
-    if !stamp_ok {
-        write_if_stale(&base_dir.join(".rcub_sidecar.py"), SIDECAR_PY)?;
-        for (rel, content) in COMPAT_FILES {
-            write_if_stale(&base_dir.join("compats").join(rel), content)?;
-        }
-        // Bytecode of the previous generation must not shadow the
-        // freshly synced sources (pyc validation is mtime+size).
-        let _ = std::fs::remove_dir_all(base_dir.join("__pycache__"));
-        if let Ok(entries) = std::fs::read_dir(base_dir.join("compats")) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_dir_all(
-                    entry.path().join("__pycache__"));
+    // (disk path, embedded content) for the sidecar + every compat.
+    let mut sync_files: Vec<(PathBuf, &str, String)> = vec![(
+        base_dir.join(".rcub_sidecar.py"),
+        SIDECAR_PY,
+        format!("{:016x}", fnv(SIDECAR_PY.as_bytes())),
+    )];
+    for (rel, content) in COMPAT_FILES {
+        sync_files.push((
+            base_dir.join("compats").join(rel),
+            content,
+            format!("{:016x}", fnv(content.as_bytes())),
+        ));
+    }
+    let stamp_path = base_dir.join(".rcub_sidecar.stamp");
+    let stamp_ok = std::fs::read_to_string(&stamp_path)
+        .map(|saved| {
+            let mut parts = saved.trim().split(',');
+            if parts.next() != Some("v3") {
+                return false;
             }
+            sync_files.iter().all(|(path, _content, hash)| {
+                match parts.next() {
+                    Some(entry) => {
+                        let mut fields = entry.split(':');
+                        fields.next() == Some(hash.as_str())
+                            && file_stamp(path).as_deref()
+                                == Some(&entry[hash.len() + 1..])
+                    }
+                    None => false,
+                }
+            }) && parts.next().is_none()
+        })
+        .unwrap_or(false);
+    if !stamp_ok {
+        let mut rewrote = false;
+        for (path, content, hash) in &sync_files {
+            // Heal only files whose on-disk hash differs; a stamp
+            // format migration must not rewrite (and recompile)
+            // the whole generation.
+            let disk_ok = std::fs::read(path)
+                .map(|b| format!("{:016x}", fnv(&b)) == *hash)
+                .unwrap_or(false);
+            if !disk_ok {
+                write_if_stale(path, content)?;
+                rewrote = true;
+            }
+        }
+        if rewrote {
+            // Bytecode of the previous generation must not shadow
+            // the freshly synced sources (pyc validation is
+            // mtime+size).
+            let _ = std::fs::remove_dir_all(base_dir.join("__pycache__"));
+            if let Ok(entries) = std::fs::read_dir(base_dir.join("compats")) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::remove_dir_all(
+                        entry.path().join("__pycache__"));
+                }
+            }
+        }
+        let mut stamp = String::from("v3");
+        for (path, _content, hash) in &sync_files {
+            stamp.push_str(&format!(
+                ",{hash}:{}",
+                file_stamp(path).unwrap_or_default()));
         }
         let _ = std::fs::write(&stamp_path, &stamp);
     }
@@ -1485,6 +1531,20 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("tetko/compat.py", include_str!("compats/tetko/compat.py")),
 ];
 
+/// Compat names embedded in the core, derived from COMPAT_FILES
+/// (src/compats/<name>/ folders) in registry order, deduplicated.
+/// This is the single source `.compats` lists from.
+pub fn compat_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = Vec::new();
+    for (rel, _) in COMPAT_FILES {
+        let name = rel.split('/').next().unwrap_or(rel);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 pub(crate) const SIDECAR_PY: &str = r##"# RCUB python sidecar shim (author: @buthot)
 # Implements the MCUB loader API (core/lib/loader: base, decorators,
 # module_config, register) and hikka_compat surface (fake hikka/heroku
@@ -1524,8 +1584,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.19"
-_VERSION_TUPLE = (2, 4, 19)
+_VERSION = "2.4.20"
+_VERSION_TUPLE = (2, 4, 20)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -7641,7 +7701,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.19"})
+        url, headers={"User-Agent": "RCUB/2.4.20"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -18493,25 +18553,31 @@ def _parse_requires_text(text):
     the comments tokenize managed to yield plus the raw text.
     """
     packages = []
-    # Fast path: tokenizing the whole file per module per restart
-    # was pure tax for modules with no requires/scope/dependencies
-    # anywhere (the common case, and huge modules paid most). Only
-    # a candidate substring earns the tokenize pass that keeps
-    # '# requires:' inside strings from counting.
-    _lower = text.lower()
-    if "requires" not in _lower and "scope" not in _lower \
-            and "dependencies" not in _lower:
+    # Candidate gating, exact same result: a requires/scope comment
+    # token must contain the marker substring, and a dependencies
+    # assignment must match the assignment shape, so tokenize/AST
+    # over the whole file (the dominant Modules startup cost on
+    # big modules: tokenize+AST+compile was three full parses per
+    # restart) only runs when its result can be non-empty. The
+    # tokenize pass still keeps '# requires:' inside strings from
+    # counting whenever a candidate exists anywhere.
+    _req_candidate = re.search(
+        r"#\s*(?:requires:|scope:\s*pip)", text, re.I)
+    _dep_candidate = re.search(
+        r"\bdependencies\s*(?::[^=\n]+)?=\s*[\[(]", text)
+    if not _req_candidate and not _dep_candidate:
         return []
     comments = []
     _tokenize_ok = True
-    try:
-        import tokenize
-        for tok in tokenize.generate_tokens(
-                io.StringIO(text).readline):
-            if tok.type == tokenize.COMMENT:
-                comments.append(tok.string)
-    except Exception:
-        _tokenize_ok = False
+    if _req_candidate:
+        try:
+            import tokenize
+            for tok in tokenize.generate_tokens(
+                    io.StringIO(text).readline):
+                if tok.type == tokenize.COMMENT:
+                    comments.append(tok.string)
+        except Exception:
+            _tokenize_ok = False
     if _tokenize_ok:
         for comment in comments:
             match = _REQUIRES_RE.match(comment.strip())
@@ -18527,27 +18593,28 @@ def _parse_requires_text(text):
     # dependencies = [...] via AST so strings/comments mentioning
     # it do not count; regex only for unparseable files.
     _deps_found = False
-    try:
-        import ast as _ast
-        for _node in _ast.walk(_ast.parse(text)):
-            _targets = []
-            if isinstance(_node, _ast.Assign):
-                _targets = list(_node.targets)
-            elif isinstance(_node, _ast.AnnAssign):
-                _targets = [_node.target]
-            if any(isinstance(t, _ast.Name) and t.id == "dependencies"
-                   or isinstance(t, _ast.Attribute)
-                   and t.attr == "dependencies" for t in _targets):
-                _val = _node.value
-                if isinstance(_val, (_ast.List, _ast.Tuple)):
-                    for _elt in _val.elts:
-                        if isinstance(_elt, _ast.Constant) \
-                                and isinstance(_elt.value, str):
-                            _deps_found = True
-                            packages.extend(
-                                _parse_requirement_line(_elt.value))
-    except Exception:
-        pass
+    if _dep_candidate:
+        try:
+            import ast as _ast
+            for _node in _ast.walk(_ast.parse(text)):
+                _targets = []
+                if isinstance(_node, _ast.Assign):
+                    _targets = list(_node.targets)
+                elif isinstance(_node, _ast.AnnAssign):
+                    _targets = [_node.target]
+                if any(isinstance(t, _ast.Name) and t.id == "dependencies"
+                       or isinstance(t, _ast.Attribute)
+                       and t.attr == "dependencies" for t in _targets):
+                    _val = _node.value
+                    if isinstance(_val, (_ast.List, _ast.Tuple)):
+                        for _elt in _val.elts:
+                            if isinstance(_elt, _ast.Constant) \
+                                    and isinstance(_elt.value, str):
+                                _deps_found = True
+                                packages.extend(
+                                    _parse_requirement_line(_elt.value))
+        except Exception:
+            pass
     if not _deps_found and not _tokenize_ok:
         for match in re.finditer(
                 r"\bdependencies\s*(?::[^=\n]+)?=\s*[\[(]([^\])]*)[\])]",
@@ -18942,26 +19009,54 @@ def _pip_install(packages, force=False):
     return installed_any
 
 
-def _module_dep_packages(path):
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(2 * 1024 * 1024)
-    except Exception:
-        return []
-    return _parse_requires_text(raw.decode("utf-8", "replace"))
-
-
 _FRAMEWORK_CACHE = {}
 
 
-def _scan_module_deps(paths):
-    # One thread for every module header: _load_all used to pay an
-    # asyncio.to_thread hop + file read per module, serially,
-    # before each exec, even for modules with no requires header.
-    # The same single read also fills the framework cache, so
-    # _detect_framework does not re-read 64 KB per instance.
+def _scan_cache_path():
+    return os.path.join(
+        os.path.dirname(os.path.abspath(_DB_PATH)),
+        ".rcub_scan_cache.json")
+
+
+def _scan_module_deps(paths, prune=False):
+    # Deps+framework scan, cached on disk by (mtime_ns, size):
+    # tokenize+AST over every module file on every restart was
+    # the single biggest slice of Modules time (a 1.3 MB module
+    # alone cost over a second of scan on a phone). Unchanged
+    # files are never re-read or re-parsed; a reinstall changes
+    # mtime/size and rescans exactly that file. The same read
+    # fills the framework cache, so _detect_framework does not
+    # re-read 64 KB per instance either.
+    cache = {}
+    try:
+        with open(_scan_cache_path(), encoding="utf-8") as f:
+            raw_cache = json.load(f)
+        if isinstance(raw_cache, dict) \
+                and raw_cache.get("v") == 1 \
+                and isinstance(raw_cache.get("files"), dict):
+            cache = raw_cache["files"]
+    except Exception:
+        cache = {}
     result = {}
+    dirty = False
+    seen = set()
     for path in paths:
+        key = os.path.abspath(path)
+        seen.add(key)
+        try:
+            stat = os.stat(path)
+            stamp = [stat.st_mtime_ns, stat.st_size]
+        except Exception:
+            result[path] = []
+            continue
+        entry = cache.get(key)
+        if isinstance(entry, list) and len(entry) == 4 \
+                and entry[0] == stamp[0] and entry[1] == stamp[1] \
+                and isinstance(entry[2], list) \
+                and isinstance(entry[3], str):
+            _FRAMEWORK_CACHE[path] = entry[3]
+            result[path] = list(entry[2])
+            continue
         try:
             with open(path, "rb") as f:
                 raw = f.read(2 * 1024 * 1024)
@@ -18969,9 +19064,95 @@ def _scan_module_deps(paths):
             result[path] = []
             continue
         text = raw.decode("utf-8", "replace")
-        _FRAMEWORK_CACHE[path] = _detect_framework_src(text[:65536])
-        result[path] = _parse_requires_text(text)
+        framework = _detect_framework_src(text[:65536])
+        packages = _parse_requires_text(text)
+        _FRAMEWORK_CACHE[path] = framework
+        result[path] = packages
+        cache[key] = [stamp[0], stamp[1], packages, framework]
+        dirty = True
+    if prune:
+        stale = [k for k in cache if k not in seen]
+        for k in stale:
+            del cache[k]
+        dirty = dirty or bool(stale)
+    if dirty:
+        try:
+            cache_path = _scan_cache_path()
+            tmp = cache_path + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"v": 1, "files": cache}, f)
+            os.replace(tmp, cache_path)
+            os.chmod(cache_path, 0o600)
+        except Exception:
+            pass
     return result
+
+
+def _module_dep_packages(path):
+    return _scan_module_deps([path]).get(path, [])
+
+
+_CODE_CACHE_USED = set()
+
+
+def _code_cache_dir():
+    return os.path.join(
+        os.path.dirname(os.path.abspath(_DB_PATH)), ".rcub_pycache")
+
+
+def _compile_module_cached(src, path):
+    # Marshal cache keyed by sha256(path + source): compiling
+    # every module from bytes on every restart was the second
+    # big slice of Modules time. The hash makes a stale entry
+    # impossible (any edit is a different key), unlike mtime+size
+    # pyc validation, which executed the previous generation of
+    # a same-size reinstall. Small files compile faster than
+    # the cache IO, so they skip it.
+    if len(src) < 16384:
+        return compile(src, path, "exec", dont_inherit=True)
+    import hashlib
+    import marshal
+    key = hashlib.sha256(
+        path.encode("utf-8", "replace") + b"\0" + src).hexdigest()
+    cache_path = os.path.join(
+        _code_cache_dir(),
+        "%d%d-%s.marshal" % (sys.version_info[0],
+                             sys.version_info[1], key))
+    _CODE_CACHE_USED.add(cache_path)
+    try:
+        with open(cache_path, "rb") as f:
+            code = marshal.loads(f.read())
+        if isinstance(code, types.CodeType):
+            return code
+    except Exception:
+        pass
+    code = compile(src, path, "exec", dont_inherit=True)
+    try:
+        os.makedirs(_code_cache_dir(), exist_ok=True)
+        tmp = cache_path + ".tmp.%d" % os.getpid()
+        with open(tmp, "wb") as f:
+            f.write(marshal.dumps(code))
+        os.replace(tmp, cache_path)
+        os.chmod(cache_path, 0o600)
+    except Exception:
+        pass
+    return code
+
+
+def _prune_code_cache():
+    # Entries this load did not use belong to removed/updated
+    # modules; drop them so the cache stays one generation deep.
+    try:
+        for name in os.listdir(_code_cache_dir()):
+            full = os.path.join(_code_cache_dir(), name)
+            if name.endswith(".marshal") \
+                    and full not in _CODE_CACHE_USED:
+                try:
+                    os.remove(full)
+                except Exception:
+                    pass
+    except Exception:
+        pass
 
 
 def _install_packages(packages):
@@ -19051,6 +19232,21 @@ def _install_for_missing_import(error):
                                 force=True)
     return _pip_install([parts[0]], force=True)
 
+
+
+def _hotaru_registry_nonempty():
+    # Installed .hmod registry lives in the db; with none
+    # installed, exec'ing the 128 KB loader + lifecycle on every
+    # restart is pure tax. Unknown/corrupt registry loads the
+    # compat as before: never lose installed modules to a guess.
+    try:
+        raw = _DB.get("Hotaru", "registry")
+        if not raw:
+            return False
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return bool(data)
+    except Exception:
+        return True
 
 
 async def _load_hotaru_compat(errors):
@@ -19225,6 +19421,12 @@ async def _load_hotaru_compat(errors):
 
 async def _handle_hotaru_compat(req):
     instance = _STATE.hotaru_compat
+    if instance is None:
+        # Deferred at startup (no installed .hmod modules): the
+        # first .im/.um touching Hotaru loads the compat now and
+        # registers its commands; Rust refreshes meta after .im.
+        await _load_hotaru_compat([])
+        instance = _STATE.hotaru_compat
     if instance is None:
         return _empty_result(found=False)
     name = _normalize_command_name(req.get("name") or "")
@@ -19465,6 +19667,7 @@ def _meta_payload(commands, event_types, errors):
 
 async def _load_all():
     _PIP_TRIED.clear()
+    _CODE_CACHE_USED.clear()
     for task in _STATE.loop_tasks:
         task.cancel()
     _STATE.loop_tasks = []
@@ -19529,8 +19732,9 @@ async def _load_all():
         if filename.lower().endswith(".py")
         and not filename.startswith((".", "_"))
         and filename.lower() != "hotarumcub.py"]
+    _deps_t0 = time.perf_counter() if _BOOT_TIMING else 0
     dep_packages = await asyncio.to_thread(
-        _scan_module_deps, dep_paths)
+        _scan_module_deps, dep_paths, True)
     # All declared deps in ONE install pass before any exec:
     # per-module passes paid _refresh_sys_path + dist checks +
     # cache writes serially between modules.
@@ -19547,6 +19751,10 @@ async def _load_all():
         except Exception as e:
             _still_missing_all = set(_all_packages)
             _log("[deps] install failed: %s" % e)
+    if _BOOT_TIMING:
+        _log("[boot] deps scan+install %.0f ms"
+             % ((time.perf_counter() - _deps_t0) * 1000))
+    _exec_t0 = time.perf_counter() if _BOOT_TIMING else 0
     _deferred_lifecycle = []
     for filename in files:
         if not filename.lower().endswith(".py") or filename.startswith((".", "_")):
@@ -19603,9 +19811,11 @@ async def _load_all():
                 # so a same-size reinstall within one second (or a
                 # tar/cp -p copy) executed the previous generation
                 # and the new module silently did not register.
+                # _compile_module_cached keys its marshal cache by
+                # sha256 of the source, so it cannot go stale.
                 with open(path, "rb") as _fh:
                     _src = _fh.read()
-                exec(compile(_src, path, "exec", dont_inherit=True),
+                exec(_compile_module_cached(_src, path),
                      module.__dict__)
                 break
             except ImportError as e:
@@ -19836,6 +20046,10 @@ async def _load_all():
                 _ms = (time.perf_counter() - _mod_t0) * 1000
                 if _ms >= 30:
                     _log("[boot] module %s %.0f ms" % (filename, _ms))
+    if _BOOT_TIMING:
+        _log("[boot] module exec+register %.0f ms"
+             % ((time.perf_counter() - _exec_t0) * 1000))
+    _life_t0 = time.perf_counter() if _BOOT_TIMING else 0
     for stem, filename, instances, lifecycle, module in \
             _deferred_lifecycle:
         _STATE.current_module = stem
@@ -19893,13 +20107,20 @@ async def _load_all():
             errors.append("%s: %s: %s" % (filename, type(e).__name__, e))
             _log("lifecycle %s failed:\n%s"
                  % (filename, traceback.format_exc()))
+    if _BOOT_TIMING:
+        _log("[boot] lifecycle %.0f ms"
+             % ((time.perf_counter() - _life_t0) * 1000))
     _STATE.current_module = None
     _hotaru_t0 = time.perf_counter() if _BOOT_TIMING else 0
-    await _load_hotaru_compat(errors)
+    if _hotaru_registry_nonempty():
+        await _load_hotaru_compat(errors)
+    elif _BOOT_TIMING:
+        _log("[boot] hotaru compat deferred: no installed modules")
     if _BOOT_TIMING:
         _log("[boot] hotaru compat %.0f ms"
              % ((time.perf_counter() - _hotaru_t0) * 1000))
     _restore_callbacks()
+    _prune_code_cache()
     _CALLBACK_DEFER -= 1
     _flush_callbacks()
     _DB.flush_deferred()
@@ -21273,6 +21494,70 @@ class HikkaMod(loader.Module):
         let _ = std::fs::remove_dir_all(&base);
     }
     #[tokio::test]
+    async fn restart_caches_scan_and_compile_and_defers_hotaru() {
+        if !python3_available() {
+            return;
+        }
+        let base = temp_base("speedcache");
+        let modules = base.join("modules_loaded");
+        // >16 KB so the marshal compile cache engages; the
+        // requires header engages the deps scan cache.
+        let pad = format!("#{}\n", "x".repeat(20000));
+        let make = |word: &str| format!(
+            "# requires: pillow\n{pad}\
+             from core.lib.loader.module_base import ModuleBase, command\n\
+             class SpeedMod(ModuleBase):\n\
+             \x20   name = \"SpeedMod\"\n\
+             \x20   @command(\"speed\")\n\
+             \x20   async def cmd_speed(self, event):\n\
+             \x20       await event.edit(\"{word}\")\n");
+        std::fs::write(modules.join("speed_mod.py"), make("alpha"))
+            .unwrap();
+        let env = vec![("RCUB_NO_PIP".to_string(), "1".to_string())];
+        let start = |base: PathBuf, env: Vec<(String, String)>| async move {
+            PyModules::start_with_env(
+                base.to_str().unwrap(), None, env).await.unwrap()
+        };
+        let py = start(base.clone(), env.clone()).await;
+        assert!(py.modules().contains(&"SpeedMod".to_string()),
+                "modules {:?}", py.modules());
+        // No installed .hmod modules: Hotaru compat is deferred,
+        // not exec'd into the registry at startup.
+        assert!(!py.modules().contains(&"Hotaru".to_string()));
+        let out = py.dispatch("speed", "", ".speed", 555, 777)
+            .await.expect("speed output");
+        assert!(out.contains("alpha"), "got {out}");
+        assert!(base.join(".rcub_scan_cache.json").exists());
+        let marshal_count = std::fs::read_dir(base.join(".rcub_pycache"))
+            .map(|entries| entries.flatten()
+                .filter(|e| e.file_name().to_string_lossy()
+                    .ends_with(".marshal"))
+                .count())
+            .unwrap_or(0);
+        assert_eq!(marshal_count, 1);
+        let stamp = std::fs::read_to_string(
+            base.join(".rcub_sidecar.stamp")).unwrap();
+        assert!(stamp.starts_with("v3,"), "stamp {stamp}");
+        drop(py);
+        // Warm restart: scan + compile come from the caches.
+        let py = start(base.clone(), env.clone()).await;
+        let out = py.dispatch("speed", "", ".speed", 555, 777)
+            .await.expect("speed warm output");
+        assert!(out.contains("alpha"), "got {out}");
+        drop(py);
+        // Same-size edit: the sha256-keyed compile cache must not
+        // serve the previous generation.
+        std::fs::write(modules.join("speed_mod.py"), make("omega"))
+            .unwrap();
+        let py = start(base.clone(), env).await;
+        let out = py.dispatch("speed", "", ".speed", 555, 777)
+            .await.expect("speed edited output");
+        assert!(out.contains("omega"), "got {out}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn elys_compat_loads_upstream_module_surface() {
         if !python3_available() {
             return;
@@ -21392,7 +21677,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.19:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.20:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(

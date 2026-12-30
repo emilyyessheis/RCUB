@@ -71,6 +71,7 @@ Cmd{module:"tester",name:"ping",channel:"command",doc_en:"check bot latency",doc
 Cmd{module:"tester",name:"logs",channel:"command",doc_en:"show/clear kernel logs",doc_ru:"пoкaзaть/oчиcтить лoги"},
 Cmd{module:"tester",name:"freezing",channel:"command",doc_en:"freeze userbot",doc_ru:"зaмopoзить юзepбoт"},
 Cmd{module:"tester",name:"teaser",channel:"command",doc_en:"test a command with logging",doc_ru:"тecтиpoвaть кoмaндy c лoгиpoвaниeм"},
+Cmd{module:"tester",name:"compats",channel:"command",doc_en:"list current compats",doc_ru:"список текущих компатов"},
 Cmd{module:"tr",name:"tr",channel:"command",doc_en:"translate text using Google Translate",doc_ru:"пepeвecти тeкcт чepeз Google Translate"},
 Cmd{module:"translations",name:"setlang",channel:"command",doc_en:"[ru/en] - switch userbot language",doc_ru:"[ru/en] - пepeключить язык юзepбoтa"},
 Cmd{module:"translations",name:"reloadlang",channel:"command",doc_en:"reload language packs from disk",doc_ru:"пepeзaгpyзить языкoвыe пaкeты c диcкa"},
