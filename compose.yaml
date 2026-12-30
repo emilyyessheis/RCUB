@@ -1,0 +1,17 @@
+services:
+  rcub:
+    image: ghcr.io/emilyyessheis/rcub:latest
+    container_name: rcub
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    ports:
+      # Setup wizard / web panel. Bound to localhost on purpose:
+      # reach it through an SSH tunnel, do not expose it raw.
+      #   ssh -L 8080:127.0.0.1:8080 user@your-vds
+      #   then open http://127.0.0.1:8080/
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # config.json, rcub.session, modules_loaded, .venv, logs:
+      # everything that must survive `docker compose pull`.
+      - ./data:/data

@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.23";
+pub const VERSION: &str = "2.4.24";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -7712,7 +7712,8 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
 // updates.py: fetch exact commit -> verify SSH signature against mcub.pub
 // -> merge -> restart; mismatch asks force/skip (here: `update force`).
 // RCUB form: .update downloads the latest emilyyessheis/RCUB GitHub
-// release asset (RCUB-arm64.tar.gz, digest verified), replaces itself
+// release asset for this CPU (RCUB-arm64.tar.gz on aarch64,
+// RCUB-linux-x86_64.tar.gz on x86_64; digest verified), replaces itself
 // and exits 42 (run.sh restarts it). `update git` in an RCUB source
 // checkout pulls + cargo build; a config update_url overrides both.
 // `update check` / checkupdate only checks, like before.
@@ -8364,12 +8365,32 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, _pinned_rel
 
 // ------------------------------------------------- GitHub release update
 // .update talks to emilyyessheis/RCUB releases, never to MCUB-fork:
-// the latest release tag is the version, the RCUB-arm64.tar.gz asset
-// is the binary, and its API digest (sha256:...) is verified after
+// the latest release tag is the version, the asset for this CPU is
+// the binary, and its API digest (sha256:...) is verified after
 // download. A config update_url still overrides for self-hosting.
+// Inside Docker (RCUB_DOCKER=1) self-replacement is refused: the
+// image is the unit of update (`docker compose pull` + `up -d`),
+// replacing /app/rcub would be lost on the next recreate anyway.
 
 pub const UPDATE_REPO: &str = "emilyyessheis/RCUB";
-const UPDATE_ASSET: &str = "RCUB-arm64.tar.gz";
+
+fn update_asset_for_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "aarch64" => Some("RCUB-arm64.tar.gz"),
+        "x86_64" => Some("RCUB-linux-x86_64.tar.gz"),
+        _ => None,
+    }
+}
+
+fn update_asset() -> Option<&'static str> {
+    update_asset_for_arch(std::env::consts::ARCH)
+}
+
+fn in_docker() -> bool {
+    std::env::var("RCUB_DOCKER")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct ReleaseInfo {
@@ -8379,7 +8400,7 @@ struct ReleaseInfo {
     html_url: String,
 }
 
-fn parse_release_json(text: &str) -> Option<ReleaseInfo> {
+fn parse_release_json(text: &str, asset: &str) -> Option<ReleaseInfo> {
     let root = Json::parse(text)?;
     let tag = root.get("tag_name")?.as_str()?.trim().to_string();
     if tag.is_empty() {
@@ -8395,7 +8416,7 @@ fn parse_release_json(text: &str) -> Option<ReleaseInfo> {
     // whatever else a release happens to carry.
     let pick = assets
         .iter()
-        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(UPDATE_ASSET))?;
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(asset))?;
     let asset_url = pick
         .get("browser_download_url")?
         .as_str()?
@@ -8462,7 +8483,7 @@ fn parse_expanded_assets_digest(html: &str, asset: &str) -> String {
 /// expanded_assets. Neither endpoint is rate limited like the API.
 /// Trust root is unchanged: TLS to github.com, asset URL pinned to
 /// this repo, digest verified after download when present.
-fn fetch_latest_release_web() -> Result<ReleaseInfo, String> {
+fn fetch_latest_release_web(asset: &str) -> Result<ReleaseInfo, String> {
     let mut opts = crate::fetch::FetchOpts::new(1024 * 1024, 20);
     opts.user_agent = Some(format!("RCUB/{VERSION}"));
     let latest = format!("https://github.com/{UPDATE_REPO}/releases/latest");
@@ -8470,12 +8491,12 @@ fn fetch_latest_release_web() -> Result<ReleaseInfo, String> {
     let tag = release_tag_from_url(&target)
         .ok_or_else(|| format!("unexpected releases/latest redirect: {}", trunc(&target, 200)))?;
     let asset_url =
-        format!("https://github.com/{UPDATE_REPO}/releases/download/{tag}/{UPDATE_ASSET}");
+        format!("https://github.com/{UPDATE_REPO}/releases/download/{tag}/{asset}");
     let expanded =
         format!("https://github.com/{UPDATE_REPO}/releases/expanded_assets/{tag}");
     let digest = crate::fetch::fetch_bytes(&expanded, &opts)
         .map(|bytes| {
-            parse_expanded_assets_digest(&String::from_utf8_lossy(&bytes), UPDATE_ASSET)
+            parse_expanded_assets_digest(&String::from_utf8_lossy(&bytes), asset)
         })
         .unwrap_or_default();
     Ok(ReleaseInfo {
@@ -8487,6 +8508,9 @@ fn fetch_latest_release_web() -> Result<ReleaseInfo, String> {
 }
 
 fn fetch_latest_release() -> Result<ReleaseInfo, String> {
+    let asset = update_asset().ok_or_else(|| {
+        format!("no prebuilt RCUB release for architecture {}", std::env::consts::ARCH)
+    })?;
     let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
     let mut opts = crate::fetch::FetchOpts::new(1024 * 1024, 20);
     opts.headers = vec![
@@ -8495,13 +8519,13 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     ];
     opts.user_agent = Some(format!("RCUB/{VERSION}"));
     let api_result = crate::fetch::fetch_bytes(&url, &opts).and_then(|bytes| {
-        parse_release_json(&String::from_utf8_lossy(&bytes))
-            .ok_or_else(|| "GitHub release has no RCUB-arm64.tar.gz asset".to_string())
+        parse_release_json(&String::from_utf8_lossy(&bytes), asset)
+            .ok_or_else(|| format!("GitHub release has no {asset} asset"))
     });
     match api_result {
         Ok(release) => Ok(release),
         // API down/rate-limited: the web endpoints still answer.
-        Err(api_err) => fetch_latest_release_web()
+        Err(api_err) => fetch_latest_release_web(asset)
             .map_err(|web_err| format!("{api_err}; fallback: {web_err}")),
     }
 }
@@ -8630,6 +8654,15 @@ fn updates_cmd(args: &str, lang: &str) -> String {
         return check_update_release(lang);
     }
     let force = tokens.iter().any(|t| t == "force");
+    if in_docker() {
+        return format!(
+            "{} <b>Docker</b>\n<blockquote>{}\n<pre>docker compose pull\ndocker compose up -d</pre></blockquote>",
+            tg_href("5253464392850221514", "🔃"),
+            tr2(lang,
+                "В Docker обновление ставится новым образом, а не заменой бинарника внутри контейнера:",
+                "In Docker the update is a new image, not a binary replaced inside the container:"),
+        );
+    }
     // Explicit self-hosted override wins; it still needs a pinned sha.
     let cfg = load_config_json();
     let url = std::env::var("RCUB_UPDATE_URL")
@@ -10983,15 +11016,22 @@ mod tests {
         assert!(!valid_bot_token("not-a-token"));
         assert_eq!(version_tuple("v2.4.10"), vec![2, 4, 10]);
         assert!(version_tuple("2.5.0") > version_tuple(VERSION));
-        let release = parse_release_json(
-            r#"{"tag_name":"v2.5.0","html_url":"https://github.com/emilyyessheis/RCUB/releases/tag/v2.5.0","assets":[{"name":"RCUB-sources.tar.gz","browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.5.0/RCUB-sources.tar.gz"},{"name":"RCUB-arm64.tar.gz","browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.5.0/RCUB-arm64.tar.gz","digest":"sha256:abc123"}]}"#,
-        )
-        .expect("release parses");
+        assert_eq!(update_asset_for_arch("aarch64"), Some("RCUB-arm64.tar.gz"));
+        assert_eq!(update_asset_for_arch("x86_64"), Some("RCUB-linux-x86_64.tar.gz"));
+        assert_eq!(update_asset_for_arch("riscv64"), None);
+        let release_json = r#"{"tag_name":"v2.5.0","html_url":"https://github.com/emilyyessheis/RCUB/releases/tag/v2.5.0","assets":[{"name":"RCUB-sources.tar.gz","browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.5.0/RCUB-sources.tar.gz"},{"name":"RCUB-arm64.tar.gz","browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.5.0/RCUB-arm64.tar.gz","digest":"sha256:abc123"},{"name":"RCUB-linux-x86_64.tar.gz","browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.5.0/RCUB-linux-x86_64.tar.gz","digest":"sha256:def456"}]}"#;
+        let release = parse_release_json(release_json, "RCUB-arm64.tar.gz")
+            .expect("arm64 release parses");
         assert_eq!(release.tag, "v2.5.0");
         assert!(release.asset_url.ends_with("RCUB-arm64.tar.gz"));
         assert_eq!(release.digest, "abc123");
+        let release = parse_release_json(release_json, "RCUB-linux-x86_64.tar.gz")
+            .expect("x86_64 release parses");
+        assert!(release.asset_url.ends_with("RCUB-linux-x86_64.tar.gz"));
+        assert_eq!(release.digest, "def456");
         assert!(parse_release_json(
-            r#"{"tag_name":"v9.9.9","assets":[{"name":"RCUB-arm64.tar.gz","browser_download_url":"https://github.com/hairpin01/MCUB-fork/releases/download/v9/RCUB-arm64.tar.gz"}]}"#
+            r#"{"tag_name":"v9.9.9","assets":[{"name":"RCUB-arm64.tar.gz","browser_download_url":"https://github.com/hairpin01/MCUB-fork/releases/download/v9/RCUB-arm64.tar.gz"}]}"#,
+            "RCUB-arm64.tar.gz",
         )
         .is_none());
         // Web fallback (api.github.com 403 rate limit): tag comes
@@ -11092,11 +11132,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.23"), "{after}");
+            "Restart successful! Current version: v2.4.24"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.23"), "{bare}");
+            "Restart successful! Current version: v2.4.24"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.

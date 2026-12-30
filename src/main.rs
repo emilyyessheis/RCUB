@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.23";
+const VERSION: &str = "2.4.24";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -14177,11 +14177,12 @@ fn installation_screen(data: &str, lang: &str, owner_id: i64, premium: bool)
             format!("<b>{wordmark} installation</b>\n\n{}",
                 if ru { "Выберите платформу:" } else { "Choose your platform:" }),
             vec![
+                vec![btn("Docker", "inst_docker", ""), btn("Linux x86_64", "inst_linux_x64", "")],
                 vec![btn("Arch Linux", "inst_arch", ""), btn("Debian/Ubuntu", "inst_debian", "")],
                 back,
             ],
         ),
-        "inst_arch" | "inst_debian" | "inst_termux" => {
+        "inst_arch" | "inst_debian" | "inst_termux" | "inst_docker" | "inst_linux_x64" => {
             let guide = installation_guide(data, lang);
             (format!("{guide}\n\n{}", support_text(lang)), vec![back])
         }
@@ -14197,6 +14198,10 @@ fn installation_guide(platform: &str, lang: &str) -> String {
             "sudo pacman -Sy\nsudo pacman -S --noconfirm python3 git rust curl\ngit clone https://github.com/emilyyessheis/RCUB.git\ncd RCUB\n./install.sh\n./run.sh"),
         "inst_debian" => ("5300838891442413975", "Debian based",
             "sudo apt update\nsudo apt install -y python3 git cargo curl\ngit clone https://github.com/emilyyessheis/RCUB.git\ncd RCUB\n./install.sh\n./run.sh"),
+        "inst_docker" => ("5300838891442413975", "Docker (VDS)",
+            "mkdir -p ~/rcub && cd ~/rcub\ncurl -LO https://raw.githubusercontent.com/emilyyessheis/RCUB/main/compose.yaml\ndocker compose pull\ndocker compose up -d\ndocker compose logs -f"),
+        "inst_linux_x64" => ("5300838891442413975", "Linux x86_64",
+            "sudo apt update && sudo apt install -y python3 python3-venv curl git tar\nmkdir -p ~/rcub && cd ~/rcub\ncurl -L -o RCUB-linux-x86_64.tar.gz https://github.com/emilyyessheis/RCUB/releases/latest/download/RCUB-linux-x86_64.tar.gz\ntar -xzf RCUB-linux-x86_64.tar.gz\n./install.sh\n./run.sh"),
         _ => ("5300999883996536855", "Termux",
             "pkg update\npkg install -y python3 git curl tar\nmkdir -p ~/rcub && cd ~/rcub\ncurl -L -o RCUB-arm64.tar.gz https://github.com/emilyyessheis/RCUB/releases/latest/download/RCUB-arm64.tar.gz\ntar -xzf RCUB-arm64.tar.gz\n./install.sh\n./run.sh"),
     };
@@ -14207,7 +14212,13 @@ fn installation_guide(platform: &str, lang: &str) -> String {
         "{} <b>{title}:</b>\n<pre>{cmds}</pre>",
         tg(emoji_id, "👩‍💻")
     );
-    if platform == "inst_termux" {
+    if platform == "inst_docker" {
+        out += &if ru {
+            "\n<b>Первый запуск:</b> откройте setup-wizard через SSH-туннель <code>ssh -L 8080:127.0.0.1:8080 user@vds</code>, затем http://127.0.0.1:8080/ . Данные лежат в ./data и переживают обновление образа.".to_string()
+        } else {
+            "\n<b>First run:</b> open the setup wizard through an SSH tunnel <code>ssh -L 8080:127.0.0.1:8080 user@vds</code>, then http://127.0.0.1:8080/ . Data lives in ./data and survives image updates.".to_string()
+        };
+    } else if platform == "inst_termux" {
         out += &if ru {
             format!("\n{venv}<b> Во избежание ошибок с <u>pydantic_core</u> и <u>Telethon</u> рекомендуем установить <u>Rust</u> и создать <u>venv</u>:</b>\n<pre>pkg install rust</pre>")
         } else {
@@ -22842,6 +22853,11 @@ mod integrator_tests {
             assert!(guide.contains("git clone https://github.com/emilyyessheis/RCUB.git"), "{plat}: {guide}");
             assert!(!guide.contains("MCUB-fork"), "{plat}: {guide}");
         }
+        let (guide, _) = installation_screen("inst_docker", "en", 1, false).unwrap();
+        assert!(guide.contains("docker compose pull"), "{guide}");
+        assert!(guide.contains("compose.yaml"), "{guide}");
+        let (guide, _) = installation_screen("inst_linux_x64", "en", 1, false).unwrap();
+        assert!(guide.contains("RCUB-linux-x86_64.tar.gz"), "{guide}");
         assert!(installation_screen("inst_nope", "ru", 1, false).is_none());
     }
 
