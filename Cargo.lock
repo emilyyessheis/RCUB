@@ -1679,7 +1679,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "rcub"
-version = "2.4.14"
+version = "2.4.15"
 dependencies = [
  "grammers-client",
  "grammers-mtsender",

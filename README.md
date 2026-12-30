@@ -9,7 +9,7 @@
 Author: **@buthot**
 
 [![Rust](https://img.shields.io/badge/Rust-kernel-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-2.4.14-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.15-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Compats](https://img.shields.io/badge/compats-beta-yellow)](#compats)
 

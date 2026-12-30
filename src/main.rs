@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.14";
+const VERSION: &str = "2.4.15";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -615,6 +615,10 @@ static OWNER_PREMIUM: std::sync::atomic::AtomicBool =
 /// original: tg-emoji/href -> CustomEmoji with Premium, href
 /// downgrade without (exteraGram renders href as premium).
 fn html_input(html: &str) -> InputMessage {
+    html_input_preview(html, true)
+}
+
+fn html_input_preview(html: &str, link_preview: bool) -> InputMessage {
     let premium = OWNER_PREMIUM.load(std::sync::atomic::Ordering::Relaxed);
     let (mut text, mut entities) = grammers_client::parsers::parse_html_message(
         &preprocess_premium_html(&hrefify_emoji(html)));
@@ -635,7 +639,7 @@ fn html_input(html: &str) -> InputMessage {
     InputMessage::new()
         .text(text)
         .fmt_entities(convert_premium_entities(entities, premium, None))
-        .link_preview(true)
+        .link_preview(link_preview)
 }
 
 async fn edit(msg: &Message, html: &str) -> bool {
@@ -643,6 +647,15 @@ async fn edit(msg: &Message, html: &str) -> bool {
         return false;
     }
     msg.edit(html_input(html)).await.is_ok()
+}
+
+/// Edit without link preview: .update header is a masked GitHub
+/// link and must not grow a webpage preview card.
+async fn edit_no_preview(msg: &Message, html: &str) -> bool {
+    if api_gate("EditMessage").is_err() {
+        return false;
+    }
+    msg.edit(html_input_preview(html, false)).await.is_ok()
 }
 
 /// Peer ref carrying the access hash for sending into the chat a
@@ -4457,15 +4470,20 @@ async fn update_cmd_main(
         out
     });
     let mut last = String::new();
+    let mut pending: Option<String> = None;
+    let mut last_edit: Option<std::time::Instant> = None;
     let mut restart_text: Option<String> = None;
     let mut final_text: Option<String> = None;
+    // No edit spam: progress edits are coalesced -- at most one
+    // edit per 2 s, intermediate stages collapse into the latest
+    // text. The first stage and the final text always edit at
+    // once, and every edit is without link preview.
     loop {
         tokio::select! {
             event = rx.recv() => match event {
                 Some(system::UpdateEvent::Progress(text)) => {
                     if text != last {
-                        edit(msg, &text).await;
-                        last = text;
+                        pending = Some(text);
                     }
                 }
                 Some(system::UpdateEvent::RestartScheduled(text)) => {
@@ -4476,17 +4494,30 @@ async fn update_cmd_main(
             result = &mut task => {
                 final_text = result.ok().flatten();
                 break;
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)),
+                if pending.is_some() => {}
+        }
+        let due = last_edit
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(2))
+            .unwrap_or(true);
+        if due {
+            if let Some(text) = pending.take() {
+                if text != last {
+                    edit_no_preview(msg, &text).await;
+                    last = text;
+                    last_edit = Some(std::time::Instant::now());
+                }
             }
         }
     }
-    // Drain events emitted just before the handler returned
-    // (RestartScheduled is sent right before schedule_restart).
+    // Drain events emitted just before the handler returned,
+    // keeping only the latest progress text (one final edit).
     while let Ok(event) = rx.try_recv() {
         match event {
             system::UpdateEvent::Progress(text) => {
                 if text != last {
-                    edit(msg, &text).await;
-                    last = text;
+                    pending = Some(text);
                 }
             }
             system::UpdateEvent::RestartScheduled(text) => {
@@ -4495,8 +4526,11 @@ async fn update_cmd_main(
         }
     }
     if let Some(text) = final_text {
+        pending = Some(text);
+    }
+    if let Some(text) = pending.take() {
         if text != last {
-            edit(msg, &text).await;
+            edit_no_preview(msg, &text).await;
             last = text;
         }
     }
@@ -4954,9 +4988,11 @@ async fn async_main() -> R<()> {
                                 tg("5352826511328061481", "✖️"), load_errs.len())
                         }
                     };
+                    let is_update_restart = parts.get(3) == Some(&"update");
                     match resolve_peer_ref(&client, &session, &json!({"chat_id": chat_id})).await {
                         Ok(peer) => {
-                            if let Err(e) = client.edit_message(peer, msg_id, html_input(&text)).await {
+                            if let Err(e) = client.edit_message(peer, msg_id,
+                                html_input_preview(&text, !is_update_restart)).await {
                                 if !e.to_string().contains("MESSAGE_NOT_MODIFIED") {
                                     let _ = client.send_message(peer, html_input(&text)).await;
                                 }

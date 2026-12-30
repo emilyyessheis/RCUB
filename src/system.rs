@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.14";
+pub const VERSION: &str = "2.4.15";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -7547,6 +7547,18 @@ fn update_step_label(key: &str, lang: &str) -> (&'static str, &'static str, &'st
     }
 }
 
+
+/// Simple update text: plain lines only, no bold/code/blockquote.
+/// href premium emoji and the masked repo link stay as links.
+fn simple_update_text(text: &str) -> String {
+    let mut out = text.to_string();
+    for tag in ["<b>", "</b>", "<code>", "</code>", "<blockquote>",
+        "</blockquote>", "<blockquote expandable>"] {
+        out = out.replace(tag, "");
+    }
+    out
+}
+
 impl UpdateFlow {
     fn new(lang: &str, steps: &[&'static str]) -> Self {
         UpdateFlow {
@@ -7565,7 +7577,7 @@ impl UpdateFlow {
         // Masked link: the version/name is the link text, the raw
         // github.com/... URL never shows.
         let mut out = format!(
-            "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">{name}</a></b>\n<blockquote>",
+            "{} <a href=\"https://github.com/{UPDATE_REPO}\">{name}</a>",
             tg_href("5253464392850221514", "🔃")
         );
         let mut lines: Vec<String> = Vec::new();
@@ -7582,19 +7594,20 @@ impl UpdateFlow {
                 StepState::Failed => tg_href("5388785832956016892", "❌"),
                 _ => tg_href("5413720894091851002", "🔘"),
             };
-            let text = if matches!(state, StepState::Active | StepState::Failed) {
-                format!("<b>{label}{}</b>",
-                    if *state == StepState::Active { "…" } else { "" })
+            let text = if *state == StepState::Active {
+                format!("{label}…")
             } else {
                 label.to_string()
             };
             lines.push(format!("{icon} {} {text}", tg_href(id, fallback)));
         }
-        out.push_str(&lines.join("\n"));
-        out.push_str("</blockquote>");
+        if !lines.is_empty() {
+            out.push('\n');
+            out.push_str(&lines.join("\n"));
+        }
         if let Some(footer) = &self.footer {
             out.push('\n');
-            out.push_str(footer);
+            out.push_str(&simple_update_text(footer));
         }
         out
     }
@@ -7605,7 +7618,12 @@ impl UpdateFlow {
                 *st = state;
             }
         }
-        emit_update_event(UpdateEvent::Progress(self.render()));
+        // No edit spam: only entering a stage edits the message.
+        // Done/skipped transitions are folded into the next stage's
+        // edit (or the terminal finish/fail/restart edit).
+        if state == StepState::Active {
+            emit_update_event(UpdateEvent::Progress(self.render()));
+        }
     }
 
     fn active(&mut self, key: &str) {
@@ -7672,7 +7690,7 @@ impl UpdateFlow {
 /// the rest of the update texts).
 pub fn update_restart_success_text(saved: &str, lang: &str) -> String {
     let line = format!(
-        "{} <b>{}: v{VERSION}</b>",
+        "{} {}: v{VERSION}",
         tg_href("5118861066981344121", "✅"),
         tr2(lang,
             "Перезапуск успешен! Текущая версия",
@@ -7681,7 +7699,7 @@ pub fn update_restart_success_text(saved: &str, lang: &str) -> String {
     let saved = saved.trim();
     if saved.is_empty() {
         return format!(
-            "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a></b>\n{line}",
+            "{} <a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a>\n{line}",
             tg_href("5253464392850221514", "🔃")
         );
     }
@@ -7707,12 +7725,12 @@ pub fn update_progress_text(stage: &str, lang: &str) -> String {
     match stage {
         "fetch" => "❄️".to_string(),
         "pull" => format!(
-            "{} <b>{}</b>",
+            "{} {}",
             tg_href("5332654441508119011", "📝"),
             tr2(lang, "Git pull успешен!", "Git pull successful!")
         ),
         _ => format!(
-            "{} <b>{}</b> ʕ•ᴥ•ʔ\n\n{}",
+            "{} {} ʕ•ᴥ•ʔ\n{}",
             tg_href("5332654441508119011", "⚗️"),
             tr2(lang, "Обновление успешно!", "Update successful!"),
             tr2(lang, "Перезагрузка через 2 секунды...", "Restarting in 2 seconds...")
@@ -8222,7 +8240,7 @@ fn apply_update_release(force: bool, lang: &str) -> String {
 
 fn check_update_release(lang: &str) -> String {
     let mut lines = vec![format!(
-        "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a></b> · author: @buthot",
+        "{} <a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a> · author: @buthot",
         tg_href("5332600281970517875", "🔄")
     )];
     match fetch_latest_release() {
@@ -10447,8 +10465,8 @@ mod tests {
         // expanded_assets. Foreign repo / traversal tags rejected.
         assert_eq!(
             release_tag_from_url(
-                "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.14"),
-            Some("v2.4.14".into()));
+                "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.15"),
+            Some("v2.4.15".into()));
         assert_eq!(
             release_tag_from_url(
                 "https://github.com/hairpin01/MCUB-fork/releases/tag/v9"),
@@ -10497,7 +10515,7 @@ mod tests {
         let mut flow = UpdateFlow::new("en",
             &["check", "download", "verify", "unpack", "install", "restart"]);
         flow.active("check");
-        flow.tag = Some("v2.4.14".into());
+        flow.tag = Some("v2.4.15".into());
         flow.done("check");
         flow.active("download");
         flow.done("download");
@@ -10511,8 +10529,9 @@ mod tests {
             update_progress_text("done", "en"));
         set_update_progress(None);
         let events = events.lock().unwrap();
-        // One edit per stage transition, not only the final text.
-        assert!(events.len() >= 10, "{}", events.len());
+        // One edit per stage entry, not per transition: done
+        // states fold into the next edit, so no edit spam.
+        assert!(events.len() <= 7, "{}", events.len());
         assert!(events[0].contains("Checking for updates"), "{}", events[0]);
         assert!(events.iter().any(|t| t.contains("Downloading update")));
         assert!(events.iter().any(|t| t.contains("Verifying SHA256")));
@@ -10521,7 +10540,7 @@ mod tests {
         assert!(events.last().unwrap().starts_with("RESTART:"));
         // Masked link: name/version is the link text, raw URL hidden.
         assert!(final_text.contains(
-            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.14</a>"),
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.15</a>"),
             "{final_text}");
         assert!(!final_text.contains(">github.com/"), "{final_text}");
         assert!(!final_text.contains("github.com/emilyyessheis/RCUB<"),
@@ -10530,6 +10549,10 @@ mod tests {
         assert!(final_text.contains("<a href=\"tg://emoji?id="),
             "{final_text}");
         assert!(!final_text.contains("<tg-emoji"), "{final_text}");
+        // Simple text: no blockquote/bold/code, href emoji stay.
+        assert!(!final_text.contains("<blockquote"), "{final_text}");
+        assert!(!final_text.contains("<b>"), "{final_text}");
+        assert!(!final_text.contains("<code>"), "{final_text}");
         // Classic final lines preserved.
         assert!(final_text.contains("Update successful!"), "{final_text}");
         assert!(final_text.contains("Restarting in 2 seconds..."),
@@ -10538,15 +10561,15 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert!(after.contains("Checking for updates"), "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.14"), "{after}");
+            "Restart successful! Current version: v2.4.15"), "{after}");
         assert!(!after.contains("Restarting in 2 seconds"), "{after}");
         assert!(!after.contains("fully loaded"), "{after}");
         // Empty saved checklist still yields the success line.
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.14"), "{bare}");
+            "Restart successful! Current version: v2.4.15"), "{bare}");
         assert!(bare.contains(
-            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.14</a>"),
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.15</a>"),
             "{bare}");
     }
 
