@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.22";
+const VERSION: &str = "2.4.23";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -703,7 +703,20 @@ async fn edit(msg: &Message, html: &str) -> bool {
     if api_gate("EditMessage").is_err() {
         return false;
     }
-    msg.edit(html_input(html)).await.is_ok()
+    if msg.edit(html_input(html)).await.is_ok() {
+        return true;
+    }
+    // Honest Telegram-limit fallback: a full cfg value can push
+    // the rendered message past Telegram's 4096-char cap. The
+    // value itself is never cut in config.json -- only this
+    // render degrades, instead of the edit silently failing.
+    if html.chars().count() > 4000 {
+        return msg
+            .edit(html_input(&loader::truncate_html(html, 4000)))
+            .await
+            .is_ok();
+    }
+    false
 }
 
 /// Edit without link preview: .update header is a masked GitHub
@@ -1262,7 +1275,20 @@ async fn edit_webpage(
     invert: bool,
 ) -> bool {
     let payload = json!({"webpage": {"url": url, "optional": true}});
-    let media = build_input_media(client, &st.ctx, &payload).await.ok();
+    edit_media_payload(client, msg, st, html, &payload, invert).await
+}
+
+/// Edit a message attaching media from a build_input_media
+/// payload (webpage / file_url / file_path) + invert_media.
+async fn edit_media_payload(
+    client: &Client,
+    msg: &Message,
+    st: &Arc<State>,
+    html: &str,
+    payload: &Json,
+    invert: bool,
+) -> bool {
+    let media = build_input_media(client, &st.ctx, payload).await.ok();
     if media.is_none() {
         return false;
     }
@@ -1641,6 +1667,104 @@ fn git_branch_sha() -> Option<(String, String)> {
     Some((branch, sha))
 }
 
+
+/// MCUB_info banner decision, exactly like the original
+/// cmd_info: http(s) banner + info_quote_media -> webpage media
+/// (InputMediaWebPage optional, text keeps the 4096 limit);
+/// http(s) without quote -> photo uploaded from the URL;
+/// existing local path -> photo file; a non-empty banner that
+/// is neither URL nor existing file falls back to
+/// img/info.png (kernel IMG_DIR) when that exists. The second
+/// value is the effective banner for rich_files["banner_url"]
+/// (original sets it whenever info_banner_url is non-empty).
+#[derive(Debug, PartialEq)]
+enum InfoBanner {
+    WebPage(String),
+    PhotoUrl(String),
+    PhotoFile(String),
+}
+
+fn info_banner_plan(
+    banner_url: &str,
+    quote_media: bool,
+    exists: impl Fn(&str) -> bool,
+) -> (Option<InfoBanner>, String) {
+    let banner_url = banner_url.trim();
+    if banner_url.is_empty() {
+        return (None, String::new());
+    }
+    if banner_url.starts_with("http://") || banner_url.starts_with("https://") {
+        let banner = if quote_media {
+            InfoBanner::WebPage(banner_url.to_string())
+        } else {
+            InfoBanner::PhotoUrl(banner_url.to_string())
+        };
+        return (Some(banner), banner_url.to_string());
+    }
+    if exists(banner_url) {
+        return (
+            Some(InfoBanner::PhotoFile(banner_url.to_string())),
+            banner_url.to_string(),
+        );
+    }
+    let default_banner = "img/info.png";
+    if exists(default_banner) {
+        return (
+            Some(InfoBanner::PhotoFile(default_banner.to_string())),
+            default_banner.to_string(),
+        );
+    }
+    (None, banner_url.to_string())
+}
+
+/// Config bool that may be stored as JSON bool or as a string
+/// ("true" from an imported MCUB config).
+fn info_cfg_bool(cfg: &Json, key: &str) -> bool {
+    match cfg.get(key) {
+        Some(Json::Bool(b)) => *b,
+        Some(Json::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on")
+        }
+        Some(Json::Number(n)) => n.as_i64().map(|v| v != 0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Rich-file entries for info_rich_mode: info_rich_files dict
+/// plus banner_url, but only the ids the text actually
+/// references (`<img src="tg://photo?id=banner_url"/>`), so an
+/// unreferenced stale entry cannot fail the whole rich edit.
+fn info_rich_file_entries(
+    text: &str,
+    rich_files: &Json,
+    banner: &str,
+) -> Vec<Json> {
+    let mut entries = Vec::new();
+    let Some(obj) = rich_files.as_object() else {
+        return entries;
+    };
+    let mut all: Vec<(String, String)> = obj
+        .iter()
+        .filter_map(|(id, v)| v.as_str().map(|s| (id.clone(), s.to_string())))
+        .collect();
+    if !banner.trim().is_empty() {
+        all.retain(|(id, _)| id != "banner_url");
+        all.push(("banner_url".to_string(), banner.trim().to_string()));
+    }
+    for (id, source) in all {
+        if !text.contains(&format!("id={id}")) {
+            continue;
+        }
+        if source.starts_with("http://") || source.starts_with("https://") {
+            entries.push(json!({"id": id, "file_url": source}));
+        } else {
+            entries.push(json!({"id": id, "file_path": source}));
+        }
+    }
+    entries
+}
+
 /// MCUB_info `.info`: premium start edit, then the original 3-blockquote
 /// card. Premium wordmark is used unconditionally in the fallback-symbol
 /// form (grammers does not expose the account Premium flag here).
@@ -1666,7 +1790,6 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
         return;
     }
     let ping_time = t0.elapsed().as_secs_f64() * 1000.0;
-    let _ = client;
     let s = st.start.elapsed().as_secs();
     let uptime_str = if s >= 3600 { format!("{}h {}m {}s", s / 3600, s / 60 % 60, s % 60) }
         else if s >= 60 { format!("{}m {}s", s / 60, s % 60) }
@@ -1753,7 +1876,50 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
         tg("5368513458469878442", "🧬"), platform(),
         tg("5406786135382845849", "🔷"), tg("5406792732452613826", "🔶"),
     ) };
-    if !edit(msg, &text).await {
+    // Banner / quote / rich, like the original cmd_info (this
+    // used to be a plain text edit, so info_banner_url never
+    // showed at all).
+    let banner_url = info_cfg.get("info_banner_url")
+        .and_then(Json::as_str).unwrap_or("").to_string();
+    let quote_media = info_cfg_bool(&info_cfg, "info_quote_media");
+    let invert_media = info_cfg_bool(&info_cfg, "info_invert_media");
+    let rich_mode = info_cfg_bool(&info_cfg, "info_rich_mode");
+    let (banner, effective_banner) = info_banner_plan(
+        &banner_url, quote_media,
+        |path| std::path::Path::new(path).exists());
+    if rich_mode {
+        let rich_files = match info_cfg.get("info_rich_files") {
+            Some(Json::Object(_)) => info_cfg["info_rich_files"].clone(),
+            Some(Json::String(raw)) => {
+                serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+            }
+            _ => json!({}),
+        };
+        let files = info_rich_file_entries(&text, &rich_files, &effective_banner);
+        if rich_edit_msg_files(st, msg, &text, &files).await {
+            return;
+        }
+        // Original: log + error edit, then fall through to the
+        // banner/plain edit below.
+        eprintln!(" [info] rich edit failed, falling back to banner/plain");
+    }
+    let shown = match &banner {
+        Some(InfoBanner::WebPage(url)) => {
+            edit_webpage(client, msg, st, &text, url, invert_media).await
+        }
+        Some(InfoBanner::PhotoUrl(url)) => {
+            edit_media_payload(client, msg, st, &text,
+                &json!({"file_url": url, "media_kind": "photo"}),
+                invert_media).await
+        }
+        Some(InfoBanner::PhotoFile(path)) => {
+            edit_media_payload(client, msg, st, &text,
+                &json!({"file_path": path, "media_kind": "photo"}),
+                invert_media).await
+        }
+        None => false,
+    };
+    if !shown && !edit(msg, &text).await {
         let _ = edit(msg, &format!("{} <b>{}</b>", tg("5904692292324692386", "⚠️"),
             if lang == "ru" { "Ошибка, смотри логи" } else { "Error, see logs" })).await;
     }
@@ -2961,6 +3127,12 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
         let piped = c.extra.get("piped").and_then(|v| v.as_bool()).unwrap_or(true);
         (c.command_prefix.clone(), c.aliases.clone(), c.language.clone(), piped)
     };
+    // Long cfg value pending capture: the owner's next own
+    // message is the value, not a command/watcher event. A
+    // prefix command cancels the pending and falls through.
+    if !edited && cfg_pending_capture(&msg, &st, &prefix, &lang).await {
+        return;
+    }
     if !edited {
         spawn_watcher(client.clone(), msg.clone(), Arc::clone(&st), true);
     }
@@ -14780,6 +14952,9 @@ fn cfg_forget_form_message(screen_data: &str) {
     }
 }
 
+/// Button label guard: full key/module name, cut only at
+/// Telegram's own 64-char inline-button text limit (the old
+/// 12/15-char cuts hid real key names for no reason).
 fn cfg_truncate(text: &str, max: usize) -> String {
     if text.chars().count() > max {
         format!("{}...", text.chars().take(max - 3).collect::<String>())
@@ -14836,7 +15011,7 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
             .iter().enumerate().skip(page * per).take(per)
             .collect::<Vec<_>>().chunks(4)
             .map(|chunk| chunk.iter().map(|(i, key)| {
-                btn(&cfg_truncate(key, 15), &format!("cfg_view_{i}"), "")
+                btn(&cfg_truncate(key, 64), &format!("cfg_view_{i}"), "")
             }).collect())
             .collect();
         let mut nav = Vec::new();
@@ -14902,7 +15077,7 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                     chunk
                         .iter()
                         .map(|(i, name)| {
-                            btn(&cfg_truncate(name, 12), &format!("cfg_mod_{i}"), "")
+                            btn(&cfg_truncate(name, 64), &format!("cfg_mod_{i}"), "")
                         })
                         .collect()
                 }),
@@ -14956,6 +15131,21 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                 if ru { "✏️ Изменить" } else { "✏️ Edit" },
                 &format!("fcfg set {key_id} "), "primary")]);
         }
+        // Long value by plain message: switch-inline queries are
+        // Telegram-capped at ~256 chars, so a long HTML value
+        // (info_custom_text) cannot go through Edit at all. This
+        // button arms a pending capture; the owner's next own
+        // message in the chat becomes the value whole.
+        if !value.is_boolean() && !sensitive {
+            kb = kb.row(vec![inline::InlineButton::callback(
+                if ru {
+                    "📝 Длинное значение сообщением"
+                } else {
+                    "📝 Long value by message"
+                },
+                format!("cfg_long_{idx}"),
+            ).with_style(inline::ButtonStyle::Primary)]);
+        }
         // List/dict operation buttons (config.py _append_kernel_list_dict_buttons).
         if value.is_array() || value.is_object() {
             let kind = if value.is_array() { "list" } else { "dict" };
@@ -14980,6 +15170,20 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                 };
                 kb = kb.row(vec![switch_btn(
                     if ru { label_ru } else { label_en }, &query, style)]);
+            }
+            // Same long-by-message capture for list/dict add/set
+            // (del needs no long input, switch-inline stays).
+            if !sensitive {
+                kb = kb.row(vec![
+                    inline::InlineButton::callback(
+                        if ru { "📝➕ сообщением" } else { "📝➕ by message" },
+                        format!("cfg_llong_add_{idx}"),
+                    ).with_style(inline::ButtonStyle::Success),
+                    inline::InlineButton::callback(
+                        if ru { "📝✏️ сообщением" } else { "📝✏️ by message" },
+                        format!("cfg_llong_set_{idx}"),
+                    ).with_style(inline::ButtonStyle::Primary),
+                ]);
             }
         }
         if !sensitive {
@@ -15047,7 +15251,7 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                 chunk
                     .iter()
                     .map(|(i, key)| {
-                        btn(&cfg_truncate(key, 15), &format!("cfg_mview_{idx}_{i}"), "")
+                        btn(&cfg_truncate(key, 64), &format!("cfg_mview_{idx}_{i}"), "")
                     })
                     .collect()
             })
@@ -15100,6 +15304,16 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                 if ru { "✏️ Изменить" } else { "✏️ Edit" },
                 &format!("fcfg module {module} set {key_id} "), "primary")]);
         }
+        if !value.is_boolean() {
+            kb = kb.row(vec![inline::InlineButton::callback(
+                if ru {
+                    "📝 Длинное значение сообщением"
+                } else {
+                    "📝 Long value by message"
+                },
+                format!("cfg_mlong_{midx}_{kidx}"),
+            ).with_style(inline::ButtonStyle::Primary)]);
+        }
         if value.is_array() || value.is_object() {
             let kind = if value.is_array() { "list" } else { "dict" };
             for (label_ru, label_en, op, style) in [
@@ -15123,6 +15337,18 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
                 };
                 kb = kb.row(vec![switch_btn(
                     if ru { label_ru } else { label_en }, &query, style)]);
+            }
+            {
+                kb = kb.row(vec![
+                    inline::InlineButton::callback(
+                        if ru { "📝➕ сообщением" } else { "📝➕ by message" },
+                        format!("cfg_mllong_add_{midx}_{kidx}"),
+                    ).with_style(inline::ButtonStyle::Success),
+                    inline::InlineButton::callback(
+                        if ru { "📝✏️ сообщением" } else { "📝✏️ by message" },
+                        format!("cfg_mllong_set_{midx}_{kidx}"),
+                    ).with_style(inline::ButtonStyle::Primary),
+                ]);
             }
         }
         // Reset-to-default when a schema default differs (config.py).
@@ -15428,7 +15654,16 @@ fn term_rich_keyboard(slot: &TermSlot, lang: &str) -> inline::InlineKeyboard {
 }
 
 async fn rich_edit_msg(st: &Arc<State>, msg: &Message, html: &str) -> bool {
-    let action = json!({"rich": {"rich_html": html}});
+    rich_edit_msg_files(st, msg, html, &[]).await
+}
+
+async fn rich_edit_msg_files(
+    st: &Arc<State>,
+    msg: &Message,
+    html: &str,
+    files: &[Json],
+) -> bool {
+    let action = json!({"rich": {"rich_html": html, "files": files}});
     let Ok((rich, fallback)) = build_rich(&st.client, &st.ctx, &action, &[]).await
     else {
         return false;
@@ -18358,9 +18593,23 @@ async fn handle_new_callback(
                     } else {
                         text
                     };
-                    let _ = bot
+                    if bot
                         .edit_message_text(target, &plain, Some("HTML"), Some(&kb))
-                        .await;
+                        .await
+                        .is_err()
+                        && plain.chars().count() > 4000
+                    {
+                        // Telegram 4096 fallback render only;
+                        // the stored value stays whole.
+                        let _ = bot
+                            .edit_message_text(
+                                target,
+                                &loader::truncate_html(&plain, 4000),
+                                Some("HTML"),
+                                Some(&kb),
+                            )
+                            .await;
+                    }
                 }
             }
         };
@@ -18603,6 +18852,175 @@ async fn handle_new_callback(
             answer(None, false).await;
             return;
         }
+        // Long value by message (📝 buttons): arm the pending
+        // capture and turn the form into the prompt screen.
+        // Owner only -- capture lives in the owner message path.
+        if let Some(back_data) = data.strip_prefix("cfg_longcancel_") {
+            if cfg_pending_peek()
+                .map(|p| p.from_id == cb.from_id)
+                .unwrap_or(false)
+            {
+                cfg_pending_clear();
+            }
+            if let Some((text, kb, rich)) = cfg_screen(back_data, prefix, lang) {
+                cfg_edit(text, kb, rich).await;
+            }
+            answer(
+                Some(if ru {
+                    "❌ Отменено".into()
+                } else {
+                    "❌ Cancelled".into()
+                }),
+                false,
+            )
+            .await;
+            return;
+        }
+        let long_target: Option<(Option<String>, String, String, String)> =
+            if let Some(idx) = data
+                .strip_prefix("cfg_long_")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                cfg_kernel_keys().get(idx).map(|key| {
+                    (None, key.clone(), format!("cfg_view_{idx}"), "set".into())
+                })
+            } else if let Some(rest) = data.strip_prefix("cfg_llong_") {
+                rest.split_once('_').and_then(|(op, idx)| {
+                    let idx: usize = idx.parse().ok()?;
+                    let key = cfg_kernel_keys().get(idx)?.clone();
+                    let value = read_config_value().get(&key).cloned()?;
+                    let action = match (value.is_array(), op) {
+                        (true, "add") => "list_add",
+                        (true, "set") => "list_set",
+                        (false, "add") => "dict_add",
+                        (false, "set") => "dict_set",
+                        _ => return None,
+                    };
+                    Some((None, key, format!("cfg_view_{idx}"), action.into()))
+                })
+            } else if let Some(rest) = data.strip_prefix("cfg_mlong_") {
+                rest.split_once('_').and_then(|(midx, kidx)| {
+                    let midx: usize = midx.parse().ok()?;
+                    let kidx: usize = kidx.parse().ok()?;
+                    let module = cfg_module_names().get(midx)?.clone();
+                    let key = cfg_module_keys(&module).get(kidx)?.clone();
+                    Some((
+                        Some(module),
+                        key,
+                        format!("cfg_mview_{midx}_{kidx}"),
+                        "set".into(),
+                    ))
+                })
+            } else if let Some(rest) = data.strip_prefix("cfg_mllong_") {
+                let mut it = rest.splitn(3, '_');
+                match (it.next(), it.next(), it.next()) {
+                    (Some(op), Some(midx), Some(kidx)) => (|| {
+                        let midx: usize = midx.parse().ok()?;
+                        let kidx: usize = kidx.parse().ok()?;
+                        let module = cfg_module_names().get(midx)?.clone();
+                        let key = cfg_module_keys(&module).get(kidx)?.clone();
+                        let value = fcfg_current_value(Some(&module), &key)?;
+                        let action = match (value.is_array(), op) {
+                            (true, "add") => "list_add",
+                            (true, "set") => "list_set",
+                            (false, "add") => "dict_add",
+                            (false, "set") => "dict_set",
+                            _ => return None,
+                        };
+                        Some((
+                            Some(module),
+                            key,
+                            format!("cfg_mview_{midx}_{kidx}"),
+                            action.into(),
+                        ))
+                    })(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+        if data.starts_with("cfg_long_")
+            || data.starts_with("cfg_llong_")
+            || data.starts_with("cfg_mlong_")
+            || data.starts_with("cfg_mllong_")
+        {
+            let Some((module, key, back_data, action)) = long_target else {
+                answer(
+                    Some(if ru {
+                        "❌ Ключ не найден".into()
+                    } else {
+                        "❌ Key not found".into()
+                    }),
+                    true,
+                )
+                .await;
+                return;
+            };
+            if cb.from_id != st.ctx.owner_id() {
+                answer(
+                    Some(if ru {
+                        "🔒 Длинный ввод — только для владельца".into()
+                    } else {
+                        "🔒 Long input is owner-only".into()
+                    }),
+                    true,
+                )
+                .await;
+                return;
+            }
+            if module.is_none() && system::is_protected_config_key(&key) {
+                answer(
+                    Some(if ru {
+                        "❌ Этот ключ защищён".into()
+                    } else {
+                        "❌ This key is protected".into()
+                    }),
+                    true,
+                )
+                .await;
+                return;
+            }
+            let chat_id = cb.chat_id.or_else(|| {
+                cb.inline_message_id
+                    .as_deref()
+                    .and_then(inline::InlineMessageId::parse)
+                    .and_then(|id| id.owner_id)
+                    .and_then(|owner| {
+                        if owner < 0 {
+                            Some(-1_000_000_000_000i64 + owner)
+                        } else if owner == cb.from_id {
+                            Some(owner)
+                        } else {
+                            None
+                        }
+                    })
+            });
+            let pending = CfgPending {
+                module,
+                key,
+                back_data: back_data.clone(),
+                action,
+                chat_id,
+                from_id: cb.from_id,
+                expires: Instant::now() + CFG_PENDING_TTL,
+            };
+            if let Some(inline_id) = &cb.inline_message_id {
+                cfg_remember_form_message(&back_data, inline_id);
+            }
+            let (text, kb) = cfg_long_prompt(&pending, prefix, lang);
+            cfg_pending_arm(pending);
+            cfg_edit(text, kb, false).await;
+            answer(
+                Some(if ru {
+                    "📝 Отправь значение следующим сообщением".into()
+                } else {
+                    "📝 Send the value as your next message".into()
+                }),
+                false,
+            )
+            .await;
+            return;
+        }
         if let Some((text, kb, rich)) = cfg_screen(data, prefix, lang) {
             cfg_edit(text, kb, rich).await;
             if data.starts_with("cfg_reveal_") {
@@ -18722,6 +19140,399 @@ struct FcfgConfirm {
 
 static FCFG_CONFIRMS: std::sync::Mutex<Option<HashMap<String, FcfgConfirm>>> =
     std::sync::Mutex::new(None);
+
+/// Long cfg value by plain message (switch-inline is Telegram-
+/// capped at ~256 chars, so a long HTML info_custom_text cannot
+/// be typed into the Edit query at all): the 📝 button in the
+/// key view arms ONE pending capture; the owner's next own
+/// message in the same chat (when the chat is known) becomes
+/// the value whole -- up to Telegram's 4096-char message limit,
+/// the only bound left. Rules, by design:
+/// - owner only (the capture lives in the owner command path;
+///   sudo/admin pressing the button get an alert, because their
+///   messages never reach that path);
+/// - 5-minute TTL, checked lazily on the next message/callback
+///   (an expired pending simply stops capturing);
+/// - a message starting with the command prefix cancels the
+///   pending and runs as a command (a value that must start
+///   with the prefix can be sent with a leading space -- the
+///   typed parse trims it);
+/// - the exact word «отмена»/«cancel» cancels;
+/// - foreign messages never capture (owner path only), media /
+///   empty messages and messages in other chats leave the
+///   pending armed;
+/// - a validation error keeps the pending armed for a retry;
+/// - a new 📝 press replaces the previous pending.
+#[derive(Clone)]
+struct CfgPending {
+    module: Option<String>,
+    key: String,
+    back_data: String,
+    /// "set" | "list_add" | "list_set" | "dict_add" | "dict_set"
+    action: String,
+    chat_id: Option<i64>,
+    from_id: i64,
+    expires: Instant,
+}
+
+const CFG_PENDING_TTL: Duration = Duration::from_secs(300);
+
+static CFG_PENDING: std::sync::Mutex<Option<CfgPending>> =
+    std::sync::Mutex::new(None);
+
+fn cfg_pending_arm(pending: CfgPending) {
+    *CFG_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+}
+
+fn cfg_pending_peek() -> Option<CfgPending> {
+    let mut guard = CFG_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = guard.as_ref() {
+        if Instant::now() >= p.expires {
+            *guard = None;
+        }
+    }
+    guard.clone()
+}
+
+fn cfg_pending_clear() {
+    *CFG_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+#[derive(Debug, PartialEq)]
+enum CfgPendingDecision {
+    Capture,
+    Cancel,
+    Command,
+}
+
+fn cfg_pending_decision(text: &str, prefix: &str) -> CfgPendingDecision {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("отмена")
+        || trimmed.eq_ignore_ascii_case("cancel")
+    {
+        return CfgPendingDecision::Cancel;
+    }
+    if !prefix.is_empty() && text.starts_with(prefix) {
+        return CfgPendingDecision::Command;
+    }
+    CfgPendingDecision::Capture
+}
+
+/// Rebuild href premium emoji from the message's CustomEmoji
+/// entities (UTF-16 offsets, like every Telegram entity), so a
+/// value sent with real premium emoji is stored in the same
+/// `<a href="tg://emoji?id=N">fallback</a>` form the cfg switch
+/// path stores. Raw HTML typed as text passes through untouched.
+fn cfg_value_from_message(text: &str, custom_emoji: &[(i32, i32, i64)]) -> String {
+    if custom_emoji.is_empty() {
+        return text.to_string();
+    }
+    // UTF-16 offset -> byte offset map (offset of each char).
+    let mut byte_of_utf16: HashMap<usize, usize> = HashMap::new();
+    let mut u16_pos = 0usize;
+    for (byte_pos, ch) in text.char_indices() {
+        byte_of_utf16.insert(u16_pos, byte_pos);
+        u16_pos += ch.len_utf16();
+    }
+    byte_of_utf16.insert(u16_pos, text.len());
+    let mut spans: Vec<(usize, usize, i64)> = custom_emoji
+        .iter()
+        .filter_map(|(offset, length, id)| {
+            let start = *byte_of_utf16.get(&(*offset as usize))?;
+            let end = *byte_of_utf16
+                .get(&((*offset + *length) as usize))?;
+            (start < end).then_some((start, end, *id))
+        })
+        .collect();
+    spans.sort();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    for (start, end, id) in spans {
+        if start < pos {
+            continue;
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str(&format!(
+            "<a href=\"tg://emoji?id={id}\">{}</a>",
+            &text[start..end]
+        ));
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Pending message -> the same FcfgConfirm the switch-inline
+/// article would mint, with the same typing/validation:
+/// set = fcfg_parse_typed against the current value (a string
+/// key keeps the message whole, HTML and href emoji included);
+/// list_add/dict values = fcfg_parse_plain; list_set takes
+/// «<index> <value>», dict_add/dict_set «<subkey> <value>»,
+/// exactly like the fcfg inline grammar.
+fn cfg_pending_confirm(
+    pending: &CfgPending,
+    raw: &str,
+    lang: &str,
+) -> Result<FcfgConfirm, String> {
+    let ru = lang == "ru";
+    let current = fcfg_current_value(pending.module.as_deref(), &pending.key);
+    let confirm = |value: Json, subkey: Option<String>, index: Option<usize>| {
+        FcfgConfirm {
+            action: pending.action.clone(),
+            module: pending.module.clone(),
+            key: pending.key.clone(),
+            value,
+            subkey,
+            index,
+            back_data: pending.back_data.clone(),
+        }
+    };
+    match pending.action.as_str() {
+        "set" => {
+            let value_str = system::strip_formatting(raw);
+            let value = fcfg_parse_typed(&value_str, current.as_ref())
+                .map_err(|_| {
+                    if ru {
+                        "❌ Ошибка валидации значения".to_string()
+                    } else {
+                        "❌ Value validation error".to_string()
+                    }
+                })?;
+            Ok(confirm(value, None, None))
+        }
+        "list_add" => Ok(confirm(
+            fcfg_parse_plain(&system::strip_formatting(raw)),
+            None,
+            None,
+        )),
+        "list_set" => {
+            let mut it = raw.trim().splitn(2, char::is_whitespace);
+            let index: usize = it
+                .next()
+                .and_then(|n| n.trim().parse().ok())
+                .ok_or_else(|| {
+                    if ru {
+                        "❌ Формат: <индекс> <значение>".to_string()
+                    } else {
+                        "❌ Format: <index> <value>".to_string()
+                    }
+                })?;
+            let value_str = it.next().map(str::trim).filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    if ru {
+                        "❌ Формат: <индекс> <значение>".to_string()
+                    } else {
+                        "❌ Format: <index> <value>".to_string()
+                    }
+                })?;
+            let len = current
+                .as_ref()
+                .and_then(Json::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if index >= len {
+                return Err(if ru {
+                    format!("❌ Индекс {index} вне списка (длина {len})")
+                } else {
+                    format!("❌ Index {index} out of list (len {len})")
+                });
+            }
+            Ok(confirm(
+                fcfg_parse_plain(&system::strip_formatting(value_str)),
+                None,
+                Some(index),
+            ))
+        }
+        "dict_add" | "dict_set" => {
+            let mut it = raw.trim().splitn(2, char::is_whitespace);
+            let subkey = it.next().map(str::trim).filter(|v| !v.is_empty());
+            let value_str = it.next().map(str::trim).filter(|v| !v.is_empty());
+            let (Some(subkey), Some(value_str)) = (subkey, value_str) else {
+                return Err(if ru {
+                    "❌ Формат: <ключ> <значение>".to_string()
+                } else {
+                    "❌ Format: <key> <value>".to_string()
+                });
+            };
+            Ok(confirm(
+                fcfg_parse_plain(&system::strip_formatting(value_str)),
+                Some(subkey.to_string()),
+                None,
+            ))
+        }
+        _ => Err("❌ unknown pending action".into()),
+    }
+}
+
+/// Prompt screen shown in the cfg form after the 📝 press.
+fn cfg_long_prompt(
+    pending: &CfgPending,
+    prefix: &str,
+    lang: &str,
+) -> (String, inline::InlineKeyboard) {
+    let ru = lang == "ru";
+    let scope = match &pending.module {
+        Some(m) => format!("{m}.{}", pending.key),
+        None => pending.key.clone(),
+    };
+    let format_hint = match pending.action.as_str() {
+        "list_set" => {
+            if ru {
+                "\nФормат: <code>&lt;индекс&gt; &lt;значение&gt;</code>"
+            } else {
+                "\nFormat: <code>&lt;index&gt; &lt;value&gt;</code>"
+            }
+        }
+        "dict_add" | "dict_set" => {
+            if ru {
+                "\nФормат: <code>&lt;ключ&gt; &lt;значение&gt;</code>"
+            } else {
+                "\nFormat: <code>&lt;key&gt; &lt;value&gt;</code>"
+            }
+        }
+        _ => "",
+    };
+    let text = if ru {
+        format!(
+            "{} <b>Длинное значение</b> для <code>{}</code>\nОтправь следующим сообщением в этот чат — оно запишется целиком (до 4096 символов, HTML и premium emoji можно).{format_hint}\n<blockquote>Жду 5 минут. Отмена: кнопка ниже, слово «отмена» или любая команда с префиксом <code>{}</code>.</blockquote>",
+            tg("5334882760735598374", "📝"),
+            esc(&scope),
+            esc(prefix),
+        )
+    } else {
+        format!(
+            "{} <b>Long value</b> for <code>{}</code>\nSend it as your next message in this chat -- it is stored whole (up to 4096 chars, HTML and premium emoji welcome).{format_hint}\n<blockquote>Waiting 5 minutes. Cancel: the button below, the word \"cancel\", or any command with the <code>{}</code> prefix.</blockquote>",
+            tg("5334882760735598374", "📝"),
+            esc(&scope),
+            esc(prefix),
+        )
+    };
+    let kb = inline::InlineKeyboard::new().row(vec![
+        inline::InlineButton::callback(
+            if ru { "❌ Отмена" } else { "❌ Cancel" },
+            format!("cfg_longcancel_{}", pending.back_data),
+        )
+        .with_style(inline::ButtonStyle::Danger),
+    ]);
+    (text, kb)
+}
+
+/// Redraw every saved cfg form message showing `back_data` from
+/// the live config (same msg_manager redraw as a chosen fcfg).
+async fn cfg_redraw_saved_forms(
+    st: &Arc<State>,
+    back_data: &str,
+    prefix: &str,
+    lang: &str,
+) {
+    let saved_ids = cfg_saved_form_messages(back_data);
+    if saved_ids.is_empty() {
+        return;
+    }
+    let Some(token) = st.cfg.lock().await.inline_bot_token.clone() else {
+        return;
+    };
+    let Some((text, kb, rich)) = cfg_screen(back_data, prefix, lang) else {
+        return;
+    };
+    let bot = inline::BotApiClient::new(token);
+    for saved_id in &saved_ids {
+        cfg_edit_inline_message(&bot, st, saved_id, &text, &kb, rich).await;
+    }
+}
+
+/// Owner-message capture for an armed long-value pending.
+/// Returns true when the message was consumed (applied, cancel
+/// word, or validation error with the pending kept armed).
+async fn cfg_pending_capture(
+    msg: &Message,
+    st: &Arc<State>,
+    prefix: &str,
+    lang: &str,
+) -> bool {
+    let Some(pending) = cfg_pending_peek() else {
+        return false;
+    };
+    if msg.via_bot_id().is_some() {
+        return false;
+    }
+    let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
+    if let Some(want) = pending.chat_id {
+        if want != chat_id {
+            return false;
+        }
+    }
+    let text = msg.text().to_string();
+    if text.trim().is_empty() {
+        return false;
+    }
+    match cfg_pending_decision(&text, prefix) {
+        CfgPendingDecision::Command => {
+            cfg_pending_clear();
+            false
+        }
+        CfgPendingDecision::Cancel => {
+            cfg_pending_clear();
+            edit(msg, if lang == "ru" {
+                "❌ Ввод длинного значения отменён"
+            } else {
+                "❌ Long value input cancelled"
+            })
+            .await;
+            cfg_redraw_saved_forms(st, &pending.back_data, prefix, lang).await;
+            true
+        }
+        CfgPendingDecision::Capture => {
+            let custom_emoji: Vec<(i32, i32, i64)> = msg
+                .fmt_entities()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|e| match e {
+                            grammers_tl_types::enums::MessageEntity::CustomEmoji(t) => {
+                                Some((t.offset, t.length, t.document_id))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let raw = cfg_value_from_message(&text, &custom_emoji);
+            match cfg_pending_confirm(&pending, &raw, lang) {
+                Ok(confirm) => {
+                    cfg_pending_clear();
+                    let (was_now, _kb) = fcfg_apply_confirm(&confirm, lang);
+                    reload_cfg(st).await;
+                    edit(msg, &was_now).await;
+                    cfg_redraw_saved_forms(
+                        st,
+                        &pending.back_data,
+                        prefix,
+                        lang,
+                    )
+                    .await;
+                    true
+                }
+                Err(error) => {
+                    // Pending stays armed: fix the value and send
+                    // again, or cancel.
+                    edit(
+                        msg,
+                        &format!(
+                            "{error}\n{}",
+                            if lang == "ru" {
+                                "Отправь значение ещё раз или «отмена»."
+                            } else {
+                                "Send the value again or \"cancel\"."
+                            }
+                        ),
+                    )
+                    .await;
+                    true
+                }
+            }
+        }
+    }
+}
 
 fn fcfg_register_confirm(confirm: FcfgConfirm) -> String {
     let id = inline::random_hex(8);
@@ -18980,9 +19791,11 @@ fn fcfg_inline_articles(
         }
         None
     };
-    let trunc = |text: &str, max: usize| -> String {
-        text.chars().take(max).collect()
-    };
+    // Article titles/descriptions carry the value WHOLE: the
+    // switch-inline query itself is Telegram-capped at ~256
+    // chars, so nothing here needs a smaller artificial cut
+    // (the old trunc 30/50 hid what was about to be written).
+    // Longer values go through the cfg long-input button.
     match action_type.as_str() {
         "set" => {
             let split: Vec<&str> = if module_mode {
@@ -19031,7 +19844,7 @@ fn fcfg_inline_articles(
                     let title = format!(
                         "✅ Set: {scope_prefix}{} = {}",
                         target.key,
-                        trunc(&value_str, 50)
+                        value_str.clone()
                     );
                     vec![article(
                         FcfgConfirm {
@@ -19046,7 +19859,7 @@ fn fcfg_inline_articles(
                         title,
                     )]
                 }
-                Err(e) => error_article(format!("❌ Ошибка: {}", trunc(&e, 50))),
+                Err(e) => error_article(format!("❌ Ошибка: {e}")),
             }
         }
         "list" | "dict" => {
@@ -19108,9 +19921,9 @@ fn fcfg_inline_articles(
                     let Some(value_str) = value_str else { return vec![] };
                     let value_str = system::strip_formatting(value_str);
                     let title = if ru {
-                        format!("➕ Добавить: {}", trunc(&value_str, 50))
+                        format!("➕ Добавить: {value_str}")
                     } else {
-                        format!("➕ Append: {}", trunc(&value_str, 50))
+                        format!("➕ Append: {value_str}")
                     };
                     vec![article(
                         confirm("list_add", fcfg_parse_plain(&value_str), None, None),
@@ -19129,9 +19942,9 @@ fn fcfg_inline_articles(
                         );
                     };
                     let title = if ru {
-                        format!("🔑 Добавить ключ: {subkey} = {}", trunc(dict_value, 30))
+                        format!("🔑 Добавить ключ: {subkey} = {dict_value}")
                     } else {
-                        format!("🔑 Add key: {subkey} = {}", trunc(dict_value, 30))
+                        format!("🔑 Add key: {subkey} = {dict_value}")
                     };
                     vec![article(
                         confirm(
@@ -19160,7 +19973,7 @@ fn fcfg_inline_articles(
                         .enumerate()
                         .take(50)
                         .map(|(index, item)| {
-                            let shown = trunc(&item.to_string().trim_matches('"').to_string(), 50);
+                            let shown = item.to_string().trim_matches('"').to_string();
                             let title = if ru {
                                 format!("🗑️ Удалить элемент {index}: {shown}")
                             } else {
@@ -19202,10 +20015,8 @@ fn fcfg_inline_articles(
                                 ),
                                 title,
                             );
-                            result["description"] = json!(format!(
-                                "Значение: {}...",
-                                trunc(&value.to_string(), 50)
-                            ));
+                            result["description"] =
+                                json!(format!("Значение: {value}"));
                             result
                         })
                         .collect()
@@ -19229,16 +20040,16 @@ fn fcfg_inline_articles(
                         .enumerate()
                         .take(50)
                         .map(|(index, item)| {
-                            let old = trunc(&item.to_string().trim_matches('"').to_string(), 30);
+                            let old = item.to_string().trim_matches('"').to_string();
                             let title = if ru {
                                 format!(
                                     "✏️ Заменить элемент {index}: {old} → {}",
-                                    trunc(&value_str, 30)
+                                    value_str
                                 )
                             } else {
                                 format!(
                                     "✏️ Replace element {index}: {old} → {}",
-                                    trunc(&value_str, 30)
+                                    value_str
                                 )
                             };
                             article(
@@ -19270,16 +20081,16 @@ fn fcfg_inline_articles(
                     obj.iter()
                         .take(50)
                         .map(|(subkey, old_value)| {
-                            let old = trunc(&old_value.to_string().trim_matches('"').to_string(), 30);
+                            let old = old_value.to_string().trim_matches('"').to_string();
                             let title = if ru {
                                 format!(
                                     "✏️ Установить ключ {subkey}: {old} → {}",
-                                    trunc(&value_str, 30)
+                                    value_str
                                 )
                             } else {
                                 format!(
                                     "✏️ Set key {subkey}: {old} → {}",
-                                    trunc(&value_str, 30)
+                                    value_str
                                 )
                             };
                             article(
@@ -19412,17 +20223,29 @@ fn fcfg_apply_confirm(confirm: &FcfgConfirm, lang: &str) -> (String, inline::Inl
         }
     }
     write_config_value(&cfg);
+    // Was/now shows both values WHOLE (the old take(40) cut a
+    // long info_custom_text to a stub). If was+now together
+    // exceed Telegram's 4096-char message limit, the sending
+    // layer falls back to a truncated render -- config.json
+    // still holds the full value either way.
     let display = |value: &Json| -> String {
         let text = match value {
             Json::String(s) => s.clone(),
             other => other.to_string(),
         };
-        esc(&text.chars().take(40).collect::<String>())
+        esc(&text)
+    };
+    let quote = if display(&old_value).chars().count()
+        + display(&new_value).chars().count() > 300
+    {
+        "blockquote expandable"
+    } else {
+        "blockquote"
     };
     let scope_label = confirm.module.as_deref().unwrap_or("kernel");
     let text = if ru {
         format!(
-            "{} Ключ <code>{}</code> модуля <code>{}</code> <b>обновлён!</b>\n<blockquote><i>Было: {}</i>\n<b>Стало:</b> <code>{}</code></blockquote>",
+            "{} Ключ <code>{}</code> модуля <code>{}</code> <b>обновлён!</b>\n<{quote}><i>Было: {}</i>\n<b>Стало:</b> <code>{}</code></blockquote>",
             tg("5238156910363950406", "✏️"),
             esc(&confirm.key),
             esc(scope_label),
@@ -19431,7 +20254,7 @@ fn fcfg_apply_confirm(confirm: &FcfgConfirm, lang: &str) -> (String, inline::Inl
         )
     } else {
         format!(
-            "✏️ Key <code>{}</code> of module <code>{}</code> <b>updated!</b>\n<blockquote><i>Was: {}</i>\n<b>Now:</b> <code>{}</code></blockquote>",
+            "✏️ Key <code>{}</code> of module <code>{}</code> <b>updated!</b>\n<{quote}><i>Was: {}</i>\n<b>Now:</b> <code>{}</code></blockquote>",
             esc(&confirm.key),
             esc(scope_label),
             display(&old_value),
@@ -19479,14 +20302,23 @@ async fn cfg_edit_inline_message(
     } else {
         text.to_string()
     };
-    let _ = bot
-        .edit_message_text(
-            &inline::EditTarget::InlineMessage(inline_id.to_string()),
-            &plain,
-            Some("HTML"),
-            Some(kb),
-        )
-        .await;
+    let target = inline::EditTarget::InlineMessage(inline_id.to_string());
+    if bot
+        .edit_message_text(&target, &plain, Some("HTML"), Some(kb))
+        .await
+        .is_err()
+        && plain.chars().count() > 4000
+    {
+        // Telegram 4096 fallback render only; stored value whole.
+        let _ = bot
+            .edit_message_text(
+                &target,
+                &loader::truncate_html(&plain, 4000),
+                Some("HTML"),
+                Some(kb),
+            )
+            .await;
+    }
 }
 
 /// Switch-inline system heads: config writes (fcfg), terminal stdin,
@@ -19641,9 +20473,16 @@ async fn handle_switch_chosen(
                     // confirmation goes to the owner's bot PM, like
                     // the original chosen_result_handler, and the
                     // article message is deleted by the watcher.
-                    let _ = bot.send_message(
+                    if bot.send_message(
                         st.owner_id(), &text, Some("HTML"), None,
-                    ).await;
+                    ).await.is_err() && text.chars().count() > 4000 {
+                        // Telegram 4096 fallback render only.
+                        let _ = bot.send_message(
+                            st.owner_id(),
+                            &loader::truncate_html(&text, 4000),
+                            Some("HTML"), None,
+                        ).await;
+                    }
                 }
             }
             return true;
@@ -21380,6 +22219,69 @@ mod integrator_tests {
         assert!(!config_is_placeholder(&cfg));
     }
 
+
+    #[test]
+    fn cfg_long_value_pending_decision_and_emoji() {
+        assert_eq!(cfg_pending_decision("отмена", "."),
+            CfgPendingDecision::Cancel);
+        assert_eq!(cfg_pending_decision(" Cancel ", "."),
+            CfgPendingDecision::Cancel);
+        assert_eq!(cfg_pending_decision(".ping", "."),
+            CfgPendingDecision::Command);
+        assert_eq!(cfg_pending_decision(" .starts with dot value", "."),
+            CfgPendingDecision::Capture);
+        assert_eq!(cfg_pending_decision("<b>long</b>", "."),
+            CfgPendingDecision::Capture);
+        // CustomEmoji entity (UTF-16 offsets) -> href form stored.
+        let text = "a 🔥 b";
+        let out = cfg_value_from_message(text, &[(2, 2, 12345)]);
+        assert_eq!(out, "a <a href=\"tg://emoji?id=12345\">🔥</a> b");
+        // Raw HTML passes through untouched.
+        let html = "<a href=\"tg://emoji?id=9\">✏️</a> x";
+        assert_eq!(cfg_value_from_message(html, &[]), html);
+    }
+
+    #[test]
+    fn info_banner_plan_like_original() {
+        let exists = |p: &str| p == "img/info.png" || p == "/tmp/banner.jpg";
+        // URL + quote -> webpage media; URL alone -> photo upload.
+        assert_eq!(
+            info_banner_plan("https://x/y.jpg", true, exists).0,
+            Some(InfoBanner::WebPage("https://x/y.jpg".into())));
+        assert_eq!(
+            info_banner_plan("https://x/y.jpg", false, exists).0,
+            Some(InfoBanner::PhotoUrl("https://x/y.jpg".into())));
+        // Existing local path -> photo file.
+        assert_eq!(
+            info_banner_plan("/tmp/banner.jpg", true, exists).0,
+            Some(InfoBanner::PhotoFile("/tmp/banner.jpg".into())));
+        // Non-empty garbage -> img/info.png fallback.
+        let (banner, effective) = info_banner_plan("nope", false, exists);
+        assert_eq!(banner, Some(InfoBanner::PhotoFile("img/info.png".into())));
+        assert_eq!(effective, "img/info.png");
+        // Empty -> no banner; garbage without default -> none,
+        // but rich_files still gets the raw value (original).
+        assert_eq!(info_banner_plan("", true, exists).0, None);
+        let (banner, effective) =
+            info_banner_plan("nope", false, |_| false);
+        assert_eq!(banner, None);
+        assert_eq!(effective, "nope");
+        // Bool stored as string still reads.
+        assert!(info_cfg_bool(&json!({"k": "true"}), "k"));
+        assert!(!info_cfg_bool(&json!({"k": "false"}), "k"));
+        assert!(info_cfg_bool(&json!({"k": true}), "k"));
+        // Rich files: only referenced ids, banner_url injected.
+        let entries = info_rich_file_entries(
+            "<img src=\"tg://photo?id=banner_url\"/> <img src=\"tg://photo?id=hero\"/>",
+            &json!({"hero": "https://x/h.jpg", "stale": "https://x/s.jpg"}),
+            "https://x/banner.jpg",
+        );
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries.iter().any(|e| e["id"] == "banner_url"
+            && e["file_url"] == "https://x/banner.jpg"));
+        assert!(entries.iter().any(|e| e["id"] == "hero"));
+    }
+
     #[test]
     fn fcfg_set_redraws_form_from_live_config() {
         // Temp config via RCUB_CONFIG (restored after): kernel key
@@ -21431,6 +22333,117 @@ mod integrator_tests {
                  "chosen-inline-2".to_string()]);
         assert!(cfg_saved_form_messages("cfg_menu").is_empty());
         cfg_forget_form_message("cfg_view_0");
+
+
+        // ---- long values (>1000 chars HTML) end to end ----
+        let long_html = format!(
+            "<b>{}</b> <a href=\"tg://emoji?id=5334673106202010226\">✏️</a> {}конец",
+            "длинный ".repeat(80),
+            "текст ".repeat(80),
+        );
+        assert!(long_html.chars().count() > 1000);
+        // 1) Pending long input (the 📝 button path) for a
+        // module string key: same typing as fcfg set, stored
+        // whole, was/now and key view show it whole.
+        let pending = CfgPending {
+            module: Some("MCUB_info".into()),
+            key: "info_custom_text".into(),
+            back_data: "cfg_mview_0_3".into(),
+            action: "set".into(),
+            chat_id: Some(1),
+            from_id: 1,
+            expires: Instant::now() + CFG_PENDING_TTL,
+        };
+        let confirm = cfg_pending_confirm(&pending, &long_html, "ru")
+            .expect("pending confirm");
+        assert_eq!(confirm.value, json!(long_html));
+        let (was_now, _) = fcfg_apply_confirm(&confirm, "ru");
+        assert!(was_now.contains(&esc(&long_html)),
+            "was/now must show the full value");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        let disk_cfg: Json = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(
+            disk_cfg["module_configs"]["MCUB_info"]["info_custom_text"],
+            json!(long_html),
+            "config.json holds the value whole");
+        let view = system::cfg_key_text(
+            Some("MCUB_info"), "info_custom_text", false, "ru")
+            .expect("key view");
+        assert!(view.contains(&esc(&long_html)),
+            "key view must show the full value");
+        // 2) List/dict long add/set through the same pending.
+        let mut cfg_now = read_config_value();
+        cfg_now["aaa_list"] = json!(["short"]);
+        cfg_now["aaa_dict"] = json!({});
+        write_config_value(&cfg_now);
+        let mk_pending = |action: &str| CfgPending {
+            module: None,
+            key: if action.starts_with("list") {
+                "aaa_list".into()
+            } else {
+                "aaa_dict".into()
+            },
+            back_data: "cfg_view_0".into(),
+            action: action.into(),
+            chat_id: None,
+            from_id: 1,
+            expires: Instant::now() + CFG_PENDING_TTL,
+        };
+        let c = cfg_pending_confirm(
+            &mk_pending("list_add"), &long_html, "ru").unwrap();
+        let _ = fcfg_apply_confirm(&c, "ru");
+        let c = cfg_pending_confirm(
+            &mk_pending("list_set"), &format!("0 {long_html}"), "ru")
+            .unwrap();
+        let _ = fcfg_apply_confirm(&c, "ru");
+        assert!(cfg_pending_confirm(
+            &mk_pending("list_set"), &format!("9 {long_html}"), "ru")
+            .is_err());
+        let c = cfg_pending_confirm(
+            &mk_pending("dict_add"),
+            &format!("sub {long_html}"), "ru").unwrap();
+        let _ = fcfg_apply_confirm(&c, "ru");
+        let disk_cfg: Json = serde_json::from_str(
+            &std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk_cfg["aaa_list"][0], json!(long_html));
+        assert_eq!(disk_cfg["aaa_list"][1], json!(long_html));
+        assert_eq!(disk_cfg["aaa_dict"]["sub"], json!(long_html));
+        // 3) .fcfg command with a long HTML value: quotes and
+        // spacing survive verbatim, output shows it whole.
+        let out = system::handle_system(
+            "fcfg",
+            &format!("MCUB_info info_custom_text {long_html}"),
+            ".", "ru").expect("fcfg output");
+        assert!(out.contains(&esc(&long_html)),
+            "fcfg output must show the full value: {out}");
+        let disk_cfg: Json = serde_json::from_str(
+            &std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk_cfg["module_configs"]["MCUB_info"]["info_custom_text"],
+            json!(long_html));
+        // 4) Button labels carry the full key name (no 15 cut).
+        let mut cfg_now = read_config_value();
+        cfg_now["a_very_long_kernel_key_name_here"] = json!("v");
+        write_config_value(&cfg_now);
+        let (_, kb, _) = cfg_screen("cfg_kernel_0", ".", "ru")
+            .expect("kernel list");
+        let labels: Vec<&str> = kb.rows.iter().flatten()
+            .map(|b| b.text.as_str()).collect();
+        assert!(labels.contains(&"a_very_long_kernel_key_name_here"),
+            "{labels:?}");
+        // 5) The 📝 long button is present in the module key view.
+        let names = cfg_module_names();
+        let midx = names.iter().position(|n| n == "MCUB_info").unwrap();
+        let keys = cfg_module_keys("MCUB_info");
+        let kidx = keys.iter()
+            .position(|k| k == "info_custom_text").unwrap();
+        let (_, kb, _) = cfg_screen(
+            &format!("cfg_mview_{midx}_{kidx}"), ".", "ru")
+            .expect("module key view");
+        let labels: Vec<&str> = kb.rows.iter().flatten()
+            .map(|b| b.text.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("Длинное значение")),
+            "{labels:?}");
 
         match prev {
             Some(v) => std::env::set_var("RCUB_CONFIG", v),

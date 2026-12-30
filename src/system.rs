@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.22";
+pub const VERSION: &str = "2.4.23";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -843,7 +843,12 @@ fn masked(key: &str, value: &Json) -> String {
     if SECRET_KEYS.contains(&key) {
         return "•".repeat(key.chars().count());
     }
-    trunc(&value.display(), 200)
+    // No artificial cap: the full value is shown (a >200-char
+    // info_custom_text used to be cut here). Only Telegram's own
+    // message limit can shorten the rendered message, and the
+    // edit layer falls back to a truncated render then -- the
+    // value in config.json always stays whole.
+    value.display()
 }
 
 pub fn masked_cfg(cfg: &Json, key: &str, value: &Json) -> String {
@@ -4437,7 +4442,32 @@ fn fcfg_protected(lang: &str) -> String {
     )
 }
 
-fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang: &str) -> String {
+/// Remainder of `args` after skipping `n` whitespace-separated
+/// tokens, verbatim (inner spacing, quotes and newlines kept).
+/// A value wrapped in one pair of matching quotes with no same
+/// quote inside is unwrapped, like split_args used to do.
+fn raw_value_after_tokens(args: &str, n: usize) -> Option<String> {
+    let mut rest = args;
+    for _ in 0..n {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace)?;
+        rest = &rest[end..];
+    }
+    let value = rest.trim();
+    if value.len() >= 2 {
+        let bytes = value.as_bytes();
+        let q = bytes[0];
+        if (q == b'"' || q == b'\'')
+            && bytes[value.len() - 1] == q
+            && !value[1..value.len() - 1].contains(q as char)
+        {
+            return Some(value[1..value.len() - 1].to_string());
+        }
+    }
+    Some(value.to_string())
+}
+
+fn fcfg_cmd(cfg: &mut Json, tokens: &[String], args: &str, _prefix: &str, lang: &str) -> String {
     let ok = tg("5118861066981344121", "✅");
     let cross = tg("5370843963559254781", "❌");
     let trash = tg("5359741159566484212", "🗳");
@@ -4491,7 +4521,16 @@ fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang:
         return not_enough;
     }
     let key = rest[0].clone();
-    let value_raw = rest[1..].join(" ");
+    // The value is taken VERBATIM from the raw command text, not
+    // re-joined from split_args tokens: tokenizing stripped the
+    // quotes out of href="tg://emoji?id=..." and collapsed every
+    // newline/space run, mangling long HTML values (the whole
+    // point of `.fcfg MCUB_info info_custom_text <long html>`).
+    // No length cap here either -- the only bound is Telegram's
+    // own 4096-char message limit on the command itself.
+    let consumed = tokens.len() - rest.len() + 1;
+    let value_raw = raw_value_after_tokens(args, consumed)
+        .unwrap_or_else(|| rest[1..].join(" "));
     // Current container.
     let module_known = module.as_ref().map(|m| {
         SYSTEM_MODULES.contains(&m.as_str())
@@ -11053,11 +11092,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.22"), "{after}");
+            "Restart successful! Current version: v2.4.23"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.22"), "{bare}");
+            "Restart successful! Current version: v2.4.23"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.
@@ -11249,6 +11288,26 @@ mod tests {
         let labels: Vec<&str> = buttons[0].iter().map(|(l, _, _)| l.as_str()).collect();
         assert_eq!(labels.first().copied(), Some("<"));
         assert_eq!(labels.last().copied(), Some(">"));
+    }
+
+    #[test]
+    fn cfg_long_value_shown_and_parsed_whole() {
+        // masked(): no 200-char cut on a long value.
+        let long = "x".repeat(1500);
+        assert_eq!(masked("info_custom_text", &Json::Str(long.clone())), long);
+        // Key view shows the full value too.
+        let cfg = Json::Obj(vec![]);
+        let view = cfg_key_view(&cfg, Some("MCUB_info"),
+            "info_custom_text", &Json::Str(long.clone()), "ru");
+        assert!(view.contains(&long), "key view cut the value");
+        // .fcfg value is verbatim: href quotes + spacing survive.
+        let args = "MCUB_info info_custom_text <a href=\"tg://emoji?id=9\">✏️</a>  a  b";
+        assert_eq!(
+            raw_value_after_tokens(args, 2).unwrap(),
+            "<a href=\"tg://emoji?id=9\">✏️</a>  a  b");
+        assert_eq!(
+            raw_value_after_tokens("-m MCUB_info set k \"quoted\"", 4).unwrap(),
+            "quoted");
     }
 
     #[test]
