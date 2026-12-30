@@ -1585,8 +1585,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.24"
-_VERSION_TUPLE = (2, 4, 24)
+_VERSION = "2.4.25"
+_VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -8003,7 +8003,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.24"})
+        url, headers={"User-Agent": "RCUB/2.4.25"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -19410,9 +19410,16 @@ def _save_dist_cache():
         pass
 
 
-def _pip_failed_recently(spec):
+def _pip_failed_recently(spec, upgrade=False):
     entry = _load_dist_cache().get(_norm_dist(_spec_name(spec)))
     if not isinstance(entry, dict):
+        return False
+    if upgrade and not entry.get("upgrade"):
+        # A failed plain install must not block the version-skew
+        # repair upgrade (Vplay/aiohttp RequestKey): it is a
+        # different operation and the module is dead without it.
+        # A failed upgrade itself still negative-caches, so a
+        # broken package does not cost a pip run every restart.
         return False
     try:
         failed_at = float(entry.get("failed_at") or 0)
@@ -19421,11 +19428,12 @@ def _pip_failed_recently(spec):
     return 0 <= time.time() - failed_at < _PIP_FAIL_TTL
 
 
-def _pip_mark_failed(packages, error=""):
+def _pip_mark_failed(packages, error="", upgrade=False):
     cache = _load_dist_cache()
     for spec in packages:
         cache[_norm_dist(_spec_name(spec))] = {
-            "failed_at": time.time(), "error": str(error)[-500:]}
+            "failed_at": time.time(), "error": str(error)[-500:],
+            "upgrade": bool(upgrade)}
     _save_dist_cache()
 
 
@@ -19624,13 +19632,21 @@ def _pip_verify(packages):
     return verified
 
 
-def _pip_install(packages, force=False):
+def _pip_install(packages, force=False, upgrade=False,
+                 reinstall=False):
     """Install pip specs; framework names never reach pip.
 
     force (missing-import retry): exec just proved the import is
     missing, so an earlier "install" in this load that landed
     somewhere invisible must not block one more attempt.
+    upgrade/reinstall (version-skew repair): the package IS
+    installed but too old / partially overwritten
+    (`cannot import name 'RequestKey' from 'aiohttp.helpers'`),
+    so a plain install is a pip no-op; --upgrade, then
+    --force-reinstall when even the latest metadata lies.
     """
+    extra = (("--upgrade",) if upgrade else ()) + \
+        (("--force-reinstall",) if reinstall else ())
     wanted = []
     for pkg in packages or []:
         pkg = _canonical_spec(str(pkg).strip())
@@ -19656,7 +19672,7 @@ def _pip_install(packages, force=False):
         if pkg in _PIP_TRIED and not force:
             _log("[deps] pip %s already tried in this load, skipped"
                  % pkg)
-        elif _pip_failed_recently(pkg):
+        elif _pip_failed_recently(pkg, upgrade):
             # Even on force: exec proved the import missing, but a
             # pip run that failed minutes ago will fail again and
             # costs seconds on EVERY restart (Vplay/ntgcalls made
@@ -19670,8 +19686,9 @@ def _pip_install(packages, force=False):
     if not todo:
         return False
     _PIP_TRIED.update(todo)
-    _log("pip install %s" % " ".join(todo))
-    ok, output = _pip_run(todo)
+    _log("pip install %s%s" % (" ".join(extra + ("",)) if extra
+                               else "", " ".join(todo)))
+    ok, output = _pip_run(todo, extra)
     if ok:
         verified = _pip_verify(todo)
         if len(verified) < len(todo):
@@ -19687,7 +19704,8 @@ def _pip_install(packages, force=False):
                  % (", ".join(p for p in todo
                               if p not in verified),
                     sys.executable))
-            ok, output = _pip_run(todo, ("--force-reinstall",))
+            ok, output = _pip_run(
+                todo, extra + ("--force-reinstall",))
             if ok:
                 verified = _pip_verify(todo)
         if verified:
@@ -19707,17 +19725,17 @@ def _pip_install(packages, force=False):
         if bare != todo[0]:
             _log("[deps] %s failed, retrying unpinned %s"
                  % (todo[0], bare))
-            ok, output = _pip_run([bare])
+            ok, output = _pip_run([bare], extra)
             if ok and _pip_verify([bare]):
                 _pip_mark_ok([bare])
                 return True
-        _pip_mark_failed(todo, output)
+        _pip_mark_failed(todo, output, upgrade)
         return False
     # One bad package must not poison the batch: retry singly and
     # negative-cache only the ones that really fail.
     installed_any = False
     for pkg in todo:
-        ok, output = _pip_run([pkg])
+        ok, output = _pip_run([pkg], extra)
         if ok and _pip_verify([pkg]):
             installed_any = True
             _pip_mark_ok([pkg])
@@ -19730,7 +19748,7 @@ def _pip_install(packages, force=False):
         if bare != pkg:
             _log("[deps] %s failed/unusable, retrying unpinned %s"
                  % (pkg, bare))
-            ok, output = _pip_run([bare])
+            ok, output = _pip_run([bare], extra)
             if ok and _pip_verify([bare]):
                 installed_any = True
                 _pip_mark_ok([bare])
@@ -19741,7 +19759,7 @@ def _pip_install(packages, force=False):
                  % (pkg, sys.executable))
         else:
             _log("pip install %s failed:\n%s" % (pkg, output[-2000:]))
-            _pip_mark_failed([pkg], output)
+            _pip_mark_failed([pkg], output, upgrade)
     if installed_any:
         importlib.invalidate_caches()
     return installed_any
@@ -19927,10 +19945,122 @@ def _install_module_deps(path):
     return _install_packages(_module_dep_packages(path))
 
 
+def _evict_package(top):
+    """Drop a top-level package from sys.modules after a repair
+    upgrade: the failed import left the OLD (partially
+    initialized) modules cached, so a retry without eviction
+    re-raises the same ImportError against the new files."""
+    for name in [n for n in list(sys.modules)
+                 if n == top or n.startswith(top + ".")]:
+        sys.modules.pop(name, None)
+    importlib.invalidate_caches()
+
+
+def _skew_target(error, full):
+    """(module, attr) for a version-skew ImportError, else None.
+
+    `cannot import name 'RequestKey' from 'aiohttp.helpers'`
+    (Vplay): aiohttp.helpers EXISTS, it is just older than the
+    code importing from it (RequestKey landed in aiohttp
+    3.14.4) or a partial upgrade overwrote half the package.
+    e.name is the source module, find_spec finds it, and the old
+    code returned "found, no pip needed" and retried into the
+    identical failure forever. A missing submodule of an
+    installed package (`import aiohttp.newthing`) is the same
+    skew. Circular/partially-initialized imports are not skew
+    and pip cannot fix them.
+    """
+    msg = str(error)
+    if "partially initialized" in msg or "circular" in msg:
+        return None
+    # Local code is never a pip distribution: a typo'd name in a
+    # sibling module / rcub internals must stay an honest
+    # ImportError, not `pip install rcub_modules`.
+    _top = (full or "").split(".")[0]
+    _m = re.search(r"from '([^']+)'", msg)
+    if _m:
+        _top = _m.group(1).split(".")[0]
+    if _top == "rcub_modules" or _top.startswith("rcub_"):
+        return None
+    try:
+        _spec = importlib.util.find_spec(_top) if _top else None
+        _origin = getattr(_spec, "origin", "") or ""
+        if _origin and os.path.abspath(_origin).startswith(
+                os.path.abspath(_MODULES_DIR) + os.sep):
+            return None
+    except Exception:
+        pass
+    match = re.search(
+        r"cannot import name '([^']+)' from '([^']+)'", msg)
+    if match:
+        return match.group(2), match.group(1)
+    if full and "." in full and _find_spec_safe(full.split(".")[0]) \
+            and not _find_spec_safe(full):
+        return full, None
+    return None
+
+
+def _repair_version_skew(error, full):
+    """Upgrade (then force-reinstall) the skewed distribution
+    and verify the exact name/submodule imports afterwards."""
+    target = _skew_target(error, full)
+    if not target:
+        return False
+    module_name, attr = target
+    top = module_name.split(".")[0]
+    pip_name = _IMPORT_TO_PIP.get(top, top)
+    _log("[deps] version skew: %s -- upgrading %s"
+         % (str(error)[:200], pip_name))
+
+    def _verify():
+        _refresh_sys_path()
+        _evict_package(top)
+        try:
+            module = importlib.import_module(module_name)
+        except Exception as e:
+            _log("[deps] skew verify: import %s still fails: %s"
+                 % (module_name, e))
+            return False
+        if attr and not hasattr(module, attr):
+            try:
+                importlib.import_module(
+                    module_name + "." + attr)
+                return True
+            except Exception:
+                _log("[deps] skew verify: %s has no %s (loaded "
+                     "from %s); an older copy may shadow the "
+                     "upgraded one on sys.path"
+                     % (module_name, attr,
+                        getattr(module, "__file__", "?")))
+                return False
+        return True
+
+    if _pip_install([pip_name], force=True, upgrade=True) \
+            and _verify():
+        _log("[deps] version skew repaired: %s upgraded"
+             % pip_name)
+        return True
+    # pip said ok (already latest) but the name is still
+    # missing: partial/corrupt install, metadata lying about
+    # the files. One force-reinstall through this interpreter.
+    if _pip_install([pip_name], force=True, upgrade=True,
+                    reinstall=True) and _verify():
+        _log("[deps] version skew repaired: %s force-reinstalled"
+             % pip_name)
+        return True
+    _log("[deps] version skew NOT repaired for %s; manual fix: "
+         "%s -m pip install -U --force-reinstall %s"
+         % (pip_name, sys.executable, pip_name))
+    return False
+
+
 def _install_for_missing_import(error):
     full = str(getattr(error, "name", "") or "")
     if not full:
-        return False
+        target = _skew_target(error, "")
+        if not target:
+            return False
+        full = target[0]
     parts = full.split(".")
     if parts[0] in sys.stdlib_module_names:
         return False
@@ -19946,9 +20076,13 @@ def _install_for_missing_import(error):
     # Installed but invisible beats pip: ntgcalls sitting in a
     # venv/user site this interpreter did not have on sys.path
     # (filled after startup, PYTHONNOUSERSITE, ...) only needs
-    # the path refresh, not a reinstall.
+    # the path refresh, not a reinstall. But a version skew
+    # (cannot import name X from an existing module) must NOT
+    # take this exit: the module is findable and still broken.
     _refresh_sys_path()
     importlib.invalidate_caches()
+    if _skew_target(error, full):
+        return _repair_version_skew(error, full)
     if _find_spec_safe(full):
         _log("[deps] %s found after sys.path refresh, no pip "
              "needed" % full)
@@ -19969,7 +20103,6 @@ def _install_for_missing_import(error):
             return _pip_install([_IMPORT_TO_PIP[candidate]],
                                 force=True)
     return _pip_install([parts[0]], force=True)
-
 
 
 def _hotaru_registry_nonempty():
@@ -22421,7 +22554,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.24:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.25:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -24550,6 +24683,174 @@ class UserMod(loader.Module):
             .unwrap_or_default();
         assert!(!cache.contains("\"py-tgcalls\": true"),
                 "stale positive cache kept: {cache}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn vplay_aiohttp_requestkey_version_skew_repaired() {
+        if !python3_available() {
+            return;
+        }
+        // Vplay on device: `cannot import name 'RequestKey' from
+        // 'aiohttp.helpers'` -- aiohttp.helpers exists but is
+        // older than the importing code (RequestKey: aiohttp
+        // 3.14.4+). find_spec said "found, no pip needed", the
+        // retry hit the identical failure, module dead. Now:
+        // skew detection -> pip install --upgrade aiohttp ->
+        // evict old aiohttp from sys.modules -> verify the exact
+        // name -> retry loads. A missing submodule of an
+        // installed package is the same skew. A recent PLAIN
+        // pip failure in the negative cache must not block the
+        // repair upgrade.
+        let base = temp_base("skew");
+        let modules = base.join("modules_loaded");
+        let fake = base.join("fake");
+        let site = base.join("site");
+        std::fs::create_dir_all(fake.join("pip")).unwrap();
+        std::fs::create_dir_all(site.join("aiohttp")).unwrap();
+        std::fs::create_dir_all(site.join("rcubskewpkg")).unwrap();
+        // Old aiohttp: helpers without RequestKey.
+        std::fs::write(site.join("aiohttp/__init__.py"), "").unwrap();
+        std::fs::write(site.join("aiohttp/helpers.py"),
+                       "class AppKey:\n    pass\n").unwrap();
+        std::fs::write(site.join("rcubskewpkg/__init__.py"), "")
+            .unwrap();
+        std::fs::write(fake.join("pip/__init__.py"), "").unwrap();
+        std::fs::write(
+            fake.join("pip/__main__.py"),
+            r#"
+import os, re, sys
+argv = sys.argv[1:]
+with open(os.environ["RCUB_FAKE_PIP_LOG"], "a") as f:
+    f.write(" ".join(argv) + "\n")
+if "--break-system-packages" not in argv:
+    print("error: externally-managed-environment", file=sys.stderr)
+    sys.exit(1)
+pkgs = [a for a in argv if not a.startswith("-")
+        and a not in ("install",)]
+site = os.environ["RCUB_FAKE_SITE"]
+for pkg in pkgs:
+    name = re.split(r"[\[<>=!~ ]", pkg, 1)[0]
+    if name == "aiohttp":
+        # Plain install of an already-installed aiohttp is a
+        # no-op; only --upgrade brings RequestKey.
+        if "--upgrade" in argv:
+            with open(os.path.join(site, "aiohttp", "helpers.py"),
+                      "w") as f:
+                f.write("class AppKey:\n    pass\n"
+                        "class RequestKey:\n"
+                        "    VALUE = 'rk'\n")
+    elif name == "rcubskewpkg":
+        if "--upgrade" in argv:
+            with open(os.path.join(site, "rcubskewpkg",
+                                   "newsub.py"), "w") as f:
+                f.write("VALUE = 'newsub'\n")
+"#,
+        )
+        .unwrap();
+        let wrapper = base.join("python-wrapper.sh");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nPYTHONPATH=\"{}:{}:$PYTHONPATH\" \
+                 RCUB_FAKE_PIP_LOG=\"{}\" RCUB_FAKE_SITE=\"{}\" \
+                 exec python3 \"$@\"\n",
+                fake.display(),
+                site.display(),
+                base.join("pip.log").display(),
+                site.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &wrapper,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        // Recent plain-install failure must not block repair.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            base.join(".rcub_deps.json"),
+            format!(
+                "{{\"aiohttp\": {{\"failed_at\": {now}, \
+                 \"error\": \"plain failed\"}}}}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            modules.join("vplay_mod.py"),
+            r#"
+# requires: py-tgcalls==3.0.0 yt-dlp
+from aiohttp.helpers import RequestKey
+from .. import loader, utils
+
+@loader.tds
+class VplayMod(loader.Module):
+    strings = {"name": "VplayMod"}
+    async def vplaycmd(self, message):
+        await utils.answer(message, "vplay:" + RequestKey.VALUE)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            modules.join("skewsub_mod.py"),
+            r#"
+import rcubskewpkg.newsub as newsub
+from .. import loader, utils
+
+@loader.tds
+class SkewSubMod(loader.Module):
+    strings = {"name": "SkewSubMod"}
+    async def skewsubcmd(self, message):
+        await utils.answer(message, "skew:" + newsub.VALUE)
+"#,
+        )
+        .unwrap();
+        let py = PyModules::start_with_env(
+            base.to_str().unwrap(),
+            None,
+            vec![
+                ("RCUB_PYTHON".into(),
+                 wrapper.to_string_lossy().into_owned()),
+                ("RCUB_NO_PIP".into(), String::new()),
+            ],
+        )
+        .await
+        .unwrap();
+        let errors = py.load_errors();
+        let mut outs = Vec::new();
+        for cmd in ["vplay", "skewsub"] {
+            outs.push(
+                py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
+                    .await
+                    .unwrap_or_else(
+                        || panic!("{cmd} dead: {errors:?}")),
+            );
+        }
+        drop(py);
+        assert!(errors.is_empty(), "errors: {errors:?}");
+        assert!(outs[0].contains("vplay:rk"), "{}", outs[0]);
+        assert!(outs[1].contains("skew:newsub"), "{}", outs[1]);
+        let log = std::fs::read_to_string(base.join("pip.log"))
+            .unwrap_or_default();
+        assert!(
+            log.lines().any(|l| l.contains("--upgrade")
+                && l.split_whitespace().any(|t| t == "aiohttp")),
+            "no upgrade repair in pip log:\n{log}"
+        );
+        assert!(
+            log.lines().any(|l| l.contains("--upgrade")
+                && l.split_whitespace()
+                    .any(|t| t == "rcubskewpkg")),
+            "no submodule-skew upgrade in pip log:\n{log}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
