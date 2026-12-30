@@ -856,6 +856,8 @@ async def _resolve_attachments(event):
         return None, None, None
     own = Attachment(event, is_reply=False) \
         if getattr(event, "media", None) else None
+    if own is not None and not own.downloadable:
+        own = None
     reply = None
     if getattr(event, "is_reply", False) or getattr(
             event, "reply_to_msg_id", None):
@@ -1124,8 +1126,20 @@ def _message_dict(message):
                   "photo": bool(getattr(message, "photo", None)) or None}
         if media is not None else None,
         "document": document,
-        "photo": bool(getattr(message, "photo", None)) or None,
+        "photo": ({"id": getattr(media, "id", None),
+                   "kind": "photo"} if kind == "photo" else None),
+        "caption": getattr(message, "raw_text", None)
+        or getattr(message, "text", None) or "",
+        "entities": getattr(message, "entities", None) or [],
+        "grouped_id": getattr(message, "grouped_id", None),
+        "reply_to": getattr(message, "reply_to_msg_id", None),
+        "reply_to_msg_id": getattr(message, "reply_to_msg_id", None),
     }
+    if document is not None and media is not None:
+        document["attributes"] = [
+            _serialize_attribute(a)
+            for a in (getattr(media, "attributes", None) or [])] \
+            if "_serialize_attribute" in globals() else []
     for label in ("video_note", "voice", "animation", "sticker",
                   "video", "audio", "gif"):
         if getattr(message, label, None) or kind == label:
@@ -1167,6 +1181,8 @@ class ModuleContext:
         self.tg = _TgGateway(owner, self.capabilities)
         self.attachment = attachment
         self.reply_attachment = reply_attachment
+        self.attachments = [a for a in (attachment, reply_attachment)
+                            if a is not None]
         self._reply_message = reply_message
         self.args = args or ""
         self.raw_args = self.args
@@ -1293,7 +1309,7 @@ class ModuleContext:
     async def send_file(self, file, caption: str = "", **kwargs):
         output = str(kwargs.pop("output", "") or "").lower()
         kwargs.pop("rich", None)
-        kwargs.pop("parse_mode", None)
+        # parse_mode preserved (None = plain caption)
         chat_id = kwargs.pop("chat_id", None) or self.chat_id
         if chat_id is None:
             raise RuntimeError("ctx без чата: task/publish")
@@ -1309,7 +1325,7 @@ class ModuleContext:
         dest = destination or kwargs.pop("dest", None) \
             or kwargs.pop("path", None) or kwargs.pop("file", None)
         message = None
-        chat_id, mid = self.chat_id, None
+        chat_id, mid = kwargs.pop("chat_id", None) or self.chat_id, None
         if isinstance(ref, dict):
             chat_id = ref.get("chat_id") or ref.get("peer") or chat_id
             mid = ref.get("id") or ref.get("message_id")
@@ -1330,7 +1346,10 @@ class ModuleContext:
                      getattr(self.reply_attachment, "message", None)]
             message = next((m for m in known
                             if m is not None
-                            and getattr(m, "id", None) == mid), None)
+                            and getattr(m, "id", None) == mid
+                            and (not chat_id or getattr(
+                                m, "chat_id", None) in (chat_id, None))),
+                           None)
         if message is None:
             if not mid:
                 raise ValueError("download_file: нет id сообщения")
@@ -1343,7 +1362,12 @@ class ModuleContext:
         data = await _download_message_bytes(message, name, size)
         if dest is None or dest is bytes:
             return data
+        if hasattr(dest, "write"):
+            dest.write(data)
+            return dest
         path = Path(str(dest))
+        if path.is_dir() or str(dest).endswith(("/", "\\")):
+            path = path / (name or "file.bin")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return str(path)
@@ -1483,15 +1507,33 @@ class _TgGateway:
     async def send_file(self, peer, file, **kwargs):
         return await self._owner.client.send_file(peer, file, **kwargs)
 
-    async def download_file(self, ref, destination=None, **kwargs):
-        chat_id = ref.get("chat_id") if isinstance(ref, dict) else None
-        mid = ref.get("id") if isinstance(ref, dict) else ref
-        msg = await self._owner.client.get_messages(chat_id, ids=int(mid))
+    async def download_file(self, ref=None, destination=None, **kwargs):
+        if isinstance(ref, Attachment):
+            msg = ref.message
+        elif isinstance(ref, dict):
+            chat_id = ref.get("chat_id") or kwargs.get("chat_id")
+            mid = ref.get("id") or ref.get("message_id")
+            msg = await self._owner.client.get_messages(
+                chat_id, ids=int(mid))
+        elif isinstance(ref, int):
+            msg = await self._owner.client.get_messages(
+                kwargs.get("chat_id"), ids=int(ref))
+        else:
+            msg = ref
         data = await _download_message_bytes(msg)
-        if destination is None:
+        if destination is None or destination is bytes:
             return data
-        Path(str(destination)).write_bytes(data)
-        return str(destination)
+        if hasattr(destination, "write"):
+            destination.write(data)
+            return destination
+        path = Path(str(destination))
+        if path.is_dir():
+            _name = getattr(getattr(msg, "file", None), "name", None) \
+                or "file.bin"
+            path = path / _name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return str(path)
 
     download_media = download_file
 
@@ -1596,27 +1638,37 @@ class Hotaru(ModuleBase):
         send_new = bool(kwargs.pop("send_new", False))
         kwargs.pop("rich", None)
         kwargs.pop("output", None)
-        parse_mode = str(kwargs.pop("parse_mode", "html") or "html").lower()
+        _pm = kwargs.pop("parse_mode", "html")
+        parse_mode = str(_pm).lower() if _pm is not None else None
         as_html = parse_mode in ("html", "rich")
+        _reply_to = kwargs.pop("reply_to", None)
+        if _reply_to is None and reply:
+            _reply_to = getattr(event, "id", None)
+        if file is not None:
+            # file errors surface; never silently drop the file
+            return await self.client.send_file(
+                event.chat_id, file, caption=text,
+                reply_to=_reply_to, buttons=buttons,
+                parse_mode=parse_mode, **kwargs)
         try:
-            if file is not None:
-                return await self.client.send_file(
-                    event.chat_id, file, caption=text,
-                    reply_to=getattr(event, "id", None) if reply else None,
-                    buttons=buttons, **kwargs)
             if send_new:
                 return await self.client.send_message(
-                    event.chat_id, text, parse_mode="html" if as_html else None,
-                    buttons=buttons, **kwargs)
+                    event.chat_id, text,
+                    parse_mode=parse_mode, buttons=buttons,
+                    reply_to=_reply_to, **kwargs)
             if reply:
-                return await self.reply(event, text, as_html=as_html,
-                                        buttons=buttons)
-            return await self.edit(event, text, as_html=as_html,
-                                   buttons=buttons)
+                return await self.reply(
+                    event, text, as_html=as_html, buttons=buttons,
+                    **kwargs)
+            return await self.edit(
+                event, text, as_html=as_html, buttons=buttons,
+                **kwargs)
         except Exception:
+            if reply or send_new:
+                raise
             return await self.client.send_message(
-                event.chat_id, text, parse_mode="html" if as_html else None,
-                buttons=buttons)
+                event.chat_id, text, parse_mode=parse_mode,
+                buttons=buttons, **kwargs)
 
     def _rich_button(self, label: str, callback: Any, args: tuple = (),
                      style: str = "link") -> str:
@@ -1923,7 +1975,15 @@ class Hotaru(ModuleBase):
             shim = make_hotaru_sdk_shim()
             shim._rcub_hotaru_shim = True
             sys.modules["hotaru_sdk"] = shim
-            sys.modules.setdefault("hotaru", shim)
+            # from hotaru import Cog, command must get SDK, not
+            # the Hikka surface registered by compat.
+            _prev = sys.modules.get("hotaru")
+            if _prev is not None:
+                for _k in ("utils", "loader", "inline", "Screen",
+                           "InlineCall"):
+                    if hasattr(_prev, _k) and not hasattr(shim, _k):
+                        setattr(shim, _k, getattr(_prev, _k))
+            sys.modules["hotaru"] = shim
         for path in sorted(module_dir.rglob("*.py")):
             source = path.read_text(encoding="utf-8")
             violations = check_imports(source, manifest["capabilities"])
@@ -1933,13 +1993,43 @@ class Hotaru(ModuleBase):
         handlers: dict[str, Any] = {}
         watchers: dict[str, Any] = {}
         tasks: dict[str, tuple[float, Any]] = {}
+        callbacks: dict[str, Any] = {}
+        inlines: dict[str, Any] = {}
+        screens: dict[str, Any] = {}
+        checks: dict[str, Any] = {}
+        _sdk_module = SdkModule()
+        for _value in list(namespace.values()):
+            if isinstance(_value, type) and issubclass(
+                    _value, SdkModule) and _value is not SdkModule:
+                try:
+                    _sdk_module = _value()
+                except Exception as _e:
+                    raise RuntimeError(
+                        "Hotaru Module %s init failed: %s"
+                        % (_value.__name__, _e))
         for value in list(namespace.values()):
             if isinstance(value, type) and issubclass(value, Cog) \
                     and value is not Cog:
                 try:
                     instance = value()
+                except Exception as _e:
+                    raise RuntimeError(
+                        "Hotaru Cog %s init failed: %s"
+                        % (value.__name__, _e))
+                # cog_load/setup lifecycle (sync collect: run
+                # coroutine to completion if no running loop,
+                # else schedule)
+                try:
+                    _sdk_module.cogs[type(instance).__name__] = instance
+                    instance._module = _sdk_module
+                    _res = instance.cog_load()
+                    if asyncio.iscoroutine(_res):
+                        try:
+                            asyncio.get_running_loop().create_task(_res)
+                        except RuntimeError:
+                            asyncio.run(_res)
                 except Exception:
-                    continue
+                    pass
                 for attr in dir(instance):
                     if attr == "module":
                         continue
@@ -1958,10 +2048,22 @@ class Hotaru(ModuleBase):
                         handlers[marker.name.lower()] = func
                         for alias in marker.aliases:
                             handlers[str(alias).lower()] = func
-                    for _kind in ("bot_command", "guest_command"):
+                    for _kind in ("bot_command", "guest_command",
+                                  "subcommand", "group"):
                         _bname = getattr(func, "__hotaru_%s__" % _kind, None)
                         if _bname:
                             handlers[str(_bname).lower()] = func
+                    for _kind, _store in (
+                            ("callback", callbacks),
+                            ("inline", inlines),
+                            ("screen", screens)):
+                        _bname = getattr(func, "__hotaru_%s__" % _kind, None)
+                        if _bname:
+                            _store[str(_bname).lower()] = func
+                    if getattr(func, "__hotaru_owner_only__", None):
+                        checks[attr] = "owner_only"
+                    if getattr(func, "__hotaru_check__", None):
+                        checks[attr] = func
         for value in list(namespace.values()):
             if isinstance(value, type) and value is not Cog and \
                     getattr(value, "__module__", None) in (
@@ -1981,6 +2083,34 @@ class Hotaru(ModuleBase):
                         func, "_command_meta", None)
                     if isinstance(meta, dict) and meta.get("name"):
                         handlers.setdefault(str(meta["name"]).lower(), func)
+        for _name, _func in list(namespace.items()):
+            if not callable(_func):
+                continue
+            _m = getattr(_func, "__hotaru_command__", None)
+            if _m:
+                handlers.setdefault(_m.name.lower(), _func)
+            _w = getattr(_func, "__hotaru_watcher__", None)
+            if _w:
+                watchers.setdefault(str(_w).lower(), _func)
+            _t = getattr(_func, "__hotaru_task__", None)
+            if _t:
+                tasks.setdefault(_name, (float(_t), _func))
+            for _kind, _store in (("callback", callbacks),
+                                  ("inline", inlines),
+                                  ("screen", screens)):
+                _b = getattr(_func, "__hotaru_%s__" % _kind, None)
+                if _b:
+                    _store.setdefault(str(_b).lower(), _func)
+        # setup() lifecycle
+        try:
+            _res = _sdk_module.setup()
+            if asyncio.iscoroutine(_res):
+                try:
+                    asyncio.get_running_loop().create_task(_res)
+                except RuntimeError:
+                    asyncio.run(_res)
+        except Exception:
+            pass
         for cmd in manifest["commands"]:
             if cmd not in handlers:
                 for candidate in (f"command_{cmd}", f"command_{cmd.replace('-', '_')}", cmd):
@@ -2019,6 +2149,11 @@ class Hotaru(ModuleBase):
         handlers["__watchers__"] = watchers
         handlers["__tasks__"] = tasks
         handlers["__subscribers__"] = subscribers
+        handlers["__callbacks__"] = callbacks
+        handlers["__inlines__"] = inlines
+        handlers["__screens__"] = screens
+        handlers["__checks__"] = checks
+        handlers["__sdk_module__"] = _sdk_module
         _cache[module_id] = (_stamp, handlers)
         return handlers
 
@@ -2134,11 +2269,13 @@ class Hotaru(ModuleBase):
         self._stop_tasks(module_id)
         entry = self._modules.get(module_id) or {}
         manifest = entry.get("manifest") or {}
-        if not entry.get("enabled") or "events" not in manifest.get("capabilities", []):
+        if not entry.get("enabled"):
             return
         try:
             handlers = self._load_module_code(module_id)
         except Exception:
+            return
+        if not (handlers.get("__tasks__")):
             return
         jobs = []
         for _name, (interval, func) in (handlers.get("__tasks__") or {}).items():
@@ -2170,12 +2307,10 @@ class Hotaru(ModuleBase):
             if not entry.get("enabled"):
                 continue
             manifest = entry["manifest"]
-            if "events" not in manifest["capabilities"]:
-                continue
-            if not (manifest.get("watchers")):
-                continue
             try:
                 handlers = self._load_module_code(module_id)
+                if not (handlers.get("__watchers__")):
+                    continue
                 att, reply_att, reply_msg = \
                     await _resolve_attachments(event)
                 config = await self._module_config(module_id)

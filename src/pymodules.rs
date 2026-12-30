@@ -1524,15 +1524,27 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.18"
-_VERSION_TUPLE = (2, 4, 18)
+_VERSION = "2.4.19"
+_VERSION_TUPLE = (2, 4, 19)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
 
 def _send(obj):
     try:
-        _PROTO.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        payload = json.dumps(obj, ensure_ascii=False,
+                             default=lambda v: _jsonable(v))
+    except Exception:
+        try:
+            payload = json.dumps(_jsonable(obj), ensure_ascii=False)
+        except Exception as e:
+            # Resolve pending RPC with error instead of hanging 120s
+            if isinstance(obj, dict) and obj.get("type") == "action":
+                _resolve_rpc({"id": obj.get("id"), "ok": False,
+                              "error": "RCUB_SERIALIZE: %s" % e})
+            return
+    try:
+        _PROTO.write(payload + "\n")
         _PROTO.flush()
     except Exception:
         pass
@@ -1762,7 +1774,29 @@ def _jsonable(value):
         return value.isoformat()
     if isinstance(value, pathlib.PurePath):
         return str(value)
+    if hasattr(value, "total_seconds"):
+        return value.total_seconds()
+    if isinstance(value, memoryview):
+        return {"__bytes_b64__":
+                base64.b64encode(value.tobytes()).decode()}
+    if hasattr(value, "to_dict") and type(value).__name__ in (
+            "_Media", "Photo", "Document", "Video", "Audio",
+            "Voice", "Sticker", "Animation", "VideoNote"):
+        return _jsonable(value.to_dict())
     return str(value)
+
+
+def _dejsonable(value):
+    if isinstance(value, dict):
+        if set(value) == {"__bytes_b64__"}:
+            try:
+                return base64.b64decode(value["__bytes_b64__"])
+            except Exception:
+                return value
+        return {k: _dejsonable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_dejsonable(v) for v in value]
+    return value
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -1773,7 +1807,7 @@ _HTML_HINT_RE = re.compile(
 
 
 def _strip_html(text):
-    return _html.unescape(_TAG_RE.sub("", str(text)))
+    return _html.unescape(_TAG_RE.sub("", _text_of(text)))
 
 
 def _normalize_html(text):
@@ -1794,14 +1828,14 @@ def _normalize_html(text):
 
 
 def _to_html(text):
-    text = "" if text is None else str(text)
+    text = _text_of(text)
     if _HTML_HINT_RE.search(text):
         return _normalize_html(text)
     return _html.escape(text, quote=False)
 
 
 def _escape_html(text):
-    return _html.escape("" if text is None else str(text), quote=False)
+    return _html.escape(_text_of(text), quote=False)
 
 
 # --------------------------------------------------------------------------
@@ -2193,10 +2227,38 @@ def _schedule_value(value):
     return None
 
 
+def _text_of(text):
+    """Message-like -> its text. Modules pass the message object
+    itself as caption/text (Telethon copies text+entities), or
+    event.message (MCUB inner message); str() of the inner wrapper
+    used to fall back to repr -> caption "Event(text=...)"."""
+    if text is None or isinstance(text, str):
+        return text or ""
+    inner = getattr(text, "_event", None)
+    if inner is not None and hasattr(inner, "text"):
+        return inner.text or ""
+    value = getattr(text, "text", None)
+    if isinstance(value, str) and (
+            hasattr(text, "chat_id") or hasattr(text, "sender_id")):
+        return value
+    value = getattr(text, "message", None)
+    if isinstance(value, str) and hasattr(text, "chat_id"):
+        return value
+    if isinstance(text, (list, tuple)):
+        return "\n".join(_text_of(item) for item in text if _text_of(item))
+    return str(text)
+
+
 def _msg_spec(text, kwargs=None, reply_default=None):
     """Normalized message fields shared by actions and outputs."""
     kwargs = kwargs or {}
-    raw = "" if text is None else str(text)
+    if not isinstance(text, (str, type(None))) and \
+            not kwargs.get("formatting_entities") and \
+            not kwargs.get("entities"):
+        ents = getattr(getattr(text, "_event", text), "entities", None)
+        if ents:
+            kwargs = dict(kwargs, entities=ents)
+    raw = _text_of(text)
     parse_mode = _parse_mode_value(kwargs)
     entities = _serialize_entities(
         kwargs.get("formatting_entities") or kwargs.get("entities"))
@@ -2425,7 +2487,27 @@ class _Media(_TLObject):
                 setattr(self, key, value)
 
     def to_dict(self):
-        return dict(self._data, kind=self.kind, id=self.id)
+        out = dict(self._data)
+        for key in ("kind", "id", "access_hash", "dc_id",
+                    "mime_type", "size", "name", "duration",
+                    "width", "height", "alt", "title", "performer",
+                    "url", "spoiler", "voice", "round", "animated"):
+            value = getattr(self, key, None)
+            if value is not None:
+                out[key] = value
+        ref = getattr(self, "file_reference", None)
+        if isinstance(ref, (bytes, bytearray)):
+            out["file_reference"] = base64.b64encode(
+                bytes(ref)).decode()
+        elif ref is not None:
+            out["file_reference"] = ref
+        if getattr(self, "attributes", None):
+            try:
+                out["attributes"] = [_serialize_attribute(a)
+                                     for a in self.attributes]
+            except Exception:
+                pass
+        return out
 
     def __bool__(self):
         return True
@@ -2598,7 +2680,19 @@ class MessageMediaPhoto(Photo):
                "video")
 
     def __init__(self, data=None, kind=None, *args, **fields):
-        if isinstance(data, dict) and isinstance(
+        _photo_obj = fields.get("photo")
+        if _photo_obj is not None and not isinstance(
+                _photo_obj, dict):
+            _inner = _photo_obj.to_dict() if hasattr(
+                _photo_obj, "to_dict") else {}
+            super().__init__(_inner, "photo")
+            self.photo = _photo_obj
+            self.video = fields.get("video")
+            self.spoiler = bool(fields.get("spoiler"))
+            self.ttl_seconds = fields.get("ttl_seconds")
+            self.live_photo = bool(fields.get("live_photo"))
+            self._data = _inner
+        elif isinstance(data, dict) and isinstance(
                 data.get("photo"), dict):
             inner = data["photo"]
             video = data.get("video")
@@ -2627,7 +2721,15 @@ class MessageMediaDocument(Document):
                "video_timestamp", "ttl_seconds")
 
     def __init__(self, data=None, kind=None, *args, **fields):
-        if isinstance(data, dict) and isinstance(
+        _doc_obj = fields.get("document")
+        if _doc_obj is not None and not isinstance(_doc_obj, dict):
+            _inner = _doc_obj.to_dict() if hasattr(
+                _doc_obj, "to_dict") else {}
+            super().__init__(_inner, _inner.get("kind") or kind
+                             or "document")
+            self.document = _doc_obj
+            self._data = _inner
+        elif isinstance(data, dict) and isinstance(
                 data.get("document"), dict):
             inner = data["document"]
             super().__init__(inner, inner.get("kind") or kind
@@ -3002,6 +3104,15 @@ class PointerList(list):
     def __iadd__(self, other):
         list.__iadd__(self, other); self._save(); return self
 
+    def sort(self, **kwargs):
+        list.sort(self, **kwargs); self._save()
+
+    def reverse(self):
+        list.reverse(self); self._save()
+
+    def __imul__(self, n):
+        list.__imul__(self, n); self._save(); return self
+
 
 class PointerDict(dict):
     def __init__(self, setter, initial=None):
@@ -3039,6 +3150,9 @@ class PointerDict(dict):
     def clear(self):
         dict.clear(self); self._save()
 
+    def popitem(self):
+        item = dict.popitem(self); self._save(); return item
+
 
 class _DbBucket(dict):
     def __init__(self, db, owner):
@@ -3053,6 +3167,27 @@ class _DbBucket(dict):
     def __delitem__(self, k):
         dict.__delitem__(self, k)
         self._db.delete(self._owner, k)
+
+    def update(self, *a, **k):
+        other = dict(*a, **k)
+        for key, value in other.items():
+            self[key] = value
+
+    def pop(self, k, default=None):
+        if k in self:
+            value = dict.pop(self, k)
+            self._db.delete(self._owner, k)
+            return value
+        return default
+
+    def clear(self):
+        for key in list(self.keys()):
+            del self[key]
+
+    def setdefault(self, k, default=None):
+        if k not in self:
+            self[k] = default
+        return self[k]
 
 
 def _atomic_write_json(path, data, indent=None):
@@ -3125,21 +3260,29 @@ class Database:
 
     def _save_now(self):
         try:
-            _atomic_write_json(self._path, self._data)
+            _atomic_write_json(self._path, _jsonable(self._data))
         except Exception as e:
             _log("db save failed: %s" % e)
 
     # hikka-style sync API
     def get(self, owner, key=None, default=None):
         if key is None:
-            return self._data["db"].get(owner, default)
-        return (self._data["db"].get(owner) or {}).get(key, default)
+            return _dejsonable(self._data["db"].get(owner, default))
+        bucket = self._data["db"].get(owner) or {}
+        if key in bucket:
+            return _dejsonable(bucket[key])
+        # After restart int keys came back as JSON strings.
+        if str(key) in bucket:
+            return _dejsonable(bucket[str(key)])
+        return default
 
     def set(self, owner, key, value=None):
+        # Keep native objects in memory (int dict keys, bytes,
+        # tuples); _jsonable only at file write.
         if value is None and isinstance(key, dict):
-            self._data["db"][owner] = _jsonable(key)
+            self._data["db"][owner] = key
         else:
-            self._data["db"].setdefault(owner, {})[key] = _jsonable(value)
+            self._data["db"].setdefault(owner, {})[key] = value
         self._save()
         return True
 
@@ -3788,6 +3931,8 @@ class ConfigValue:
             description = doc
         self.key = key if key is not None else option
         self.option = self.key
+        if default is None and validator is not None:
+            default = getattr(validator, "default", None)
         self._default = default
         self._description = description
         self.validator = validator or Validator(default)
@@ -3842,7 +3987,14 @@ class ConfigValue:
         self._value = self.validator.validate(value)
 
     def get_value(self):
-        return self.default if self._value is _UNSET else self._value
+        if self._value is _UNSET:
+            default = self.default
+            if isinstance(default, (list, dict)):
+                import copy as _copy
+                self._value = _copy.deepcopy(default)
+                return self._value
+            return default
+        return self._value
 
     @property
     def value(self):
@@ -4043,6 +4195,31 @@ class ModuleConfig(dict):
         self._values[key_or_callback].on_change = callback
         return self
 
+    def _refresh(self):
+        # .cfg edits land in config.json (Rust); the live module
+        # must see them without restart and must not clobber them
+        # on its next write. Store read is mtime-cached in _DB.
+        if self._loading or self._owner is None \
+                or getattr(self, "_refreshing", False):
+            return
+        name = getattr(self._owner, "name", None)
+        if not name:
+            return
+        try:
+            stored = _DB.get_config(name)
+        except Exception:
+            return
+        if not stored or stored == getattr(self, "_last_store", None):
+            return
+        self._refreshing = True
+        try:
+            self.from_dict(stored)
+            self._last_store = dict(stored)
+        except Exception:
+            pass
+        finally:
+            self._refreshing = False
+
     def reset_to_defaults(self, *keys, trigger_on_change=True):
         for key in (keys or list(self._values)):
             if trigger_on_change:
@@ -4050,6 +4227,12 @@ class ModuleConfig(dict):
             else:
                 self._values[key].set_value(self._values[key].default)
         self._sync()
+        if not trigger_on_change and self._persist is not None:
+            try:
+                self._persist(self.to_dict())
+                self._last_store = self.to_dict()
+            except Exception as e:
+                _log("config persist failed: %s" % e)
         return self
 
     def _run_callbacks(self, key, old, new):
@@ -4072,11 +4255,22 @@ class ModuleConfig(dict):
     def __getitem__(self, key):
         if key not in self._values:
             raise KeyError("Unknown config key: %s" % key)
-        return self._values[key].get_value()
+        self._refresh()
+        value = self._values[key].get_value()
+        if isinstance(value, list) and not isinstance(
+                value, PointerList):
+            return PointerList(
+                lambda v, _k=key: self.__setitem__(_k, v), value)
+        if isinstance(value, dict) and not isinstance(
+                value, PointerDict):
+            return PointerDict(
+                lambda v, _k=key: self.__setitem__(_k, v), value)
+        return value
 
     def __setitem__(self, key, value):
         if key not in self._values:
             raise KeyError("Unknown config key: %s" % key)
+        self._refresh()
         cv = self._values[key]
         old = cv.get_value()
         cv.set_value(value)
@@ -4085,6 +4279,7 @@ class ModuleConfig(dict):
             if self._persist is not None:
                 try:
                     self._persist(self.to_dict())
+                    self._last_store = self.to_dict()
                 except Exception as e:
                     _log("config persist failed: %s" % e)
             self._run_callbacks(key, old, cv.get_value())
@@ -4115,6 +4310,12 @@ class ModuleConfig(dict):
         except ValidationError:
             self._values[key]._value = self._values[key].default
         self._sync()
+        if self._persist is not None:
+            try:
+                self._persist(self.to_dict())
+                self._last_store = self.to_dict()
+            except Exception as e:
+                _log("config persist failed: %s" % e)
         return True
 
     def get(self, key, default=None):
@@ -4129,9 +4330,40 @@ class ModuleConfig(dict):
     def values(self):
         return [cv.get_value() for cv in self._values.values()]
 
-    def update(self, mapping):
-        for key, value in dict(mapping).items():
+    def update(self, mapping=None, **kwargs):
+        data = dict(mapping) if mapping else {}
+        data.update(kwargs)
+        for key, value in data.items():
             self[key] = value
+
+    def pop(self, key, *args):
+        if key not in self._values:
+            if args:
+                return args[0]
+            raise KeyError(key)
+        value = self[key]
+        self[key] = self._values[key].default
+        return value
+
+    def __delitem__(self, key):
+        if key not in self._values:
+            raise KeyError(key)
+        self[key] = self._values[key].default
+
+    def setdefault(self, key, default=None):
+        if key not in self._values:
+            return default
+        current = self[key]
+        if current is None and default is not None:
+            self[key] = default
+            return self[key]
+        return current
+
+    def popitem(self):
+        if not self._values:
+            raise KeyError("popitem(): dictionary is empty")
+        key = next(reversed(list(self._values)))
+        return key, self.pop(key)
 
     def ui_items(self):
         return [(k, self._values[k].get_value() if k in self._values
@@ -5659,6 +5891,23 @@ def _normalize_buttons(buttons):
             and not (isinstance(buttons[0], dict)
                      and buttons[0].get("__rich_row__")):
         buttons = [[b] for b in buttons]
+    # Raw TL ReplyInlineMarkup/KeyboardButtonRow unwrap
+    def _unwrap_markup(value):
+        if isinstance(value, (list, tuple)):
+            return [_unwrap_markup(v) for v in value]
+        rows_attr = getattr(value, "rows", None)
+        if rows_attr is not None and type(value).__name__ in (
+                "ReplyInlineMarkup", "ReplyKeyboardMarkup",
+                "ReplyKeyboardHide", "ReplyKeyboardForceReply"):
+            return _unwrap_markup(list(rows_attr))
+        btns_attr = getattr(value, "buttons", None)
+        if btns_attr is not None and type(value).__name__ == \
+                "KeyboardButtonRow":
+            return [_unwrap_markup(b) for b in btns_attr]
+        return value
+    buttons = _unwrap_markup(buttons)
+    if buttons and not isinstance(buttons[0], (list, tuple)):
+        buttons = [[b] for b in buttons]
     rows = []
     for row in buttons:
         align = None
@@ -5677,8 +5926,8 @@ def _normalize_buttons(buttons):
                 wrapped = _register_callback(
                     None, data=data, ttl=86400,
                     allow_user=_resolve_allow_user(
-                        "all", defaults=defaults)
-                    if defaults else "all",
+                        None, defaults=defaults)
+                    if defaults else None,
                     on_unload=defaults.get("on_unload"),
                     form_id=defaults.get("form_id"))
                 btn["data"] = wrapped
@@ -5753,7 +6002,7 @@ class Collector:
                                     "rich_markdown", "rich_text",
                                     "rich_buttons", "rich_parse_mode",
                                     "rtl", "noautolink", "fallback",
-                                    "files", "rich_media", "file"):
+                                    "rich_media", "file"):
                 output[key] = _jsonable(value)
         if self.closed:
             # Background task writing after the result was sent:
@@ -5774,7 +6023,18 @@ class Collector:
                 if existing["kind"] == kind and \
                         not existing.get("_sealed") and \
                         existing.get("message_id") == output["message_id"]:
+                    _keep_file = existing.get("file")
+                    _keep_files = existing.get("files")
+                    _keep_buttons = existing.get("buttons")
+                    _keep_bset = existing.get("buttons_set")
                     existing.update(output)
+                    if not output.get("file") and _keep_file:
+                        existing["file"] = _keep_file
+                    if not output.get("files") and _keep_files:
+                        existing["files"] = _keep_files
+                    if not output.get("buttons_set") and _keep_bset:
+                        existing["buttons"] = _keep_buttons
+                        existing["buttons_set"] = True
                     return self.outputs.index(existing)
         self.outputs.append(output)
         return len(self.outputs) - 1
@@ -5789,8 +6049,9 @@ class Collector:
                 "entities": spec["entities"],
                 "premium_emoji": spec["premium_emoji"],
                 "link_preview": spec["link_preview"],
-                "reply_to": spec["reply_to"],
             })
+            if spec["reply_to"] is not None:
+                output["reply_to"] = spec["reply_to"]
             if buttons is not None:
                 output["buttons"] = _normalize_buttons_with(
                     buttons, spec_kwargs.pop("_button_defaults", None))
@@ -6306,6 +6567,9 @@ class _InnerMessage:
     def __setattr__(self, name, value):
         setattr(object.__getattribute__(self, "_event"), name, value)
 
+    def __str__(self):
+        return object.__getattribute__(self, "_event").text or ""
+
     def __repr__(self):
         return repr(object.__getattribute__(self, "_event"))
 
@@ -6724,7 +6988,13 @@ class Event(_TLObject):
         if rich_buttons is not None and buttons is None:
             buttons = rich_buttons
         file = kwargs.pop("file", None)
-        if file is not None:
+        if isinstance(file, (list, tuple)):
+            kwargs["files"] = [_media_payload(item, kwargs)
+                               for item in file]
+            kwargs["album"] = True
+            if kwargs["files"]:
+                kwargs["file"] = kwargs["files"][0]
+        elif file is not None:
             kwargs["file"] = _media_payload(file, kwargs)
         return buttons, kwargs
 
@@ -6767,10 +7037,16 @@ class Event(_TLObject):
                 action[key] = _jsonable(value)
         await _rpc(action)
 
-    async def edit(self, text="", *args, **kwargs):
-        if args and not text:
+    async def edit(self, text=None, *args, **kwargs):
+        if args and text is None:
             text = args[0]
         buttons, spec = self._output_kwargs(kwargs)
+        if text is None:
+            # buttons/file-only edit: Telethon keeps text/caption
+            text = kwargs.get("caption")
+            if text is None:
+                spec["keep_text"] = True
+                text = self.text or ""
         spec.setdefault("message_id", self.id or None)
         if self._can_edit_live(spec):
             try:
@@ -6789,8 +7065,9 @@ class Event(_TLObject):
                     self._collector.add(
                         "live_edit", text, self.chat_id, buttons,
                         **spec)
-                self.text = "" if text is None else str(text)
-                self.raw_text = _strip_html(self.text)
+                if not spec.get("keep_text"):
+                    self.text = _text_of(text)
+                    self.raw_text = _strip_html(self.text)
                 return self
         if self._output_index is not None:
             self._collector.replace(
@@ -6798,8 +7075,9 @@ class Event(_TLObject):
         else:
             self._output_index = self._collector.add(
                 "edit", text, self.chat_id, buttons, **spec)
-        self.text = "" if text is None else str(text)
-        self.raw_text = _strip_html(self.text)
+        if not spec.get("keep_text"):
+            self.text = _text_of(text)
+            self.raw_text = _strip_html(self.text)
         return self
 
     async def edit_rich(self, html=None, text=None, **kwargs):
@@ -6829,7 +7107,7 @@ class Event(_TLObject):
         index = self._collector.add(
             "reply", text, self.chat_id, buttons, **spec)
         sent = Event(
-            text="" if text is None else str(text), chat_id=self.chat_id,
+            text=_text_of(text), chat_id=self.chat_id,
             sender_id=_STATE.owner_id or self.sender_id, outgoing=True,
             collector=self._collector)
         sent._output_index = index
@@ -7078,6 +7356,12 @@ class InlineMessage(Event):
         return self
 
     async def edit_rich(self, html=None, text=None, **kwargs):
+        unit = self._units.get(getattr(self, "unit_id", None)) or {}
+        form = unit.get("form") or {}
+        for key in ("force_me", "always_allow", "allow_user",
+                    "manual_security", "disable_security"):
+            if key not in kwargs and form.get(key):
+                kwargs[key] = form[key]
         html = _screen_payload(html, kwargs)
         if isinstance(text, Screen):
             text = _screen_payload(text, kwargs)
@@ -7169,6 +7453,7 @@ class BotInlineMessage(InlineMessage):
         self._collector.add(
             "reply", caption or "", self.chat_id, buttons,
             new_output=True,
+            file=_media_payload(photo, kwargs, "photo"),
             media=_media_payload(photo, kwargs, "photo"),
             media_kind="photo")
         return True
@@ -7356,7 +7641,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.18"})
+        url, headers={"User-Agent": "RCUB/2.4.19"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -8857,17 +9142,24 @@ class Screen:
                            "args": args, "kwargs": kwargs or {},
                            "_callback_data": data, "style": style,
                            **extra}
-        return ('<tg-button type="callback_data" style="%s" '
+        icon_attr = (' icon="%s"' % _esc_attr(str(icon))) if icon else ""
+        return ('<tg-button type="callback_data" style="%s"%s '
                 'data="%s">%s</tg-button>'
-                % (_esc_attr(style), data, _esc_html(label)))
+                % (_esc_attr(style), icon_attr, data,
+                   _esc_html(label)))
 
     def copy(self, label, value, icon="copy"):
-        return ('<tg-button type="copy_text" text="%s">%s</tg-button>'
-                % (_esc_attr(str(value)[:256]), _esc_html(label)))
+        icon_attr = (' icon="%s"' % _esc_attr(str(icon))) \
+            if icon and str(icon).isdigit() else ""
+        return ('<tg-button type="copy_text"%s text="%s">%s</tg-button>'
+                % (icon_attr, _esc_attr(str(value)[:256]),
+                   _esc_html(label)))
 
     def badge(self, text, style=None, icon=None):
-        return ('<tg-button type="disabled">%s</tg-button>'
-                % _esc_html(text))
+        icon_attr = (' icon="%s"' % _esc_attr(str(icon))) if icon else ""
+        style_attr = (' style="%s"' % _esc_attr(style)) if style else ""
+        return ('<tg-button type="disabled"%s%s>%s</tg-button>'
+                % (style_attr, icon_attr, _esc_html(text)))
 
     @staticmethod
     def details(summary, body, open=False):
@@ -8891,6 +9183,8 @@ class Screen:
         btn = {"text": label, "disabled": True}
         if style:
             btn["style"] = style
+        if icon:
+            btn["icon"] = icon
         return btn
 
     def button(self, label, callback, *args, style=None, icon=None,
@@ -8899,6 +9193,8 @@ class Screen:
                "kwargs": kwargs or {}, **extra}
         if style:
             btn["style"] = style
+        if icon:
+            btn["icon"] = icon
         return btn
 
     def input(self, label, handler, prompt, *args, style=None,
@@ -8907,10 +9203,15 @@ class Screen:
                "args": args, "kwargs": kwargs or {}, **extra}
         if style:
             btn["style"] = style
+        if icon:
+            btn["icon"] = icon
         return btn
 
     def copy_button(self, label, value, icon="copy"):
-        return {"text": label, "copy": str(value)[:256]}
+        btn = {"text": label, "copy": str(value)[:256]}
+        if icon and str(icon).isdigit():
+            btn["icon"] = icon
+        return btn
 
     @staticmethod
     def label(text):
@@ -9032,7 +9333,7 @@ _FSM_STATES = {}
 
 
 def _sanitise_text(text):
-    text = str(text or "").replace("\x00", "")
+    text = _text_of(text).replace("\x00", "")
     return re.sub(r"</?emoji(?:\s[^>]*)?>", "", text)
 
 
@@ -9269,8 +9570,16 @@ class _InlineProxy:
             "on_unload": callable(kwargs.get("on_unload")),
             "fields": _jsonable(kwargs.get("fields")),
             "auto_send": kwargs.get("auto_send", True) is not False,
-            "media": _media_payload(media, kwargs, media_kind)
-            if media is not None else None,
+            "media": (_media_payload(media[0], kwargs, media_kind)
+                      if isinstance(media, (list, tuple)) and media
+                      else _media_payload(media, kwargs, media_kind)
+                      if media is not None else None),
+            "files": [_media_payload(m, kwargs, media_kind)
+                      for m in media]
+            if isinstance(media, (list, tuple)) and len(media) > 1
+            else None,
+            "album": bool(isinstance(media, (list, tuple))
+                          and len(media) > 1),
             "media_kind": media_kind,
             "reply_to": _reply_to_spec(
                 kwargs.get("reply_to")
@@ -9303,11 +9612,11 @@ class _InlineProxy:
         if detached:
             _STATE.pending_outputs.extend(collector.outputs)
         form_message = InlineMessage(
-            text=str(text or ""), chat_id=chat_id or 0,
+            text=_text_of(text), chat_id=chat_id or 0,
             collector=collector, unit_id=form_id,
             sender_id=getattr(message, "sender_id", 0) or 0)
         self._units[form_id] = {
-            "id": form_id, "text": str(text or ""),
+            "id": form_id, "text": _text_of(text),
             "buttons": buttons, "chat": chat_id,
             "message_id": getattr(message, "id", None),
             "top_msg_id": getattr(message, "topic_id", None),
@@ -9381,7 +9690,7 @@ class _InlineProxy:
                     if item.get(alias) is not None:
                         media, media_kind = item[alias], alias
                         break
-                caption = str(item.get("text") or item.get("caption")
+                caption = _text_of(item.get("text") or item.get("caption")
                               or item.get("title") or "")
             else:
                 media = item
@@ -9394,7 +9703,7 @@ class _InlineProxy:
                     text = text(page, item)
                 except TypeError:
                     text = text()
-            text = str(text or "")
+            text = _text_of(text)
             if caption:
                 text = (text + "\n" + caption) if text else caption
             return page, text, media, media_kind, \
@@ -9472,14 +9781,13 @@ class _InlineProxy:
             tuple(rest), kwargs)
         if rest and isinstance(rest[0], Event):
             mcub_style = False
-        text = str(text or "")
+        text = _text_of(text)
         if not text or not chat_id:
             return (False, None) if mcub_style else False
         chars = int(chars or 1000)
         if chars <= 0:
             chars = 1000
-        chunks = [text[i:i + chars]
-                  for i in range(0, len(text), chars)] or [text]
+        chunks = _html_chunks(text, chars) or [text]
         session = {"kind": "text", "chunks": chunks, "page": 0,
                    "ttl": kwargs.get("ttl") or 900,
                    "reply_markup": buttons,
@@ -9522,7 +9830,7 @@ class _InlineProxy:
         if not rows or not chat_id:
             return (False, None) if mcub_style else False
         session = {"kind": "gallery", "rows": rows, "page": 0,
-                   "text": str(text or ""),
+                   "text": _text_of(text),
                    "caption": kwargs.get("caption"),
                    "custom_buttons": kwargs.get("custom_buttons"),
                    "reply_markup": buttons,
@@ -9583,7 +9891,7 @@ class _InlineProxy:
                 list(extra) if isinstance(extra, (list, tuple))
                 else [extra])
         session = {"kind": "list", "items": items, "page": 0,
-                   "text": str(text or ""),
+                   "text": _text_of(text),
                    "per_page": kwargs.get("per_page") or 5,
                    "reply_markup": buttons,
                    "ttl": kwargs.get("ttl") or 900,
@@ -9745,7 +10053,7 @@ class _InlineProxy:
             (args[1] if len(args) > 1 else title)
         buttons = kwargs.get("buttons") or kwargs.get("reply_markup")
         collector = _CURRENT.get() or Collector()
-        article = {"title": str(title or ""), "text": str(text or ""),
+        article = {"title": str(title or ""), "text": _text_of(text),
                    "description": kwargs.get("description") or "",
                    "buttons": buttons,
                    "url": kwargs.get("url"),
@@ -9787,6 +10095,80 @@ def _file_fields(file, kwargs):
                               "kind": file.media.kind if file.media
                               else None},
                 "file_name": name}
+    # Dragon _PyroMedia / Hotaru Attachment / Telethon event.file:
+    # objects wrapping a media_ref or chat/message handle.
+    _inner = getattr(file, "_media", None)
+    if _inner is not None and not isinstance(file, (str, bytes)):
+        _ref = _inner.to_dict() if hasattr(_inner, "to_dict") else {}
+        for _k in ("chat_id", "message_id"):
+            _v = getattr(file, _k, None)
+            if _v:
+                _ref[_k] = _v
+        if _ref:
+            return {"media_ref": _ref,
+                    "file_name": name or getattr(file, "file_name", None)
+                    or getattr(_inner, "name", None)}
+    if type(file).__name__ in ("Attachment", "_Attachment", "File"):
+        _ref = {}
+        for _k in ("chat_id", "message_id", "id", "kind"):
+            _v = getattr(file, _k, None)
+            if _v:
+                _ref[_k] = _v
+        _mid = getattr(file, "message_id", None) or getattr(
+            file, "id", None)
+        if _mid:
+            _ref["message_id"] = _mid
+        if _ref.get("message_id"):
+            return {"media_ref": _ref,
+                    "file_name": name or getattr(file, "file_name", None)
+                    or getattr(file, "name", None)}
+        _path = getattr(file, "path", None) or getattr(
+            file, "file_path", None)
+        if _path:
+            file = _path
+    if isinstance(file, memoryview):
+        return {"file_b64": base64.b64encode(file.tobytes()).decode(),
+                "file_name": name or "file.bin"}
+    if isinstance(file, str) and file.startswith("rcub:"):
+        _parts = file.split(":")
+        # rcub:<chat>:<msg>:<kind> handle from download_media
+        try:
+            return {"media_ref": {"chat_id": int(_parts[1]),
+                                  "message_id": int(_parts[2]),
+                                  "kind": _parts[3] if len(_parts) > 3
+                                  else None},
+                    "file_name": name}
+        except Exception:
+            pass
+    # Raw TL Photo/Document/MessageMedia* objects by fields
+    _cls = type(file).__name__
+    if _cls in ("Photo", "Document", "MessageMediaPhoto",
+                "MessageMediaDocument", "PhotoSize",
+                "DocumentAttributeFilename"):
+        _nested = getattr(file, "photo", None) or getattr(
+            file, "document", None)
+        _src = _nested if _nested is not None else file
+        _ref = {"kind": "photo" if "Photo" in _cls else "document"}
+        for _k in ("id", "access_hash", "file_reference", "dc_id"):
+            _v = getattr(_src, _k, None)
+            if _v is None and hasattr(_src, "_kwargs"):
+                _v = _src._kwargs.get(_k)
+            if _v is not None:
+                _ref[_k] = base64.b64encode(_v).decode() \
+                    if isinstance(_v, (bytes, bytearray)) else _v
+        if _ref.get("id"):
+            return {"media_ref": _ref, "file_name": name}
+    if not isinstance(file, (str, os.PathLike, bytes, bytearray)) \
+            and not hasattr(file, "read") \
+            and not hasattr(file, "getvalue"):
+        # Unknown object: honest error instead of fake repr path
+        # (modules saw file_path="_PyroPhoto(...)" silently).
+        if hasattr(file, "__fspath__"):
+            file = os.fspath(file)
+        else:
+            raise TypeError(
+                "unsupported file type %s: pass path/URL/bytes/"
+                "file-like/media object" % type(file).__name__)
     cls_name = type(file).__name__
     if cls_name == "InputMediaWebPage":
         return {"webpage": {
@@ -9841,10 +10223,13 @@ def _serialize_attribute(attribute):
     cls_name = type(attribute).__name__
     kind = re.sub(r"^DocumentAttribute", "", cls_name).lower()
     fields = {
-        "video": ("duration", "w", "h", "round_message",
+        "video": ("duration", "w", "h", "preload_prefix_size",
+                  "video_start_ts", "video_codec", "round_message",
                   "supports_streaming", "nosound"),
-        "audio": ("duration", "title", "performer", "voice", "waveform"),
+        "audio": ("duration", "title", "performer", "waveform",
+                  "voice"),
         "sticker": ("alt", "stickerset", "mask_coords"),
+        "customemoji": ("alt", "stickerset"),
         "filename": ("file_name",),
         "imagesize": ("w", "h"),
         "animated": (),
@@ -9855,16 +10240,39 @@ def _serialize_attribute(attribute):
     out = {"type": kind}
     for index, field in enumerate(fields):
         value = kwargs.get(field)
-        if value is None and index < len(args):
-            value = args[index]
         if value is None:
             value = getattr(attribute, field, None)
+        if value is None and index < len(args):
+            value = args[index]
         if value is not None:
             out[field] = _raw_value(value)
     for key, value in kwargs.items():
         if key not in out:
             out[key] = _raw_value(value)
     return out
+
+
+def _seconds_of(value):
+    if value is None or isinstance(value, bool):
+        return value
+    if hasattr(value, "total_seconds"):
+        return int(value.total_seconds())
+    if hasattr(value, "timestamp"):
+        try:
+            return int(value.timestamp())
+        except Exception:
+            return None
+    return value
+
+
+def _waveform_of(value):
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode()
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return _jsonable(value)
 
 
 def _media_payload(file, kwargs=None, media_kind=None):
@@ -9885,8 +10293,9 @@ def _media_payload(file, kwargs=None, media_kind=None):
         "supports_streaming": kwargs.get("supports_streaming"),
         "mime_type": kwargs.get("mime_type"),
         "spoiler": bool(kwargs.get("spoiler")),
-        "ttl": kwargs.get("ttl"),
-        "duration": kwargs.get("duration"),
+        "ttl": _seconds_of(kwargs.get("ttl")),
+        "duration": _seconds_of(kwargs.get("duration")),
+        "waveform": _waveform_of(kwargs.get("waveform")),
         "width": kwargs.get("width") or kwargs.get("w"),
         "height": kwargs.get("height") or kwargs.get("h"),
         "title": kwargs.get("title"),
@@ -10888,7 +11297,7 @@ class _ClientProxy(_ClientType):
             or kwargs.get("reply_markup") is not None,
         })
         sent = _event_from_dict(result, self._collector())
-        return sent or Event(text=str(text),
+        return sent or Event(text=_text_of(text),
                              chat_id=_chat_id_from_ref(entity) or 0,
                              collector=self._collector())
 
@@ -10900,7 +11309,7 @@ class _ClientProxy(_ClientType):
     async def safe_send_message(self, entity, message="",
                                 *args, **kwargs):
         # Telethon safe_send_message: split overlong text.
-        text = str(message or (args[0] if args else ""))
+        text = _text_of(message or (args[0] if args else ""))
         if len(text) <= 4096:
             return await self.send_message(
                 entity, text, **kwargs)
@@ -10918,13 +11327,18 @@ class _ClientProxy(_ClientType):
             text, message = message, None
         if text is None and args:
             text = args[0]
+        keep_text = False
         if text is None:
-            text = kwargs.get("caption") or ""
+            text = kwargs.get("caption")
+            if text is None:
+                keep_text = True
+                text = message.text if isinstance(message, Event) else ""
         message_id = message.id if isinstance(message, Event) else message
         spec = _msg_spec(text, kwargs)
         action = {
             "kind": "edit_message", **_peer_ref_fields(entity),
             "message_id": int(message_id or 0), **spec,
+            "keep_text": keep_text,
             "buttons": _normalize_buttons(
                 kwargs.get("buttons") or kwargs.get("reply_markup")),
             "buttons_set": kwargs.get("buttons") is not None
@@ -10935,7 +11349,7 @@ class _ClientProxy(_ClientType):
             action.update(action["file"])
         result = await _rpc(action)
         return _event_from_dict(result, self._collector()) or Event(
-            text=str(text), chat_id=_chat_id_from_ref(entity) or 0,
+            text=_text_of(text), chat_id=_chat_id_from_ref(entity) or 0,
             message_id=int(message_id or 0), collector=self._collector())
 
     async def send_rich_message(self, entity, html=None, text=None,
@@ -11265,18 +11679,40 @@ class _ClientProxy(_ClientType):
             kwargs.setdefault("voice_note", True)
         spec = _msg_spec(caption, kwargs)
         if isinstance(file, (list, tuple)):
-            files = [_media_payload(item, kwargs, media_kind)
-                     for item in file]
+            captions = caption if isinstance(
+                caption, (list, tuple)) else None
+            if captions is not None:
+                caption = captions[0] if captions else ""
+                spec = _msg_spec(caption, kwargs)
+            per_file_kwargs = {
+                k: v for k, v in kwargs.items()
+                if k not in ("file_name", "thumb", "attributes",
+                             "duration", "width", "height", "title",
+                             "performer")}
+            files = []
+            for index, item in enumerate(file):
+                payload = _media_payload(item, per_file_kwargs,
+                                         media_kind)
+                if captions is not None and index < len(captions):
+                    cap_spec = _msg_spec(captions[index], kwargs)
+                    payload["caption_html"] = cap_spec["html"]
+                    payload["caption_text"] = cap_spec["text"]
+                    payload["caption_entities"] = cap_spec["entities"]
+                files.append(payload)
             result = await _rpc({
                 "kind": "send_file", **_peer_ref_fields(entity),
                 "files": files, "album": True,
                 "media_kind": media_kind,
                 "caption_html": spec["html"], **spec,
-                "buttons": _normalize_buttons(kwargs.get("buttons")),
+                "buttons": _normalize_buttons(
+                    kwargs.get("buttons")
+                    or kwargs.get("reply_markup")),
+                "buttons_set": kwargs.get("buttons") is not None
+                or kwargs.get("reply_markup") is not None,
             })
             messages = _messages_from_result(result, self._collector())
             return messages or [Event(
-                text=str(caption),
+                text=_text_of(caption),
                 chat_id=_chat_id_from_ref(entity) or 0,
                 collector=self._collector())]
         payload = _media_payload(file, kwargs, media_kind)
@@ -11285,10 +11721,11 @@ class _ClientProxy(_ClientType):
             **payload, "caption_html": spec["html"], **spec,
             "buttons": _normalize_buttons(
                 kwargs.get("buttons") or kwargs.get("reply_markup")),
-            "buttons_set": kwargs.get("buttons") is not None,
+            "buttons_set": kwargs.get("buttons") is not None
+            or kwargs.get("reply_markup") is not None,
         })
         sent = _event_from_dict(result, self._collector())
-        return sent or Event(text=str(caption),
+        return sent or Event(text=_text_of(caption),
                              chat_id=_chat_id_from_ref(entity) or 0,
                              collector=self._collector())
 
@@ -11866,13 +12303,23 @@ class Register(_RegisterType):
             return func
         return decorator
 
-    def loop(self, interval=60, autostart=True, wait_before=False):
+    def loop(self, interval=60, autostart=True, wait_before=False,
+             module=None):
         def decorator(func):
+            # Original: func(kernel); manual checker.start()/stop()
+            # on the returned InfiniteLoop must work too.
+            loop = InfiniteLoop(
+                lambda _inst, _f=func: _call_with_arity(_f, _KERNEL),
+                interval, autostart, wait_before)
+            loop.module_instance = True
+            loop._kernel = _KERNEL
+            loop.kernel = _KERNEL
             _STATE.pending_registrations.append({
                 "kind": "loop", "func": func, "interval": interval,
                 "autostart": autostart, "wait_before": wait_before,
+                "loop": loop,
                 "module": _STATE.current_module})
-            return func
+            return loop
         return decorator
 
     def method(self, func=None):
@@ -12036,6 +12483,8 @@ class _KernelCache(dict):
 _SENSITIVE_CONFIG_KEYS = frozenset({
     "api_id", "api_hash", "phone", "inline_bot_token", "bot_token",
     "password", "session", "session_file", "auth_key",
+    "module_configs", "owner_prefixes", "sudo", "admins", "support",
+    "owner_id", "inline_bot_id", "web_password", "api_key",
 })
 
 _SYSTEM_MODULE_NAMES = (
@@ -12594,16 +13043,18 @@ class _ModuleDbProxy:
             self._deny("db[%r]" % (owner,))
 
     def get(self, owner, key=None, default=None):
+        # Scoped 1-arg form db.get("key") only when key omitted;
+        # 2/3-arg form is (owner, key[, default]) and cross-module
+        # access is checked, never reinterpreted as own key.
         if key is None:
             return _DB.get(self.module_name, owner, default)
-        if not self._is_own(owner) and str(owner or "").lower() \
-                not in _SHARED_DB_READ_NAMESPACES:
-            return _DB.get(self.module_name, owner, key)
         self._check_read(owner)
         return _DB.get(owner, key, default)
 
-    def set(self, owner, key, value=None):
-        if value is None and not self._is_own(owner):
+    def set(self, owner, key, value=_UNSET):
+        # Scoped 2-arg form db.set("key", value); explicit
+        # db.set(owner, key, None) writes None to owner (checked).
+        if value is _UNSET:
             return _DB.set(self.module_name, owner, key)
         self._check_write(owner)
         return _DB.set(owner, key, value)
@@ -13300,6 +13751,14 @@ def _security_db_list(kind, db=None):
     hikka.security/heroku.security/security/... x sudo/support."""
     ids = _security_ids(os.environ.get(
         "RCUB_%s_IDS" % kind.upper()))
+    try:
+        _cfg = _DB._kernel_config()
+    except Exception:
+        _cfg = {}
+    if isinstance(_cfg, dict):
+        for _k in (kind, kind + "_users", kind + "_ids",
+                   "admins" if kind == "sudo" else kind):
+            ids.extend(_security_ids(_cfg.get(_k)))
     db = db if db is not None else _DB
     owners = ("hikka.security", "heroku.security", "security",
               "core.security", "rcub.security", "hikka", "heroku",
@@ -13626,8 +14085,22 @@ class InfiniteLoop:
         self._wait_before = wait_before
         self._stop_clause = stop_clause
         self.module_instance = None
+        self._kernel = None
+        self.kernel = None
         self.status = False
+        self.last_run = None
+        self.last_error = None
+        self.fail_count = 0
         self._task = None
+
+    @property
+    def is_running(self):
+        return bool(self._task and not self._task.done()
+                    and self.status)
+
+    def restart(self, *args, **kwargs):
+        self.stop()
+        self.start(*args, **kwargs)
 
     def start(self, *args, **kwargs):
         if self._task is None or self._task.done():
@@ -13654,11 +14127,16 @@ class InfiniteLoop:
             if self._wait_before:
                 await asyncio.sleep(self.interval)
             try:
+                self.last_run = time.time()
                 await _maybe_await(
                     self.func(self.module_instance, *args, **kwargs))
+                self.last_error = None
+                self.fail_count = 0
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                self.last_error = e
+                self.fail_count += 1
                 if type(e).__name__ == "StopLoop":
                     break
                 _log("loop %s failed:\n%s" % (
@@ -13878,6 +14356,7 @@ class _BaseModule:
                 # this module with its keys even before first edit.
                 data = config.to_dict()
                 _DB.set_config(module_name, data)
+                config._last_store = dict(data)
                 config._rcub_bound_for = self
                 config._rcub_bound_data = data
             except Exception:
@@ -14578,7 +15057,7 @@ def _utils_validate_html(html):
 
 def _utils_escape_non_html(text):
     """Escape everything except Telegram-supported tags."""
-    text = str(text or "")
+    text = _text_of(text)
     out, pos = [], 0
     for match in _TAG_TOKEN_RE.finditer(text):
         if match.group(2).lower() in _TG_HTML_TAGS:
@@ -15664,7 +16143,7 @@ def _html_parse(text):
 
 def _html_unparse(text, entities=None):
     """telethon.extensions.html.unparse: plain + entities -> HTML."""
-    text = str(text or "")
+    text = _text_of(text)
     tags = {
         "bold": ("<b>", "</b>"), "italic": ("<i>", "</i>"),
         "underline": ("<u>", "</u>"), "strike": ("<s>", "</s>"),
@@ -15724,7 +16203,7 @@ _MARKDOWN_TOKENS = (
 def _markdown_parse(text):
     """telethon.extensions.markdown.parse subset: **bold**,
     __italic__, ~~strike~~, `code`, ```pre```, [text](url)."""
-    text = str(text or "")
+    text = _text_of(text)
     plain = []
     entities = []
     length = 0
@@ -15761,7 +16240,7 @@ def _markdown_parse(text):
 def _markdown_unparse(text, entities=None):
     markers = {"bold": "**", "italic": "__", "strike": "~~",
                "code": "`"}
-    text = str(text or "")
+    text = _text_of(text)
     spans = []
     for entity in entities or []:
         type_name = _entity_type_name(
@@ -15843,7 +16322,7 @@ def _get_extension(media):
 
 def _split_text(text, entities=None, limit=4096):
     """utils.split_text: [(chunk, entities)] at word boundaries."""
-    text = str(text or "")
+    text = _text_of(text)
     if len(text) <= limit:
         return [(text, list(entities or []))]
     chunks = []
@@ -16734,11 +17213,18 @@ def _main_attrs(top):
     base = os.path.dirname(os.path.abspath(_DB_PATH))
 
     def get_config_key(key):
+        if key in _SENSITIVE_CONFIG_KEYS:
+            return False
+        stored = _DB.get("rcub.main", key)
+        if stored is not None:
+            return stored
         config = _DB._kernel_config()
         value = config.get(key)
         return value if value is not None else False
 
     def save_config_key(key, value):
+        if key in _SENSITIVE_CONFIG_KEYS:
+            return False
         _DB.set("rcub.main", key, value)
         return True
 
@@ -17014,6 +17500,12 @@ def _install_fake_packages():
     # rcub_modules.loader: it must carry every framework's loader
     # attributes (elys Database, ataraxia Screen, InlineManager),
     # not just the generic mcub surface.
+    # utils.rich etc as attributes of rcub_modules.utils
+    _rel_utils = sys.modules.get("rcub_modules.utils")
+    if _rel_utils is not None:
+        for _name, _mod in list(sys.modules.items()):
+            if _name.startswith("rcub_modules.utils."):
+                setattr(_rel_utils, _name.rpartition(".")[2], _mod)
     _rel_loader = sys.modules.get("rcub_modules.loader")
     if _rel_loader is not None:
         for _fw in ("elys", "ataraxia", "hikka", "heroku", "hotaru"):
@@ -17040,7 +17532,7 @@ _WATCHER_TAG_NAMES = (
     "startswith", "endswith", "contains", "from_id", "chat_id",
     "no_commands", "only_commands", "only_inline", "no_inline", "mention",
     "only_admin", "only_messages", "only_message",
-    "no_mention", "editable", "filter", "chataction",
+    "no_mention", "editable", "filter", "chataction", "edited",
 )
 
 
@@ -17199,6 +17691,17 @@ def _event_spec(event):
             filters.setdefault("types", args)
         elif args and "pattern" not in filters:
             filters["pattern"] = args[0]
+        # Real Telethon builder: filters in attributes
+        for _k in ("pattern", "chats", "blacklist_chats",
+                   "from_users", "incoming", "outgoing", "forwards",
+                   "func", "types", "data", "inbox"):
+            if _k not in filters:
+                _v = getattr(event, _k, None)
+                if _v is not None:
+                    filters[_k] = _v
+        if "pattern" in filters and hasattr(
+                filters["pattern"], "pattern"):
+            filters["pattern"] = filters["pattern"].pattern
     return canonical, filters
 
 
@@ -17605,10 +18108,13 @@ def _apply_pending(module_stem):
             except ValueError as e:
                 _log("[%s] register.event: %s" % (module_stem, e))
         elif kind == "loop":
-            loop = InfiniteLoop(
-                lambda _inst, _f=func: _f(), item["interval"],
-                item["autostart"], item["wait_before"])
+            loop = item.get("loop") or InfiniteLoop(
+                lambda _inst, _f=func: _call_with_arity(_f, _KERNEL),
+                item["interval"], item["autostart"],
+                item["wait_before"])
             loop.module_instance = True
+            loop._kernel = _KERNEL
+            loop.kernel = _KERNEL
             if item["autostart"]:
                 loop.start()
         elif kind in ("method", "on_load", "on_install"):
@@ -17868,6 +18374,7 @@ _PIP_TO_IMPORTS = {}
 for _imp, _pip in _IMPORT_TO_PIP.items():
     _PIP_TO_IMPORTS.setdefault(_norm_dist(_pip), []).append(_imp)
 _PIP_TO_IMPORTS[_norm_dist("py-tgcalls")] = ["pytgcalls", "ntgcalls"]
+_PIP_TO_IMPORTS[_norm_dist("Pillow")] = ["PIL"]
 
 # Import name written in a requires header -> providing
 # distribution. ntgcalls is excluded: it is a real distribution
@@ -19296,13 +19803,14 @@ async def _load_all():
                     instances.append(_dragon_instance)
                     if _dragon_instance not in _STATE.instances:
                         _STATE.instances.append(_dragon_instance)
+            _pending_count = len(_STATE.pending_registrations)
             lifecycle = _apply_pending(stem)
             # Two-phase load: client_ready/on_load run after ALL
             # files are exec'd+registered, so lookup() of another
             # module does not depend on file order/mtime.
             _deferred_lifecycle.append(
                 (stem, filename, list(instances), lifecycle, module))
-            if not instances and not callable(
+            if not instances and not _pending_count and not callable(
                     vars(module).get("register")) and not any(
                     e.startswith(filename + ":") for e in errors):
                 _classes = [o.__name__ for o in vars(module).values()
@@ -19410,6 +19918,61 @@ async def _load_all():
     return _meta_payload(commands, event_types, errors)
 
 
+def _html_chunks(text, chars):
+    """Split HTML text into <=chars chunks without cutting tags
+    or entities; open tags are closed at chunk end and reopened
+    on the next chunk so every page is valid HTML."""
+    text = str(text or "")
+    if len(text) <= chars:
+        return [text] if text else []
+    tokens = re.findall(r"<[^>]+>|&[A-Za-z#0-9]+;|[^<&]+|.", text, re.S)
+    chunks, cur, open_tags = [], "", []
+    void = {"br", "img", "hr", "input", "meta", "link"}
+    def closing(tags):
+        return "".join("</%s>" % t for t in reversed(tags))
+    def opening(tags):
+        return "".join("<%s>" % t for t in tags)
+    for tok in tokens:
+        extra = len(closing(open_tags))
+        if cur and len(cur) + len(tok) + extra > chars:
+            chunks.append(cur + closing(open_tags))
+            cur = opening(open_tags)
+        if tok.startswith("<") and not tok.startswith("</") \
+                and not tok.endswith("/>"):
+            m = re.match(r"<([A-Za-z][A-Za-z0-9-]*)", tok)
+            if m and m.group(1).lower() not in void:
+                # split long text token handled below; tag fits
+                cur += tok
+                open_tags.append(m.group(1).lower())
+                continue
+        if tok.startswith("</"):
+            m = re.match(r"</([A-Za-z][A-Za-z0-9-]*)", tok)
+            if m and m.group(1).lower() in open_tags:
+                while open_tags and open_tags[-1] != m.group(1).lower():
+                    cur += "</%s>" % open_tags.pop()
+                if open_tags:
+                    open_tags.pop()
+            cur += tok
+            continue
+        # plain text / entity: may need hard split
+        while tok:
+            room = chars - len(cur) - len(closing(open_tags))
+            if room <= 0:
+                chunks.append(cur + closing(open_tags))
+                cur = opening(open_tags)
+                room = chars - len(cur) - len(closing(open_tags))
+                if room <= 0:
+                    break
+            cur += tok[:room]
+            tok = tok[room:]
+            if tok:
+                chunks.append(cur + closing(open_tags))
+                cur = opening(open_tags)
+    if cur and cur != opening(open_tags):
+        chunks.append(cur + closing(open_tags))
+    return chunks
+
+
 def _watcher_passes(event, tags):
     text = event.text or ""
     if tags.get("out") and not event.outgoing:
@@ -19477,22 +20040,32 @@ def _watcher_passes(event, tags):
             values = value if isinstance(value, (list, tuple)) else (value,)
             if not any(check(text, str(v)) for v in values):
                 return False
-    if "contains" in tags and str(tags["contains"]) not in text:
+    if "contains" in tags:
+        _want = tags["contains"]
+        _vals = _want if isinstance(_want, (list, tuple)) else (_want,)
+        if not any(str(v) in text for v in _vals):
+            return False
+    if tags.get("edited") and not getattr(event, "_edited", False):
         return False
-    if tags.get("only_inline"):
+    _via = getattr(event, "via_bot_id", None) or getattr(
+        event, "via_bot", None)
+    if tags.get("only_inline") and not _via:
+        return False
+    if tags.get("no_inline") and _via:
         return False
     if tags.get("only_admin") and not (
             getattr(event, "is_admin", False)
             or getattr(event, "outgoing", False)):
         return False
-    for _tag, _val in (("from_id", event.sender_id),
-                       ("chat_id", event.chat_id)):
+    for _tag, _val, _ent in (("from_id", event.sender_id,
+                              getattr(event, "sender", None)),
+                             ("chat_id", event.chat_id,
+                              getattr(event, "chat", None))):
         if _tag in tags and tags[_tag]:
             _want = tags[_tag]
-            if isinstance(_want, (list, tuple, set)):
-                if _val not in _want and str(_val) not in [str(x) for x in _want]:
-                    return False
-            elif _val != _want:
+            _vals = _want if isinstance(
+                _want, (list, tuple, set)) else (_want,)
+            if not any(_id_matches(v, _val, _ent) for v in _vals):
                 return False
     return True
 
@@ -19751,6 +20324,29 @@ async def _handle_event(req):
                                or req.get("raw_type")):
         types.append("raw")
     await _deliver_event_handlers(req, types, main_collector)
+    if canonical == "messageedited":
+        for watcher in list(_STATE.watchers):
+            if not watcher["tags"].get("edited"):
+                continue
+            collector = Collector()
+            event = Event(
+                text=req.get("text") or "", args="",
+                chat_id=int(req.get("chat_id") or 0),
+                sender_id=int(req.get("sender_id") or 0),
+                outgoing=bool(req.get("outgoing")),
+                collector=collector,
+                message_id=int(req.get("message_id")
+                               or req.get("id") or 0), extra=req)
+            event._edited = True
+            if not _watcher_passes(event, watcher["tags"]):
+                continue
+            stopped = await _invoke(
+                watcher["handler"], event, collector,
+                watcher["module"], report_error=False)
+            main_collector.outputs.extend(collector.outputs)
+            main_collector.actions.extend(collector.actions)
+            if stopped:
+                break
     if canonical in ("messageedited", "newmessage") \
             and "raw" not in types and any(
                 e["event_type"] == "raw"
@@ -20497,6 +21093,7 @@ mod tests {
             "PageBlockParagraph",
             "_EVENT_BUILDERS",
             "class Screen",
+            "_PIP_TO_IMPORTS[_norm_dist(\"Pillow\")] = [\"PIL\"]",
             "elys.database",
             "register_elys_compat",
             "class InlineCall(InlineMessage):",
@@ -20795,7 +21392,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.18:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.19:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -20974,6 +21571,302 @@ class PixelFull(loader.Module):
             .expect("pf dead");
         assert!(out.contains("pf:import-error:None:a:True"),
                 "got {out}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[tokio::test]
+    async fn media_caption_never_event_repr() {
+        if !python3_available() { return; }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("caption");
+        let modules = base.join("modules_loaded");
+        // MCUB: reply text is the inner message object, file attached.
+        std::fs::write(modules.join("cap_mcub.py"), r#"
+from core.lib.loader.module_base import ModuleBase, command
+class CapMcub(ModuleBase):
+    name = "CapMcub"
+    @command("capmcub")
+    async def cmd(self, event):
+        await event.reply(event.message,
+                          file="https://example.com/cat.gif")
+        await event.reply(str(event.message))
+"#).unwrap();
+        // Hikka: answer_file caption is the message object.
+        std::fs::write(modules.join("cap_hikka.py"), r#"
+from .. import loader, utils
+@loader.tds
+class CapHikka(loader.Module):
+    strings = {"name": "CapHikka"}
+    async def caphikkacmd(self, message):
+        await utils.answer_file(
+            message, "https://example.com/cat.gif",
+            caption=message.message)
+        await utils.answer(message, message.message)
+"#).unwrap();
+        // Ataraxia (xcdn shape): client.send_file caption=event.
+        std::fs::write(modules.join("cap_ataraxia.py"), r#"
+from ataraxia import loader, utils
+@loader.tds
+class CapAtaraxia(loader.Module):
+    strings = {"name": "CapAtaraxia"}
+    async def capataraxiacmd(self, message):
+        await self.client.send_file(
+            message.chat_id, "https://example.com/cat.gif",
+            caption=message)
+        await message.reply(message.message,
+                            file="https://example.com/cat.gif")
+"#).unwrap();
+        // Tetko: reply with file, text is inner message.
+        std::fs::write(modules.join("cap_tetko.py"), r#"
+from core.tetko import Module, command
+class CapTetko(Module):
+    name = "CapTetko"
+    version = "1.0.0"
+    author = "@tetko"
+    description = "cap"
+    @command(name="captetko", description="cap")
+    async def cmd(self, event):
+        await event.reply(event.message,
+                          file="https://example.com/cat.gif")
+"#).unwrap();
+        // Dragon (pyrogram): reply_animation caption=message.
+        std::fs::write(modules.join("cap_dragon.py"), r#"
+from pyrogram import Client, filters
+from utils.misc import modules_help, prefix
+@Client.on_message(filters.command("capdragon", prefix) & filters.me)
+async def cap_dragon(client, message):
+    await client.send_animation(
+        message.chat.id, "https://example.com/cat.gif",
+        caption=message)
+modules_help["capdragon"] = {"capdragon": "cap"}
+"#).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
+            .await.unwrap();
+        assert!(py.load_errors().is_empty(),
+                "errors: {:?}", py.load_errors());
+        for cmd in ["capmcub", "caphikka", "capataraxia",
+                    "captetko", "capdragon"] {
+            let outs = py.dispatch_full(
+                cmd, "", &format!(".{cmd}"), -1003716240073, 777, 10)
+                .await.unwrap_or_else(|| panic!("{cmd} dead"));
+            for out in &outs {
+                assert!(!out.html.contains("Event(text="),
+                        "{cmd} caption repr: {out:?}");
+                assert!(!out.text.contains("Event(text="),
+                        "{cmd} caption repr: {out:?}");
+            }
+        }
+        let actions = seen.lock().unwrap().clone();
+        for action in &actions {
+            assert!(!action.to_string().contains("Event(text="),
+                    "action caption repr: {action}");
+        }
+        assert!(actions.iter().any(|a|
+            a.get("kind").and_then(Value::as_str) == Some("send_file")),
+            "no send_file action: {actions:?}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[tokio::test]
+    async fn loop_kernel_pillow_and_store_regressions() {
+        if !python3_available() { return; }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("loop-pillow");
+        let modules = base.join("modules_loaded");
+        std::fs::write(modules.join("loop_mod.py"), r#"
+from core.lib.loader.module_base import ModuleBase, command, loop
+from core.lib.loader.module_config import ModuleConfig, ConfigValue, Choice
+
+class LoopMod(ModuleBase):
+    name = "LoopMod"
+    config = ModuleConfig(
+        ConfigValue("mode", validator=Choice(choices=["a", "b"])),
+        ConfigValue("tags", ["x"]))
+    seen = []
+
+    @loop(interval=3600, autostart=False)
+    async def heartbeat(self):
+        LoopMod.seen.append("class-loop")
+
+    @command("loopcheck")
+    async def cmd(self, event):
+        self.config["tags"].append("y")
+        await event.edit("mode=%s tags=%s" % (
+            self.config["mode"], self.config["tags"]))
+"#).unwrap();
+        std::fs::write(modules.join("kernel_loop.py"), r#"
+from core.lib.loader.module_base import register, command
+
+STATE = {"kernel": None, "runs": 0}
+
+@register.loop(interval=3600, autostart=False)
+async def heartbeat(kernel):
+    STATE["kernel"] = kernel
+    STATE["runs"] += 1
+
+@command("kernelloop")
+async def cmd(event):
+    await heartbeat.func(None)
+    heartbeat.start()
+    heartbeat.stop()
+    await event.edit("kernel=%s runs=%s start=%s" % (
+        STATE["kernel"] is not None, STATE["runs"],
+        callable(getattr(heartbeat, "start", None))))
+"#).unwrap();
+        std::fs::write(modules.join("db_mod.py"), r#"
+from .. import loader, utils
+@loader.tds
+class DbMod(loader.Module):
+    strings = {"name": "DbMod"}
+    async def dbcheckcmd(self, message):
+        self.db.set("DbMod", "chats", {123: "a", -100999: "b"})
+        chats = self.db.get("DbMod", "chats")
+        self.db.set("DbMod", "blob", b"hi")
+        bucket = self.db["DbMod"]
+        bucket.update({"extra": 1})
+        popped = bucket.pop("extra")
+        await utils.answer(message, "int=%s blob=%s pop=%s" % (
+            chats.get(123), self.db.get("DbMod", "blob"), popped))
+"#).unwrap();
+        std::fs::write(modules.join("tetko_cfg.py"), r#"
+from core.tetko import Module, command, watcher, callback, loop
+class TetkoCfg(Module):
+    name = "TetkoCfg"
+    version = "1.0.0"
+    author = "@tetko"
+    description = "cfg"
+    config = {"greeting": "hi", "n": 1}
+    @command(name="tetcfg", description="cfg")
+    async def cmd(self, event):
+        self.config["n"] = 99
+        self.cfg.delete("greeting")
+        await event.edit("n=%s greet=%s" % (
+            self.cfg.get("n"), self.cfg.get("greeting")))
+    @watcher(only_pm=True)
+    async def watch(self, event):
+        pass
+    @callback(pattern="foo:")
+    async def cb(self, event):
+        pass
+    @loop(5)
+    async def tick(self):
+        pass
+"#).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
+            .await.unwrap();
+        assert!(py.load_errors().is_empty(),
+                "errors: {:?}", py.load_errors());
+        for (cmd, want) in [
+            ("loopcheck", "mode=a tags=['x', 'y']"),
+            ("kernelloop", "kernel=True runs=1 start=True"),
+            ("dbcheck", "int=a blob=b'hi' pop=1"),
+            ("tetcfg", "n=99 greet=None"),
+        ] {
+            let out = py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
+                .await.unwrap_or_else(|| panic!("{cmd} dead"));
+            assert!(out.contains(want), "{cmd}: got {out}");
+        }
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[tokio::test]
+    async fn audit_regressions_all_compats() {
+        if !python3_available() { return; }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("audit-regressions");
+        let modules = base.join("modules_loaded");
+        // mcub: edit buttons-only keeps text, config dict protocol,
+        // watcher only_inline, long callback owner-only
+        std::fs::write(modules.join("audit_mcub.py"), r#"
+from core.lib.loader.module_base import ModuleBase, command, watcher
+from core.lib.loader.module_config import ModuleConfig, ConfigValue
+class AuditMcub(ModuleBase):
+    name = "AuditMcub"
+    config = ModuleConfig(ConfigValue("a", 1), ConfigValue("b", 2))
+    @command("auditmcub")
+    async def cmd(self, event):
+        await event.edit("keepme")
+        await event.edit(buttons=[{"text": "x", "data": "y" * 100}])
+        popped = self.config.pop("a")
+        del self.config["b"]
+        self.config.update(a=5)
+        await event.reply("pop=%s a=%s b=%s" % (
+            popped, self.config["a"], self.config["b"]))
+    @watcher(only_inline=True)
+    async def watch(self, event):
+        await event.reply("inline-watcher")
+"#).unwrap();
+        // hikka: utils.answer file buttons/parse_mode, db.pointer kw
+        std::fs::write(modules.join("audit_hikka.py"), r#"
+from .. import loader, utils
+@loader.tds
+class AuditHikka(loader.Module):
+    strings = {"name": "AuditHikka"}
+    async def audithikkacmd(self, message):
+        ptr = self.db.pointer("items", default=[])
+        ptr.append("z")
+        await utils.answer(message, "cap", file=b"img",
+                           reply_markup=[[{"text": "go",
+                                           "data": "go"}]],
+                           parse_mode="markdown")
+        await utils.answer(message, "ptr=%s" % list(ptr))
+"#).unwrap();
+        // dragon: InputMedia, video_note filter, copy entities
+        std::fs::write(modules.join("audit_dragon.py"), r#"
+from pyrogram import Client, filters
+from pyrogram.types import InputMediaPhoto, InputMediaDocument
+from utils.misc import modules_help
+modules_help["AuditDragon"] = {"auditdragon": "check"}
+@Client.on_message(filters.command("auditdragon", prefixes=".") & filters.me)
+async def auditdragon(client, message):
+    item = InputMediaPhoto(b"a", caption="cap A", has_spoiler=True)
+    await client.send_media_group(
+        message.chat.id,
+        [item, InputMediaDocument(b"b", caption="cap B")])
+    await message.reply("dragon ok %s %s" % (
+        item.caption, hasattr(filters, "video_note")))
+"#).unwrap();
+        // telethon: raw markup buttons, media object resend, ttl
+        std::fs::write(modules.join("audit_telethon.py"), r#"
+import datetime
+from core.lib.loader.module_base import ModuleBase, command
+class AuditTelethon(ModuleBase):
+    name = "AuditTelethon"
+    @command("audittelethon")
+    async def cmd(self, event):
+        await self.client.send_file(
+            event.chat_id, memoryview(b"data"), caption="mv",
+            ttl=datetime.timedelta(seconds=60))
+        await event.reply("telethon ok")
+"#).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
+            .await.unwrap();
+        assert!(py.load_errors().is_empty(),
+                "errors: {:?}", py.load_errors());
+        for (cmd, want) in [
+            ("auditmcub", "pop=1 a=5 b=2"),
+            ("audithikka", "ptr=['z']"),
+            ("auditdragon", "dragon ok cap A True"),
+            ("audittelethon", "telethon ok"),
+        ] {
+            let out = py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
+                .await.unwrap_or_else(|| panic!("{cmd} dead"));
+            assert!(out.contains(want), "{cmd}: got {out}");
+            assert!(!out.contains("Event(text="), "{cmd}: {out}");
+        }
+        let _ = seen;
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

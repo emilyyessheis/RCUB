@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.18";
+const VERSION: &str = "2.4.19";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -7417,15 +7417,26 @@ async fn send_album(
     let mut multi = Vec::new();
     for (i, file) in files.iter().enumerate() {
         let media = build_input_media(client, ctx, file).await?;
+        let cap_text = file.get("caption_text")
+            .and_then(Json::as_str).map(str::to_string);
+        let (message, entities) = match cap_text {
+            Some(text) => {
+                let ents = file.get("caption_entities")
+                    .and_then(Json::as_array)
+                    .map(|a| entities_from_json(&Json::Array(a.clone())))
+                    .filter(|e| !e.is_empty());
+                (text, ents)
+            }
+            None if i == 0 => (spec.text.clone(),
+                if spec.entities.is_empty() { None }
+                else { Some(spec.entities.clone()) }),
+            None => (String::new(), None),
+        };
         multi.push(grammers_tl_types::enums::InputSingleMedia::Media(grammers_tl_types::types::InputSingleMedia {
             media,
             random_id: random_id(),
-            message: if i == 0 { spec.text.clone() } else { String::new() },
-            entities: if i == 0 && !spec.entities.is_empty() {
-                Some(spec.entities.clone())
-            } else {
-                None
-            },
+            message,
+            entities,
         }));
     }
     let chat_id = peer_ref.id.bot_api_dialog_id().unwrap_or(0);
@@ -13418,12 +13429,21 @@ async fn render_py_outputs(
                 if let Ok(peer_ref) = resolve_peer_ref(client, &st.ctx.session,
                     &json!({"chat_id": target_chat})).await
                 {
-                    let media = if has_media_payload(&o.extra) {
-                        build_input_media(client, &st.ctx, &media_payload_of(&o.extra)).await.ok()
+                    let album = o.extra.get("files")
+                        .and_then(Json::as_array)
+                        .map(|a| a.len() > 1).unwrap_or(false);
+                    if album {
+                        let _ = send_album(
+                            client, &st.ctx, peer_ref, &o.extra, &spec)
+                            .await;
                     } else {
-                        None
-                    };
-                    let _ = send_spec(client, &st.ctx, peer_ref, &spec, media, None).await;
+                        let media = if has_media_payload(&o.extra) {
+                            build_input_media(client, &st.ctx, &media_payload_of(&o.extra)).await.ok()
+                        } else {
+                            None
+                        };
+                        let _ = send_spec(client, &st.ctx, peer_ref, &spec, media, None).await;
+                    }
                 }
             }
             "inline_form" | "rich_form" => {

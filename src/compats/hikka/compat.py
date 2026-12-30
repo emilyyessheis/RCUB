@@ -542,8 +542,12 @@ class SafeDatabaseProxy(_SafeProxy):
         if key is None or not isinstance(key, str):
             name = object.__getattribute__(self, "_module_name")
             if name:
-                return target.pointer(name, owner, key,
-                                      item_type or default)
+                # db.pointer("key", default=[]) keyword form:
+                # default is the default, not item_type.
+                return target.pointer(
+                    name, owner,
+                    key if key is not None else default,
+                    item_type)
         return target.pointer(owner, key, default, item_type)
 
 
@@ -1429,8 +1433,10 @@ async def _hh_answer(message, text="", **kwargs):
     if file is not None:
         answer_file = _UTILS_ATTRS.get("answer_file")
         if answer_file is not None:
-            return await answer_file(message, file, text,
-                                     **kwargs)
+            return await answer_file(
+                message, file, text, buttons=reply_markup,
+                reply_markup=reply_markup, parse_mode=parse_mode,
+                **kwargs)
     if reply_markup is not None:
         via_bot = getattr(message, "via_bot_id", None) or getattr(
             getattr(message, "message", None), "via_bot_id", None)
@@ -2913,8 +2919,9 @@ def _hh_patch_database():
                       item_type=None):
         # db.pointer("key", []) / db.pointer("key", {}, item_type)
         if key is None or not isinstance(key, str):
-            return _DB.pointer(self.module_name, owner, key,
-                               item_type or default)
+            return _DB.pointer(
+                self.module_name, owner,
+                key if key is not None else default, item_type)
         return original_pointer(self, owner, key, default,
                                 item_type)
 

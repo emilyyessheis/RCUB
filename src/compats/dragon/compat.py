@@ -603,7 +603,7 @@ def _pyro_kwargs(kwargs):
             if value is None or value is _PyroParseMode.DISABLED:
                 out["parse_mode"] = None
             elif value is _PyroParseMode.DEFAULT:
-                continue
+                out["parse_mode"] = "auto"
             elif isinstance(value, _enum.Enum):
                 out["parse_mode"] = value.value
             else:
@@ -647,6 +647,9 @@ def _pyro_kwargs(kwargs):
                 "dragon compat" % key)
         else:
             out[key] = value
+    # Pyrogram default parses markdown+HTML; core html default
+    # would leave **bold** literal and parse literal <...>.
+    out.setdefault("parse_mode", "auto")
     return out
 
 
@@ -725,7 +728,10 @@ class _PyroMessage:
             self.sender_chat = None
         # text / caption / entities
         raw = event.text or ""
-        if event.media is not None:
+        _caption_kinds = ("photo", "document", "video", "audio",
+                          "voice", "animation", "gif", "video_note")
+        if event.media is not None and event.media.kind in \
+                _caption_kinds:
             self.text = None
             self.caption = raw or None
         else:
@@ -738,9 +744,18 @@ class _PyroMessage:
         # media slots
         for slot in ("photo", "document", "video", "audio", "voice",
                      "sticker", "animation"):
-            media = getattr(event, slot, None)
-            if slot == "animation" and media is None:
-                media = getattr(event, "gif", None)
+            media = None
+            if event.media is not None:
+                kind = event.media.kind
+                if slot == kind or (slot == "animation"
+                                    and kind == "gif"):
+                    media = event.media
+                elif slot == "document" and kind not in (
+                        "photo", "video", "audio", "voice",
+                        "sticker", "animation", "gif",
+                        "video_note", "webpage", "poll", "geo",
+                        "contact", "dice", "game"):
+                    media = event.media
             setattr(self, slot, _pyro_media(
                 media, chat_id=event.chat_id, message_id=event.id))
         self.video_note = _pyro_media(event.media, event.chat_id,
@@ -753,6 +768,18 @@ class _PyroMessage:
         self.dice = None
         self.game = None
         self.web_page = None
+        if event.media is not None:
+            _mk = event.media.kind
+            if _mk == "webpage":
+                self.web_page = event.media
+            elif _mk == "poll":
+                self.poll = event.media
+            elif _mk in ("geo", "location"):
+                self.location = event.media
+            elif _mk == "contact":
+                self.contact = event.media
+            elif _mk == "dice":
+                self.dice = event.media
         self.service = None
         self.new_chat_members = None
         self.left_chat_member = None
@@ -849,7 +876,7 @@ class _PyroMessage:
                 **spec)
             self.text = text
             return self
-        await self._event.edit(text or "", **spec)
+        await self._event.edit(text, **spec)
         if self._event.media is not None:
             self.caption = text
         else:
@@ -923,6 +950,12 @@ class _PyroMessage:
                               quote=None, **kwargs):
         return await self._reply_media(
             "animation", animation, caption, quote, **kwargs)
+
+    async def reply_video_note(self, video_note, quote=None,
+                               **kwargs):
+        kwargs.setdefault("video_note", True)
+        return await self._reply_media(
+            "video", video_note, None, quote, **kwargs)
 
     async def reply_sticker(self, sticker, quote=None, **kwargs):
         return await self._reply_media(
@@ -1001,6 +1034,18 @@ class _PyroCallbackQuery:
         self.game_short_name = fields.get("game_short_name")
         self._event = fields.get("_event")
         self.matches = None
+        # filters.chat/private/media/... read these on query
+        self.chat = getattr(message, "chat", None)
+        self.media = getattr(message, "media", None)
+        self.photo = getattr(message, "photo", None)
+        self.document = getattr(message, "document", None)
+        self.video = getattr(message, "video", None)
+        self.reply_to_message = getattr(
+            message, "reply_to_message", None)
+        _ev = self._event
+        self._is_private = bool(getattr(_ev, "is_private", False))
+        self._is_group = bool(getattr(_ev, "is_group", False))
+        self._is_channel = bool(getattr(_ev, "is_channel", False))
 
     async def answer(self, text=None, show_alert=False, **kwargs):
         event = self._event
@@ -1042,6 +1087,22 @@ class _PyroInlineQuery:
             if isinstance(item, dict):
                 articles.append(item)
             else:
+                _cls = type(item).__name__
+                _kind = ("photo" if "Photo" in _cls else
+                         "document" if "Document" in _cls else
+                         "video" if "Video" in _cls else
+                         "audio" if "Audio" in _cls else
+                         "voice" if "Voice" in _cls else
+                         "sticker" if "Sticker" in _cls else
+                         "gif" if "Gif" in _cls else "article")
+                _url = (getattr(item, "photo_url", None)
+                        or getattr(item, "document_url", None)
+                        or getattr(item, "video_url", None)
+                        or getattr(item, "audio_url", None)
+                        or getattr(item, "voice_url", None)
+                        or getattr(item, "sticker_file_id", None)
+                        or getattr(item, "gif_url", None)
+                        or getattr(item, "url", None))
                 articles.append({
                     "title": str(getattr(item, "title", "") or ""),
                     "description": str(
@@ -1049,7 +1110,18 @@ class _PyroInlineQuery:
                     "text": str(getattr(
                         getattr(item, "input_message_content", None),
                         "message_text", "") or getattr(
-                            item, "title", "") or "")})
+                            item, "caption", "") or getattr(
+                            item, "title", "") or ""),
+                    "caption": str(getattr(item, "caption", "")
+                                   or ""),
+                    "type": _kind,
+                    "media_kind": _kind if _kind != "article"
+                    else None,
+                    "file_url": _url,
+                    "thumb_url": getattr(item, "thumb_url", None)
+                    or getattr(item, "thumbnail_url", None),
+                    "buttons": getattr(item, "reply_markup", None),
+                    "id": str(getattr(item, "id", "") or "")})
         return await event.answer(articles, cache_time=cache_time)
 
 
@@ -1374,6 +1446,9 @@ _PYRO_FILTERS = {
         "sticker", lambda m: m.sticker is not None),
     "animation": _simple_filter(
         "animation", lambda m: m.animation is not None),
+    "video_note": _simple_filter(
+        "video_note",
+        lambda m: getattr(m, "video_note", None) is not None),
     "service": _simple_filter(
         "service", lambda m: m.service is not None),
     "all": _simple_filter("all", lambda m: True),
@@ -1539,7 +1614,7 @@ class _PyroClient:
 
     async def get_chat_history(self, chat_id, limit=0, **kwargs):
         async for event in _CLIENT.iter_messages(
-                chat_id, limit=limit or 100, **kwargs):
+                chat_id, limit=limit, **kwargs):
             yield _PyroMessage._from_event(event)
 
     async def _send_media(self, kind, chat_id, file, caption=None,
@@ -1580,6 +1655,12 @@ class _PyroClient:
                              caption=None, **kwargs):
         return await self._send_media(
             "animation", chat_id, animation, caption, **kwargs)
+
+    async def send_video_note(self, chat_id, video_note,
+                              **kwargs):
+        kwargs.setdefault("video_note", True)
+        return await self._send_media(
+            "video", chat_id, video_note, None, **kwargs)
 
     async def send_sticker(self, chat_id, sticker, **kwargs):
         return await self._send_media(
@@ -1641,15 +1722,20 @@ class _PyroClient:
 
     async def send_media_group(self, chat_id, media, **kwargs):
         items = []
+        captions = []
         caption = kwargs.pop("caption", None)
         for item in media or []:
             file = getattr(item, "media", item)
-            item_caption = getattr(item, "caption", None)
-            if caption is None and item_caption:
-                caption = item_caption
             items.append(file)
+            captions.append(getattr(item, "caption", None) or "")
+            # per-item spoiler/thumb/entities ride in kwargs list
+            if getattr(item, "has_spoiler", None):
+                kwargs.setdefault("spoiler", True)
+        if caption is None and any(captions):
+            caption = captions
         sent = await _CLIENT.send_file(
-            chat_id, items, caption=caption or "",
+            chat_id, items,
+            caption=caption if caption is not None else "",
             **_pyro_kwargs(kwargs))
         if isinstance(sent, list):
             return [_PyroMessage._from_event(m) for m in sent]
@@ -1661,16 +1747,26 @@ class _PyroClient:
         if source is None:
             raise ValueError("copy_message: source not found")
         caption = kwargs.pop("caption", None)
+        _spec = _pyro_kwargs(kwargs)
+        if caption is None:
+            # preserve entities, plain text (no HTML reparse)
+            _ents = source.caption_entities or source.entities
+            if _ents and "entities" not in _spec:
+                _spec["entities"] = [
+                    e._to_rcub() if isinstance(
+                        e, _PyroMessageEntity) else e
+                    for e in _ents]
+            _spec["parse_mode"] = None
         if source.media is not None:
             sent = await _CLIENT.send_file(
                 chat_id, source._event,
                 caption=caption if caption is not None
-                else (source.caption or ""),
-                **_pyro_kwargs(kwargs))
+                else (source.caption or ""), **_spec)
             return _PyroMessage._from_event(sent)
-        return await self.send_message(
+        sent = await _CLIENT.send_message(
             chat_id, caption if caption is not None
-            else (source.text or ""), **kwargs)
+            else (source.text or ""), **_spec)
+        return _PyroMessage._from_event(sent)
 
     async def copy_media_group(self, chat_id, from_chat_id,
                                message_id, **kwargs):
@@ -1700,6 +1796,32 @@ class _PyroClient:
 
 
 _DRAGON_CLIENT = _PyroClient()
+
+
+class _PyroInputMedia:
+    _kind = "document"
+    def __init__(self, media, caption=None, parse_mode=None,
+                 caption_entities=None, has_spoiler=None,
+                 thumb=None, **kwargs):
+        self.media = media
+        self.caption = caption
+        self.parse_mode = parse_mode
+        self.caption_entities = caption_entities
+        self.has_spoiler = has_spoiler
+        self.thumb = thumb
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+class _PyroInputMediaPhoto(_PyroInputMedia):
+    _kind = "photo"
+class _PyroInputMediaDocument(_PyroInputMedia):
+    _kind = "document"
+class _PyroInputMediaVideo(_PyroInputMedia):
+    _kind = "video"
+class _PyroInputMediaAudio(_PyroInputMedia):
+    _kind = "audio"
+class _PyroInputMediaAnimation(_PyroInputMedia):
+    _kind = "animation"
 
 
 class _PyroContinuePropagation(Exception):
@@ -1925,9 +2047,9 @@ def _dragon_wrapper(entry):
 
     async def handler(event, _func=func, _filter=filt):
         message = _PyroMessage._from_event(event)
+        await message._prefetch_reply()
         if not _filter._check(message):
             return
-        await message._prefetch_reply()
         await _maybe_await(_func(_DRAGON_CLIENT, message))
 
     handler.__name__ = getattr(func, "__name__", "handler")
@@ -2108,6 +2230,12 @@ def register_dragon_compat(shared):
         LoginUrl=_PyroLoginUrl, CallbackGame=_PyroCallbackGame,
         LinkPreviewOptions=_PyroLinkPreviewOptions,
         ReplyParameters=_PyroReplyParameters,
+        InputMediaPhoto=_PyroInputMediaPhoto,
+        InputMediaDocument=_PyroInputMediaDocument,
+        InputMediaVideo=_PyroInputMediaVideo,
+        InputMediaAudio=_PyroInputMediaAudio,
+        InputMediaAnimation=_PyroInputMediaAnimation,
+        InputMedia=_PyroInputMedia,
         CallbackQuery=_PyroCallbackQuery,
         InlineQuery=_PyroInlineQuery, ChatMember=_PyroChatMember,
         Dialog=_PyroDialog)

@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.18";
+pub const VERSION: &str = "2.4.19";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -10626,11 +10626,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.18"), "{after}");
+            "Restart successful! Current version: v2.4.19"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.18"), "{bare}");
+            "Restart successful! Current version: v2.4.19"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.

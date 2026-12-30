@@ -34,7 +34,9 @@ def register_mcub_compat(shared):
                  owner_only=mcub_owner_only, owner=mcub_owner_only,
                  permissions=mcub_permissions,
                  permission=mcub_permissions,
-                 error_handler=mcub_error_handler)
+                 error_handler=mcub_error_handler,
+                 register=register_proxy, Register=Register,
+                 InfiniteLoop=InfiniteLoop)
     _make_module("core.lib.loader.decorators",
                  command=mcub_command, bot_command=mcub_bot_command,
                  guest_command=mcub_guest_command, inline=mcub_inline,

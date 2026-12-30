@@ -168,13 +168,18 @@ def tetko_rate_limit(count=3, seconds=60.0, ignore_owner=True):
 
 
 def tetko_watcher(*args, **kwargs):
+    if args and isinstance(args[0], dict):
+        kwargs = {**args[0], **kwargs}
+        args = args[1:]
     def decorator(func):
         async def wrapper(self, event):
             return await _maybe_await(func(self, event))
         wrapper.__name__ = func.__name__
         wrapper.__doc__ = func.__doc__
         wrapper.__tetko_watcher__ = {"kwargs": kwargs}
-        wrapper._mcub_watchers = [{"bot_client": False, "tags": {}}]
+        wrapper._mcub_watchers = [{
+            "bot_client": bool(kwargs.pop("bot_client", False)),
+            "tags": dict(kwargs)}]
         return wrapper
     if args and callable(args[0]):
         return decorator(args[0])
@@ -182,6 +187,9 @@ def tetko_watcher(*args, **kwargs):
 
 
 def tetko_callback(*args, **kwargs):
+    if args and isinstance(args[0], str):
+        kwargs.setdefault("pattern", args[0])
+        args = args[1:]
     def decorator(func):
         async def wrapper(self, event):
             return await _maybe_await(func(self, event))
@@ -189,6 +197,11 @@ def tetko_callback(*args, **kwargs):
         wrapper.__doc__ = func.__doc__
         wrapper.__tetko_callback__ = {"kwargs": kwargs}
         wrapper.is_callback_handler = True
+        pattern = kwargs.get("pattern") or kwargs.get("data") \
+            or kwargs.get("prefix")
+        if pattern:
+            wrapper.pattern = pattern
+            wrapper.callback_pattern = pattern
         return wrapper
     if args and callable(args[0]):
         return decorator(args[0])
@@ -196,6 +209,9 @@ def tetko_callback(*args, **kwargs):
 
 
 def tetko_loop(*args, **kwargs):
+    if args and isinstance(args[0], (int, float)):
+        kwargs.setdefault("interval", args[0])
+        args = args[1:]
     def decorator(func):
         async def wrapper(self):
             return await _maybe_await(func(self))
@@ -232,9 +248,19 @@ class TetkoModuleConfig:
             _DB.set_config(module_name, merged)
 
     def _data(self):
+        stored = dict(_DB.get_config(self.module_name) or {})
+        deleted = stored.pop("__tetko_deleted__", []) or []
         merged = dict(self.defaults)
-        merged.update(_DB.get_config(self.module_name) or {})
+        merged.update(stored)
+        for key in deleted:
+            merged.pop(key, None)
         return merged
+
+    def _store(self, data, deleted=None):
+        stored = dict(data)
+        if deleted:
+            stored["__tetko_deleted__"] = list(deleted)
+        _DB.set_config(self.module_name, stored)
 
     def get(self, key, default=None):
         data = self._data()
@@ -245,13 +271,20 @@ class TetkoModuleConfig:
     def set(self, key, value):
         data = self._data()
         data[key] = value
-        _DB.set_config(self.module_name, data)
+        stored = dict(_DB.get_config(self.module_name) or {})
+        deleted = [k for k in (stored.get("__tetko_deleted__") or [])
+                   if k != key]
+        self._store(data, deleted)
 
     def delete(self, key):
         data = self._data()
+        stored = dict(_DB.get_config(self.module_name) or {})
+        deleted = list(stored.get("__tetko_deleted__") or [])
         if key in data:
             del data[key]
-            _DB.set_config(self.module_name, data)
+        if key not in deleted:
+            deleted.append(key)
+        self._store(data, deleted)
 
     def all(self):
         return self._data()
@@ -264,6 +297,36 @@ class TetkoModuleConfig:
 
     def __contains__(self, key):
         return key in self._data()
+
+    def __delitem__(self, key):
+        self.delete(key)
+
+    def __iter__(self):
+        return iter(self._data())
+
+    def __len__(self):
+        return len(self._data())
+
+    def keys(self):
+        return list(self._data())
+
+    def values(self):
+        return list(self._data().values())
+
+    def items(self):
+        return list(self._data().items())
+
+    def update(self, *a, **k):
+        for key, value in dict(*a, **k).items():
+            self.set(key, value)
+
+    def pop(self, key, default=None):
+        data = self._data()
+        if key in data:
+            value = data[key]
+            self.delete(key)
+            return value
+        return default
 
     def __repr__(self):
         return "<ModuleConfig %s keys=%s>" % (
@@ -960,14 +1023,22 @@ class TetkoModule(_BaseModule):
 
     def __getattribute__(self, name):
         if name == "config":
-            # TETKO: class-level defaults dict.
-            return _class_attr(type(self), "config") or {}
+            # Live config view: mutations persist, .cfg edits show.
+            return object.__getattribute__(self, "cfg")
         if name == "strings":
             return self._tetko_strings()
         return object.__getattribute__(self, name)
 
     def __setattr__(self, name, value):
-        if name in ("config", "strings"):
+        if name == "config":
+            if isinstance(value, dict):
+                cfg = object.__getattribute__(self, "cfg")
+                cfg.defaults = dict(value)
+                cfg.update(value)
+            else:
+                object.__setattr__(self, "_config", value)
+            return
+        if name == "strings":
             object.__setattr__(self, "_" + name, value)
             return
         object.__setattr__(self, name, value)
