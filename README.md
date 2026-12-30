@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.20-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.21-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -73,16 +73,14 @@ descriptions. A compat has no extra commands of its own.
 
 | Compat | Framework | Status |
 |---|---|---|
-| `src/compats/mcub` | MCUB native modules | 🟡 beta |
+| `src/compats/mcub` | MCUB native modules | 🟢 stable |
 | `src/compats/hikka` | Hikka | 🟢 stable |
 | `src/compats/heroku` | Heroku | 🟢 stable |
 | `src/compats/ataraxia` | Ataraxia | 🟡 beta |
 | `src/compats/elys` | Elys | 🟡 beta |
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, via `.im` / `.um`) | 🟡 beta |
 | `src/compats/dragon` | Dragon-Userbot (Pyrogram style) | 🟡 beta |
-| `src/compats/pixelazer` | Pixelazer | 🟢 stable |
 | `src/compats/tetko` | TETKO-UserBot | 🟢 stable |
-| `src/compats/telethon` | Telethon / raw TL surface | 🟡 beta |
 
 Each compat lives in its own folder with its own README. The honest
 remainder for the beta compats is in [`PARITY.md`](PARITY.md), the

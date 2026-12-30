@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.20";
+pub const VERSION: &str = "2.4.21";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -9363,9 +9363,12 @@ pub fn logs_warning_form(
     )
 }
 
-/// `.compats` (tester): list the compats embedded in the core
-/// (pymodules::compat_names, derived from src/compats/<name>/),
-/// in English, with the current count and stable/beta status.
+/// `.compats` (tester): list the module-framework compats embedded
+/// in the core (pymodules::compat_names, derived from
+/// src/compats/<name>/), in English, with the current count and
+/// stable/beta status. Telethon (client surface) and Pixelazer
+/// (library surface) are internal layers, not module compats, and
+/// are hidden visually. Every emoji is href premium form.
 fn compats_text() -> String {
     // Display order + names; unknown future compats append as-is.
     const ORDER: &[(&str, &str)] = &[
@@ -9376,13 +9379,16 @@ fn compats_text() -> String {
         ("elys", "Elys"),
         ("hotaru", "Hotaru"),
         ("dragon", "Dragon-Userbot"),
-        ("pixelazer", "Pixelazer"),
         ("tetko", "TETKO"),
-        ("telethon", "Telethon"),
     ];
+    // Internal surfaces, not module-framework compats: never listed.
+    const HIDDEN: &[&str] = &["telethon", "pixelazer"];
     // Stable per src/compats/<name>/README.md; the rest are beta.
-    const STABLE: &[&str] = &["hikka", "heroku", "pixelazer", "tetko"];
-    let names = crate::pymodules::compat_names();
+    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "tetko"];
+    let names: Vec<&str> = crate::pymodules::compat_names()
+        .into_iter()
+        .filter(|name| !HIDDEN.contains(name))
+        .collect();
     let mut ordered: Vec<&str> = ORDER
         .iter()
         .map(|(key, _)| *key)
@@ -9402,16 +9408,20 @@ fn compats_text() -> String {
         .iter()
         .map(|key| {
             if STABLE.contains(key) {
-                format!("🟢 {} — stable", display(key))
+                format!("{} {} — stable",
+                        tg_href("5280654855843646320", "🟢"),
+                        display(key))
             } else {
-                format!("🟡 {} — beta", display(key))
+                format!("{} {} — beta",
+                        tg_href("5328311576736833844", "🟠"),
+                        display(key))
             }
         })
         .collect();
     format!(
         "<blockquote>{} Current compats: {}</blockquote>\n<blockquote>{}</blockquote>",
         tg_href("5352775628850505976", "💫"),
-        names.len(),
+        ordered.len(),
         lines.join("\n"),
     )
 }
@@ -10490,17 +10500,28 @@ mod tests {
     #[test]
     fn compats_command_lists_core_compats_in_english() {
         let out = handle_system("compats", "", ".", "ru").unwrap();
-        assert!(out.contains("Current compats: 10"), "{out}");
+        // Module-framework compats only: Telethon/Pixelazer are
+        // internal surfaces and stay hidden visually.
+        assert!(out.contains("Current compats: 8"), "{out}");
         for name in ["MCUB", "Hikka", "Heroku", "Ataraxia", "Elys",
-                     "Hotaru", "Dragon-Userbot", "Pixelazer", "TETKO",
-                     "Telethon"] {
+                     "Hotaru", "Dragon-Userbot", "TETKO"] {
             assert!(out.contains(name), "{name} missing in {out}");
         }
-        assert!(out.contains("🟢 Hikka — stable"), "{out}");
-        assert!(out.contains("🟢 Pixelazer — stable"), "{out}");
-        assert!(out.contains("🟢 TETKO — stable"), "{out}");
-        assert!(out.contains("🟡 MCUB — beta"), "{out}");
+        assert!(!out.contains("Pixelazer"), "{out}");
+        assert!(!out.contains("Telethon"), "{out}");
+        // Every emoji is href premium form, none plain.
+        let href = |id: &str, fb: &str|
+            format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
+        assert!(out.contains(&format!("{} MCUB — stable",
+            href("5280654855843646320", "🟢"))), "{out}");
+        assert!(out.contains(&format!("{} Hikka — stable",
+            href("5280654855843646320", "🟢"))), "{out}");
+        assert!(out.contains(&format!("{} TETKO — stable",
+            href("5280654855843646320", "🟢"))), "{out}");
+        assert!(out.contains(&format!("{} Ataraxia — beta",
+            href("5328311576736833844", "🟠"))), "{out}");
         assert!(out.contains("tg://emoji?id=5352775628850505976"), "{out}");
+        assert!(!out.contains("🟡"), "{out}");
         assert!(SYSTEM_COMMANDS.contains(&"compats"));
     }
 
@@ -10983,11 +11004,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.20"), "{after}");
+            "Restart successful! Current version: v2.4.21"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.20"), "{bare}");
+            "Restart successful! Current version: v2.4.21"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.

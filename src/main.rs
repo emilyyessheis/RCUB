@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.20";
+const VERSION: &str = "2.4.21";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -549,6 +549,8 @@ const PREMIUM_EMOJI: &[(&str, &str)] = &[
     ("🐱", "6010053926064232198"),
     ("🔜", "5893368370530621889"),
     ("🟠", "5328311576736833844"),
+    ("🟢", "5280654855843646320"),
+    ("💫", "5352775628850505976"),
     ("🫨", "5249119354825487565"),
     ("😖", "5370843963559254781"),
     ("💾", "5269353173390225894"),

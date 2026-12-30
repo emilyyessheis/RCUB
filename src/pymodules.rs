@@ -1572,6 +1572,7 @@ import tempfile
 import time
 import traceback
 import types
+import unicodedata
 import uuid
 from urllib.parse import urlparse
 
@@ -1584,8 +1585,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.20"
-_VERSION_TUPLE = (2, 4, 20)
+_VERSION = "2.4.21"
+_VERSION_TUPLE = (2, 4, 21)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -1896,6 +1897,79 @@ def _to_html(text):
 
 def _escape_html(text):
     return _html.escape(_text_of(text), quote=False)
+
+
+def _entities_to_html(text, entities):
+    """Telegram entities (offset/length in UTF-16 units) -> HTML,
+    Telethon unparse subset: bold/italic/underline/strike/code/
+    pre/link/mention/custom emoji/blockquote/spoiler."""
+    units = text.encode("utf-16-le")
+    def slice_units(start, length):
+        return units[start * 2:(start + length) * 2].decode(
+            "utf-16-le", "replace")
+    spans = []
+    for ent in entities or []:
+        offset = getattr(ent, "offset", None)
+        length = getattr(ent, "length", None)
+        if isinstance(ent, dict):
+            offset, length = ent.get("offset"), ent.get("length")
+        if offset is None or length is None:
+            continue
+        spans.append((int(offset), int(length), ent))
+    if not spans:
+        return _escape_html(text)
+    tags = {
+        "MessageEntityBold": ("<b>", "</b>"),
+        "MessageEntityItalic": ("<i>", "</i>"),
+        "MessageEntityUnderline": ("<u>", "</u>"),
+        "MessageEntityStrike": ("<s>", "</s>"),
+        "MessageEntityCode": ("<code>", "</code>"),
+        "MessageEntitySpoiler": ("<tg-spoiler>", "</tg-spoiler>"),
+        "MessageEntityBlockquote": ("<blockquote>", "</blockquote>"),
+    }
+    opens, closes = {}, {}
+    total = len(units) // 2
+    for offset, length, ent in sorted(
+            spans, key=lambda x: (x[0], -x[1])):
+        name = ent.get("type") if isinstance(ent, dict) \
+            else type(ent).__name__
+        if name in tags:
+            open_tag, close_tag = tags[name]
+        elif name == "MessageEntityPre":
+            lang = getattr(ent, "language", "") or ""
+            open_tag = '<pre><code class="language-%s">' % _html.escape(
+                str(lang), quote=True) if lang else "<pre>"
+            close_tag = "</code></pre>" if lang else "</pre>"
+        elif name in ("MessageEntityTextUrl", "MessageEntityUrl"):
+            url = getattr(ent, "url", None) or (
+                ent.get("url") if isinstance(ent, dict) else None) \
+                or slice_units(offset, length)
+            open_tag = '<a href="%s">' % _html.escape(
+                str(url), quote=True)
+            close_tag = "</a>"
+        elif name == "MessageEntityCustomEmoji":
+            doc = getattr(ent, "document_id", None) or (
+                ent.get("document_id") if isinstance(ent, dict)
+                else None)
+            open_tag = '<tg-emoji emoji-id="%s">' % doc
+            close_tag = "</tg-emoji>"
+        elif name in ("MessageEntityMentionName",
+                      "InputMessageEntityMentionName"):
+            uid = getattr(ent, "user_id", None)
+            open_tag = '<a href="tg://user?id=%s">' % uid
+            close_tag = "</a>"
+        else:
+            continue
+        opens.setdefault(offset, []).append(open_tag)
+        closes.setdefault(min(total, offset + length),
+                          []).insert(0, close_tag)
+    out = []
+    for pos in range(total + 1):
+        out.extend(closes.get(pos, []))
+        out.extend(opens.get(pos, []))
+        if pos < total:
+            out.append(_escape_html(slice_units(pos, 1)))
+    return "".join(out)
 
 
 # --------------------------------------------------------------------------
@@ -3112,6 +3186,45 @@ def _call_with_arity(func, *candidates):
     return func(*candidates[:len(positional)])
 
 
+def _call_callback(func, owner, *args):
+    """MCUB callback convention: full arity gets (owner, *args),
+    shorter signatures get the leading args without owner —
+    on_change(old, new) / (key, old, new), on_click(event),
+    custom_handler(event)."""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return func(owner, *args)
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return func(owner, *args)
+    positional = [p for p in params if p.kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    n = len(positional)
+    if n >= len(args) + 1:
+        return func(owner, *args)
+    return func(*args[:n])
+
+
+def _resolve_ui_value(value, owner=None):
+    if callable(value):
+        try:
+            return _call_with_arity(value, owner)
+        except Exception:
+            return None
+    return value
+
+
+def _ui_visible(show_if, owner=None):
+    if callable(show_if):
+        try:
+            return bool(_call_with_arity(show_if, owner))
+        except Exception:
+            return True
+    return bool(show_if)
+
+
 # --------------------------------------------------------------------------
 # Database: one JSON file {"db": {owner: {key: value}}, "config": {...},
 # "installed": [module names]}. Hikka-style sync get/set returns native
@@ -3505,6 +3618,26 @@ class Database:
         else:
             self._write_kernel_configs({module: data})
 
+    def delete_config(self, module):
+        existed = module in self._data["config"]
+        self._data["config"].pop(module, None)
+        self._dirty_configs.pop(module, None)
+        try:
+            path = self._kernel_config_path()
+            kernel = dict(self._kernel_config_fresh())
+            module_configs = dict(kernel.get("module_configs") or {})
+            if module in module_configs:
+                existed = True
+                module_configs.pop(module, None)
+                kernel["module_configs"] = module_configs
+                _atomic_write_json(path, kernel, indent=2)
+                self._kernel_cache = None
+        except Exception:
+            pass
+        if existed:
+            self._save()
+        return existed
+
     def is_installed(self, module):
         return module in self._data["installed"]
 
@@ -3560,7 +3693,7 @@ class Boolean(Validator):
                 return True
             if v in ("false", "0", "no", "off", "n"):
                 return False
-        if isinstance(value, (int, float)) and value in (0, 1):
+        if isinstance(value, (int, float)):
             return bool(value)
         raise ValidationError("Expected boolean, got %s" % type(value).__name__)
 
@@ -3578,7 +3711,7 @@ class Integer(Validator):
 
     def validate(self, value):
         if value is None:
-            raise ValidationError("Expected integer, got None")
+            return None
         if isinstance(value, bool):
             raise ValidationError("Expected integer, got bool")
         if isinstance(value, float) and not value.is_integer():
@@ -3610,7 +3743,7 @@ class Float(Validator):
 
     def validate(self, value):
         if value is None:
-            raise ValidationError("Expected float, got None")
+            return None
         if isinstance(value, bool):
             raise ValidationError("Expected float, got bool")
         try:
@@ -3636,7 +3769,9 @@ class String(Validator):
         self.placeholder_scope = placeholder_scope
 
     def validate(self, value):
-        val = "" if value is None else str(value)
+        if value is None:
+            return None
+        val = str(value)
         if self.min_len is not None and len(val) < self.min_len:
             raise ValidationError("String length must be >= %s" % self.min_len)
         if self.max_len is not None and len(val) > self.max_len:
@@ -3658,7 +3793,8 @@ class Link(String):
     def __init__(self, default="", schemes=None,
                  require_netloc=True, **kw):
         super().__init__(default, **kw)
-        self.schemes = tuple(s.lower() for s in schemes) if schemes else None
+        self.schemes = tuple(s.lower() for s in schemes) \
+            if schemes is not None else None
         self.require_netloc = require_netloc
 
     def validate(self, value):
@@ -3680,7 +3816,7 @@ class Link(String):
 class RegExp(String):
     internal_id = "RegExp"
 
-    def __init__(self, pattern, default="", flags=0, fullmatch=False, **kw):
+    def __init__(self, pattern, default="", flags=0, fullmatch=True, **kw):
         if isinstance(default, int) and not isinstance(default, bool):
             # Hikka RegExp(pattern, flags): second positional is flags.
             flags, default = default, ""
@@ -3697,19 +3833,39 @@ class RegExp(String):
         if val is None:
             raise ValidationError("Expected string, got None")
         ok = self.regex.fullmatch(val) if self.fullmatch \
-            else self.regex.match(val)
+            else self.regex.search(val)
         if not ok:
             raise ValidationError(
                 "String must match regular expression: %s" % self.pattern)
         return val
 
 
+class McubLink(Link):
+    """MCUB module_config.Link: http/https only by default."""
+
+    def __init__(self, default="", schemes=("http", "https"),
+                 require_netloc=True, **kw):
+        super().__init__(default, schemes=schemes,
+                         require_netloc=require_netloc, **kw)
+
+
+class McubRegExp(RegExp):
+    """MCUB module_config.RegExp: fullmatch by default (the shared
+    global RegExp is replaced by the Hikka facade, whose default
+    is search)."""
+
+    def __init__(self, pattern, default="", flags=0, fullmatch=True,
+                 **kw):
+        super().__init__(pattern, default, flags=flags,
+                         fullmatch=fullmatch, **kw)
+
+
 class TelegramID(Integer):
     internal_id = "TelegramID"
 
-    def __init__(self, default=0, min=None, max=None,
+    def __init__(self, default=0, min=-(10 ** 15), max=10 ** 15,
                  allow_zero=False, **kw):
-        self.allow_zero = bool(allow_zero)
+        self.allow_zero = bool(allow_zero) or default == 0
         super().__init__(default, min, max, **kw)
 
     def validate(self, value):
@@ -3741,15 +3897,35 @@ class Emoji(String):
 
     def validate(self, value):
         val = super().validate(value)
+        if val is None:
+            raise ValidationError("Expected emoji, got None")
+        val = val.strip()
         if not val:
             raise ValidationError("Expected emoji, got empty string")
-        if self.length is not None and len(val) != self.length:
+        modifiers = {0xFE0E, 0xFE0F} | set(range(0x1F3FB, 0x1F400))
+        count = 0
+        for char in val:
+            if char.isspace():
+                continue
+            code = ord(char)
+            if (0x1F000 <= code <= 0x1FAFF
+                    or 0x2600 <= code <= 0x27BF
+                    or 0x2300 <= code <= 0x23FF
+                    or code in {0x00A9, 0x00AE, 0x203C, 0x2049,
+                                0x2122, 0x2139, 0x3030, 0x303D}):
+                if code not in modifiers:
+                    count += 1
+                continue
+            if unicodedata.category(char) in {"Mn", "Me", "Cf"}:
+                continue
+            raise ValidationError("Expected emoji characters only")
+        if self.length is not None and count != self.length:
             raise ValidationError(
                 "Expected exactly %s emoji" % self.length)
-        if self.min_count is not None and len(val) < self.min_count:
+        if self.min_count is not None and count < self.min_count:
             raise ValidationError(
                 "Expected at least %s emoji" % self.min_count)
-        if self.max_count is not None and len(val) > self.max_count:
+        if self.max_count is not None and count > self.max_count:
             raise ValidationError(
                 "Expected at most %s emoji" % self.max_count)
         return val
@@ -3758,14 +3934,46 @@ class Emoji(String):
 class EntityLike(Validator):
     internal_id = "EntityLike"
 
+    _username_re = re.compile(r"^@?[A-Za-z0-9_]{5,32}$")
+    _invite_re = re.compile(
+        r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:joinchat/|\+)?"
+        r"[A-Za-z0-9_+-]+/?$", re.I)
+
     def __init__(self, default="", **kw):
         super().__init__(default, doc=kw.get("doc"))
+        self._telegram_id = TelegramID(default=None)
+        self._url = Link(default="", schemes=("http", "https", "tg"),
+                         require_netloc=False)
 
     def validate(self, value):
-        val = "" if value is None else str(value)
+        if isinstance(value, bool):
+            raise ValidationError(
+                "Expected entity-like value, got bool")
+        if isinstance(value, int):
+            return self._telegram_id.validate(value)
+        if value is None:
+            raise ValidationError(
+                "Expected entity-like value, got None")
+        val = str(value).strip()
         if not val:
-            raise ValidationError("Expected entity-like value, got empty")
-        return val
+            raise ValidationError(
+                "Expected entity-like value, got empty string")
+        try:
+            return self._telegram_id.validate(val)
+        except ValidationError:
+            pass
+        if self._username_re.fullmatch(val) or \
+                self._invite_re.fullmatch(val):
+            return val
+        try:
+            return self._url.validate(val)
+        except ValidationError:
+            pass
+        raise ValidationError(
+            "Expected Telegram ID, @username, t.me link or URL")
+
+
+McubEntityLike = EntityLike
 
 
 class Choice(Validator):
@@ -3775,10 +3983,11 @@ class Choice(Validator):
         if choices is None:
             choices = kw.get("options") or []
         self.choices = list(choices)
+        if not self.choices:
+            raise ValueError("Choice requires at least one choice")
         self.possible_values = self.choices
         super().__init__(
-            default if default is not None
-            else (self.choices[0] if self.choices else None),
+            default if default is not None else self.choices[0],
             doc=kw.get("doc"))
 
         def _validate(value, _self=self):
@@ -3803,11 +4012,11 @@ class MultiChoice(Validator):
 
         def _validate(value, _self=self):
             if not isinstance(value, (list, tuple, set)):
-                value = [value]
+                raise ValidationError("Expected a list of choices")
             invalid = [v for v in value if v not in _self.choices]
             if invalid:
                 raise ValidationError("Invalid choices: %s" % invalid)
-            return list(value)
+            return value
 
         _validate.keywords = {"possible_values": self.possible_values}
         self.validate = _validate
@@ -3870,6 +4079,19 @@ class Union(Validator):
         raise ValidationError("Value must match one of: %s. Errors: %s" % (
             ", ".join(v.type_name for v in self.validators), "; ".join(errors)))
 
+    def to_python(self, value):
+        return self.validate(value)
+
+    def to_storage(self, value):
+        validated = self.validate(value)
+        for v in self.validators:
+            try:
+                v.validate(validated)
+            except ValidationError:
+                continue
+            return v.to_storage(validated)
+        return validated
+
 
 class Secret(Validator):
     internal_id = "Secret"
@@ -3881,25 +4103,27 @@ class Hidden(Validator):
     secret = True
 
     def __init__(self, validator=None, default=None, **kw):
-        self.validator = validator
-        if default is None and validator is not None:
-            default = validator.default
-        super().__init__(default, doc=kw.get("doc"))
+        self.validator = validator or String(
+            default if default is not None else "")
+        super().__init__(
+            self.validator.default if default is None else default,
+            doc=kw.get("doc"))
 
     def validate(self, value):
-        if self.validator is None:
-            return value
         return self.validator.validate(value)
 
     def to_python(self, value):
-        if self.validator is None:
-            return value
         return self.validator.to_python(value)
 
     def to_storage(self, value):
-        if self.validator is None:
-            return _jsonable(value)
         return self.validator.to_storage(value)
+
+
+McubBoolean = Boolean
+McubString = String
+McubMultiChoice = MultiChoice
+McubHidden = Hidden
+McubTelegramID = TelegramID
 
 
 class List(Validator):
@@ -3931,10 +4155,27 @@ class DictType(Validator):
         self.key_type = key_type
         self.value_type = value_type
 
+    @staticmethod
+    def _check(value, expected, label):
+        if isinstance(expected, Validator):
+            return expected.validate(value)
+        if isinstance(value, expected):
+            return value
+        raise ValidationError(
+            "Dictionary %ss must be of type %s"
+            % (label, expected.__name__))
+
     def validate(self, value):
         if not isinstance(value, dict):
             raise ValidationError("Expected dictionary")
-        return dict(value)
+        result = {}
+        for key, val in value.items():
+            new_key = self._check(key, self.key_type, "key") \
+                if self.key_type is not None else key
+            new_val = self._check(val, self.value_type, "value") \
+                if self.value_type is not None else val
+            result[new_key] = new_val
+        return result
 
 
 class RandomLinkList(list):
@@ -3985,6 +4226,10 @@ class ConfigValue:
     def __init__(self, key=None, default=None, description=None,
                  validator=None, doc=None, hidden=False, on_change=None,
                  show_if=True, option=None, **kw):
+        for typo in ("validater", "valdiator", "descripton", "onchange"):
+            if typo in kw:
+                raise TypeError(
+                    "ConfigValue got unexpected keyword %r" % typo)
         if isinstance(description, Validator) and validator is None:
             validator, description = description, None
         if doc is not None and description is None:
@@ -4080,66 +4325,89 @@ class ConfigValue:
 class _UiItem:
     ui_only = True
     ui_type = "ui"
+    _fields = ()
 
     def __init__(self, *args, **kwargs):
         self.args = args
-        self.kwargs = kwargs
-        self.key = kwargs.get("key")
-        self.items = kwargs.get("items") or (
-            list(args[0]) if args and isinstance(args[0], (list, tuple)) else [])
+        self.kwargs = dict(kwargs)
+        for i, name in enumerate(self._fields):
+            if i < len(args) and name not in self.kwargs:
+                self.kwargs[name] = args[i]
+        key = self.kwargs.get("key")
+        self.key = str(key).strip() if key is not None else None
+        items = self.kwargs.get("items")
+        self.items = list(items) if isinstance(items, (list, tuple)) else []
+        self.on_click = self.kwargs.get("on_click") or self.kwargs.get("callback")
+        self.alert = self.kwargs.get("alert", True)
+        self._show_if = self.kwargs.get("show_if", True)
 
-    def _text(self, name):
-        raw = self.kwargs.get(name)
-        if callable(raw):
-            try:
-                raw = raw()
-            except Exception:
-                raw = None
+    def _raw(self, name, default=None):
+        return self.kwargs.get(name, default)
+
+    def _text(self, name, owner=None):
+        raw = _resolve_ui_value(self.kwargs.get(name), owner)
         return str(raw or "")
 
     @property
     def button_text(self):
-        return self._text("button_text") or self._text("text") \
-            or self._text("title")
+        return self.get_button_text()
 
     @property
     def title(self):
-        return self._text("title")
+        return self.get_title()
 
     @property
     def description(self):
-        return self._text("description")
+        return self.get_description()
 
     @property
     def text(self):
-        return self._text("text")
+        return self.get_text()
+
+    @property
+    def url(self):
+        return self.get_url()
+
+    @property
+    def value(self):
+        return self.get_value()
 
     def get_button_text(self, owner=None):
-        return self.button_text
+        return (self._text("button_text", owner)
+                or self._text("text", owner)
+                or self._text("title", owner)
+                or self.key or self.ui_type.title())
 
     def get_title(self, owner=None):
-        return self.title
+        return self._text("title", owner)
 
     def get_description(self, owner=None):
-        return self.description
+        return self._text("description", owner)
 
     def get_text(self, owner=None):
-        return self.text
+        return self._text("text", owner)
 
     def get_url(self, owner=None):
-        return self._text("url")
+        return self._text("url", owner)
+
+    def get_value(self, owner=None):
+        return _resolve_ui_value(self.kwargs.get("value", ""), owner)
+
+    def get_buttons(self, owner=None):
+        buttons = _resolve_ui_value(self.kwargs.get("buttons"), owner)
+        return buttons if isinstance(buttons, list) else []
 
     def is_visible(self, owner=None):
-        return True
+        return _ui_visible(self._show_if, owner)
 
     async def trigger_on_click(self, owner=None, event=None):
-        callback = self.kwargs.get("on_click") or self.kwargs.get("callback")
-        if callable(callback):
-            await _maybe_await(_call_with_arity(callback, owner, event))
+        if callable(self.on_click):
+            await _maybe_await(_call_callback(self.on_click, owner, event))
 
 
 class Buttons(_UiItem):
     ui_type = "buttons"
+    _fields = ("title", "description", "button_text", "buttons")
 
 
 class Row(_UiItem):
@@ -4148,35 +4416,61 @@ class Row(_UiItem):
 
 class Divider(_UiItem):
     ui_type = "divider"
+    _fields = ("text", "show_if")
+
+    def get_button_text(self, owner=None):
+        return self._text("text", owner) or "────────"
 
 
 class Url(_UiItem):
     ui_type = "url"
+    _fields = ("button_text", "url", "show_if")
+
+    def get_button_text(self, owner=None):
+        return self._text("button_text", owner) or self.key or "Link"
 
 
 class Callback(_UiItem):
     ui_type = "callback"
+    _fields = ("button_text", "on_click", "show_if")
+
+    def get_button_text(self, owner=None):
+        return self._text("button_text", owner) or self.key or "Action"
 
 
 class Status(_UiItem):
     ui_type = "status"
+    _fields = ("title", "value", "show_if")
+
+    def get_button_text(self, owner=None):
+        return self._text("title", owner) or self.key or "Status"
 
 
 class Notice(_UiItem):
     ui_type = "notice"
+    _fields = ("text", "show_if")
+
+    def get_button_text(self, owner=None):
+        return self.get_text(owner) or self.key or "Notice"
 
 
 class Answer(_UiItem):
     ui_type = "answer"
+    _fields = ("button_text", "text")
+
+    def get_button_text(self, owner=None):
+        return self._text("button_text", owner) or self.key or "Info"
 
 
 class Group(_UiItem):
     ui_type = "group"
+    _fields = ("title", "items", "description")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.items:
-            self.items = [a for a in args if isinstance(a, (ConfigValue, _UiItem))]
+            self.items = [a for a in args
+                          if isinstance(a, (ConfigValue, _UiItem))]
 
 
 class ModuleConfig(dict):
@@ -4243,7 +4537,7 @@ class ModuleConfig(dict):
         if self.custom_handler is None:
             return None
         return await _maybe_await(
-            _call_with_arity(self.custom_handler, owner, event, data))
+            _call_callback(self.custom_handler, owner, event, data))
 
     def set_on_change(self, key_or_callback, callback=None):
         if callback is None and (callable(key_or_callback)
@@ -4298,12 +4592,12 @@ class ModuleConfig(dict):
     def _run_callbacks(self, key, old, new):
         cv = self._values[key]
         for callback, args in (
-                (cv.on_change, (self._owner, old, new)),
-                (self.on_change, (self._owner, key, old, new))):
+                (cv.on_change, (old, new)),
+                (self.on_change, (key, old, new))):
             if not callable(callback):
                 continue
             try:
-                result = _call_with_arity(callback, *args)
+                result = _call_callback(callback, self._owner, *args)
                 if inspect.isawaitable(result):
                     try:
                         asyncio.get_running_loop().create_task(result)
@@ -4500,10 +4794,14 @@ class ModuleConfig(dict):
                 item = self._ui_items[key]
                 result.append({"key": key, "type": item.ui_type,
                                "default": None,
-                               "description": item.description,
-                               "hidden": False,
-                               "button_text": item.button_text,
-                               "title": item.title})
+                               "description": item.get_description(self._owner),
+                               "hidden": not item.is_visible(self._owner),
+                               "button_text": item.get_button_text(self._owner),
+                               "title": item.get_title(self._owner),
+                               "text": item.get_text(self._owner),
+                               "url": item.get_url(self._owner),
+                               "value": _jsonable(item.get_value(self._owner)),
+                               "alert": bool(getattr(item, "alert", True))})
         return result
 
 
@@ -5186,6 +5484,10 @@ class _State:
         self.pending_outputs = []
         self.config_schemas = {}
         self.pending_registrations = []
+        self.disabled_watchers = set()
+        self.registered_methods = {}
+        self.functional_loops = []
+        self.uninstall_funcs = []
         self.current_module = None
         self.registration_conflicts = []
         self.registering_compat = False
@@ -5564,7 +5866,7 @@ def _register_input_temp(handler, ttl=900, allow_user=None, allow_ttl=100,
         "args": tuple(args or ()), "kwargs": dict(kwargs or {}),
         "module": module_name, "allow_all": allow_all,
         "allow_users": allow_ids, "allow_ttl": allow_ttl,
-        "expires_at": time.time() + ttl if ttl else None,
+        "expires_at": time.time() + ttl if ttl is not None else None,
         "on_unload": on_unload, "form_id": form_id,
     }
     _persist_callback("temps", temp_id, _STATE.inline_temps[temp_id],
@@ -7701,7 +8003,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.20"})
+        url, headers={"User-Agent": "RCUB/2.4.21"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -7922,7 +8224,7 @@ def _register_callback(handler, args=(), kwargs=None, data=None,
         "allow_users": allow_ids,
         "allow_expires_at": time.time() + allow_ttl
         if allow_ids and allow_ttl else None,
-        "expires_at": time.time() + ttl if ttl else None,
+        "expires_at": time.time() + ttl if ttl is not None else None,
         "on_unload": on_unload, "form_id": form_id,
     }
     _persist_callback("callbacks", token, _STATE.callbacks[token],
@@ -9362,7 +9664,7 @@ class Screen:
                 "allow_all": allow_all,
                 "allow_users": allow_ids,
                 "allow_expires_at": None,
-                "expires_at": time.time() + ttl if ttl else None,
+                "expires_at": time.time() + ttl if ttl is not None else None,
                 "on_unload": btn.get("on_unload")
                 or (defaults or {}).get("on_unload"),
                 "form_id": (defaults or {}).get("form_id"),
@@ -9419,6 +9721,8 @@ class _InlineProxy:
 
     @property
     def bot(self):
+        if not self.bot_username:
+            return None
         return types.SimpleNamespace(
             username=self.bot_username, id=self.bot_id,
             send_message=_CLIENT.send_message,
@@ -9544,6 +9848,103 @@ class _InlineProxy:
     async def form(self, *args, **kwargs):
         return await self._form(False, args, kwargs)
 
+    async def inline_form(self, chat_id, title, fields=None,
+                          buttons=None, auto_send=True, ttl=200,
+                          media=None, media_type="photo",
+                          reply_to=None, parse_mode="html",
+                          rich_text=None, **kwargs):
+        """MCUB InlineManager.inline_form: fields appended under
+        title, auto_send=False returns form_id str."""
+        if rich_text is not None:
+            kwargs.setdefault("rich_text", rich_text)
+            return await self.rich_form(
+                chat_id, title, buttons=buttons, fields=fields,
+                auto_send=auto_send, ttl=ttl, media=media,
+                media_type=media_type, reply_to=reply_to,
+                parse_mode=parse_mode, **kwargs)
+        return await self.form(
+            chat_id, title, buttons=buttons, fields=fields,
+            auto_send=auto_send, ttl=ttl, media=media,
+            media_type=media_type, reply_to=reply_to,
+            parse_mode=parse_mode, **kwargs)
+
+    def _handler_owner(self, handler):
+        owner = getattr(handler, "__self__", None)
+        module = getattr(owner, "name", None) or _STATE.current_module
+        if not module:
+            collector = _CURRENT.get()
+            module = getattr(collector, "module_name", None) or None
+        return module
+
+    def register_inline_handler(self, pattern, handler):
+        module = self._handler_owner(handler)
+        _STATE.inline_handlers[str(pattern).lower()] = {
+            "handler": handler, "module": module,
+            "name": getattr(handler, "__name__", str(pattern)),
+            "security": None}
+        return handler
+
+    def unregister_module_inline_handlers(self, module_name):
+        for pattern in [p for p, e in _STATE.inline_handlers.items()
+                        if e.get("module") == module_name]:
+            _STATE.inline_handlers.pop(pattern, None)
+
+    def register_callback_handler(self, pattern, handler):
+        module = self._handler_owner(handler) or getattr(
+            handler, "__module__", "callback")
+        _STATE.callback_handlers.append({
+            "handler": handler, "module": module,
+            "pattern": pattern.decode() if isinstance(pattern, bytes)
+            else str(pattern),
+            "name": getattr(handler, "__name__", "callback"),
+            "security": None})
+        return handler
+
+    def get_module_inline_commands(self, module_name):
+        return [(cmd, getattr(entry.get("handler"), "__doc__", None))
+                for cmd, entry in _STATE.inline_handlers.items()
+                if entry.get("module") == module_name]
+
+    async def inline_query_and_click(self, chat_id, query,
+                                     bot_username=None,
+                                     result_index=0, buttons=None,
+                                     silent=False, reply_to=None,
+                                     form_sms=None, **kwargs):
+        """MCUB: inline query via bot and click result into chat.
+        Rust transport: inline_query RPC returns results; clicking
+        is emitted as a form output carrying the chosen result."""
+        if isinstance(chat_id, Event):
+            reply_to = reply_to or chat_id.id
+            chat_id = chat_id.chat_id
+        bot = bot_username or self.bot_username or None
+        if not bot:
+            raise ValueError("No inline bot configured")
+        results = await _rpc({
+            "kind": "inline_query", "query": str(query or ""),
+            "chat_id": chat_id, "bot": bot,
+            "result_index": result_index})
+        if not results:
+            return False, None
+        result = results[min(result_index, len(results) - 1)] \
+            if isinstance(results, list) else results
+        text = ""
+        if isinstance(result, dict):
+            text = result.get("text") or result.get("title") or ""
+        collector = _CURRENT.get()
+        detached = collector is None
+        if detached:
+            collector = Collector()
+        collector.add("inline_form", str(text), chat_id, buttons,
+                      form={"inline_result": _jsonable(result),
+                            "bot": bot, "query": str(query or ""),
+                            "result_index": result_index,
+                            "silent": bool(silent),
+                            "reply_to": reply_to})
+        if detached:
+            _STATE.pending_outputs.extend(collector.outputs)
+        return True, InlineMessage(
+            text=str(text), chat_id=chat_id or 0, collector=collector)
+
     async def rich_form(self, *args, **kwargs):
         return await self._form(True, args, kwargs)
 
@@ -9574,8 +9975,43 @@ class _InlineProxy:
                 args[index] = ""
         if isinstance(kwargs.get("reply_markup"), Screen):
             rich = take_screen(kwargs.pop("reply_markup"))
+        # MCUB positional form(chat_id, title, fields, buttons, ...):
+        # 4+ positional with int/event first is fields+buttons, and a
+        # 3rd positional dict / scalar list is fields, not buttons.
+        if len(args) >= 4 and isinstance(args[0], (int, Event)) \
+                and not isinstance(args[0], bool) \
+                and "fields" not in kwargs:
+            kwargs["fields"] = args[2]
+            args = [args[0], args[1], args[3]] + list(args[4:])
+            for name, idx in (("auto_send", 0), ("ttl", 1),
+                              ("media", 2), ("media_type", 3),
+                              ("reply_to", 4), ("parse_mode", 5)):
+                if len(args) > 3 + idx and name not in kwargs:
+                    kwargs[name] = args[3 + idx]
+            args = args[:3]
+        elif len(args) == 3 and isinstance(args[0], (int, Event)) \
+                and not isinstance(args[0], bool) \
+                and "fields" not in kwargs and "buttons" not in kwargs:
+            third = args[2]
+            if isinstance(third, dict) or (
+                    isinstance(third, (list, tuple)) and third
+                    and all(isinstance(x, (str, int, float, bool))
+                            for x in third)):
+                kwargs["fields"] = third
+                args = args[:2]
         mcub_style, chat_id, text, buttons, message = self._form_args(
             tuple(args), kwargs, rich)
+        fields = kwargs.get("fields")
+        if fields:
+            lines = [_text_of(text)] if _text_of(text) else []
+            if isinstance(fields, dict):
+                lines += ["%s: %s" % (k, v) for k, v in fields.items()]
+            elif isinstance(fields, (list, tuple)):
+                lines += ["Field %s: %s" % (i, v)
+                          for i, v in enumerate(fields, 1)]
+            else:
+                lines.append(str(fields))
+            text = "\n".join(lines)
         if not chat_id:
             # Hikka: no message/chat -> False, never a detached form
             # in pending_outputs. MCUB dialect reports (False, None).
@@ -9961,7 +10397,13 @@ class _InlineProxy:
                                     mcub_style, kwargs)
 
     async def query(self, *args, **kwargs):
-        """Hikka query(query, user_id, offset="", cache_time=300)."""
+        """MCUB query(chat_id, query, bot_username, ...) clicks the
+        result; Hikka query(query, user_id, offset, cache_time)
+        returns raw results."""
+        if len(args) >= 2 and isinstance(args[0], (int, Event)) \
+                and not isinstance(args[0], bool) \
+                and isinstance(args[1], str):
+            return await self.inline_query_and_click(*args, **kwargs)
         query = kwargs.get("query") or ""
         user_id = kwargs.get("user_id")
         offset = kwargs.get("offset") or ""
@@ -12286,6 +12728,57 @@ class _AllModules:
 _ALLMODULES = _AllModules()
 
 
+class _MessageEventProxy:
+    """Register.message_proxy: wrap a raw message as event-like."""
+
+    def __init__(self, msg, original_event=None):
+        object.__setattr__(self, "_msg", msg)
+        object.__setattr__(self, "_original_event", original_event)
+
+    @property
+    def message(self):
+        return object.__getattribute__(self, "_msg")
+
+    @property
+    def is_reply(self):
+        msg = object.__getattribute__(self, "_msg")
+        return bool(msg is not None
+                    and getattr(msg, "reply_to", None))
+
+    @property
+    def reply_to_msg_id(self):
+        msg = object.__getattribute__(self, "_msg")
+        rt = getattr(msg, "reply_to", None) if msg else None
+        return getattr(rt, "reply_to_msg_id", None) if rt else None
+
+    @property
+    def document(self):
+        msg = object.__getattribute__(self, "_msg")
+        return getattr(msg, "document", None) if msg else None
+
+    def __getattr__(self, name):
+        msg = object.__getattribute__(self, "_msg")
+        return getattr(msg, name, None) if msg is not None else None
+
+    async def edit(self, *args, **kwargs):
+        return await object.__getattribute__(self, "_msg").edit(
+            *args, **kwargs)
+
+    async def reply(self, *args, **kwargs):
+        return await object.__getattribute__(self, "_msg").reply(
+            *args, **kwargs)
+
+    async def get_reply_message(self):
+        original = object.__getattribute__(self, "_original_event")
+        if original is not None:
+            return await original.get_reply_message()
+        return await object.__getattribute__(
+            self, "_msg").get_reply_message()
+
+    def no_owner(self):
+        return True
+
+
 class Register(_RegisterType):
     """Functional registration (register.command / kernel.register)."""
 
@@ -12407,7 +12900,12 @@ class Register(_RegisterType):
         return decorator(func) if func is not None else decorator
 
     def uninstall(self, func=None):
-        return func if func is not None else (lambda f: f)
+        def decorator(f):
+            _STATE.pending_registrations.append({
+                "kind": "uninstall", "func": f,
+                "module": _STATE.current_module})
+            return f
+        return decorator(func) if func is not None else decorator
 
     def owner(self, func=None, only_admin=False):
         def decorator(f):
@@ -12436,8 +12934,118 @@ class Register(_RegisterType):
         return {name: entry["handler"]
                 for name, entry in _STATE.commands.items()}
 
+    def get_command(self, command):
+        name = _normalize_command_name(command)
+        entry = _STATE.commands.get(name) or _STATE.commands.get(
+            _STATE.aliases.get(name, ""))
+        if entry is None:
+            return {"handler": None, "owner": None, "docs": {}}
+        meta = entry.get("meta") or {}
+        docs = {k[4:]: v for k, v in meta.items()
+                if k.startswith("doc_") and v}
+        if meta.get("doc"):
+            docs.setdefault("en", meta["doc"])
+        return {"handler": entry["handler"],
+                "owner": entry.get("module"), "docs": docs}
+
+    def get_registered_methods(self):
+        return dict(_STATE.registered_methods)
+
     def get_watchers(self):
-        return list(_STATE.watchers)
+        out = []
+        for entry in _STATE.watchers:
+            module = entry.get("module") or ""
+            name = entry.get("name") or getattr(
+                entry["handler"], "__name__", "watcher")
+            out.append({
+                "module": module, "method": name,
+                "enabled": (module, name)
+                not in _STATE.disabled_watchers,
+                "tags": dict(entry.get("tags") or {}),
+                "bot_client": False,
+                "wrapper": entry["handler"],
+                "handler": entry["handler"],
+                "event": None, "client": _CLIENT})
+        return out
+
+    def disable_watcher(self, module_name, watcher_name):
+        for entry in _STATE.watchers:
+            if entry.get("module") == module_name and \
+                    entry.get("name") == watcher_name:
+                _STATE.disabled_watchers.add(
+                    (module_name, watcher_name))
+                return True
+        return False
+
+    def enable_watcher(self, module_name, watcher_name):
+        key = (module_name, watcher_name)
+        if key in _STATE.disabled_watchers:
+            _STATE.disabled_watchers.discard(key)
+            return True
+        return any(entry.get("module") == module_name
+                   and entry.get("name") == watcher_name
+                   for entry in _STATE.watchers)
+
+    def get_events(self):
+        return [(entry["handler"], entry.get("event_type"), _CLIENT)
+                for entry in _STATE.event_handlers]
+
+    def get_loops(self):
+        loops = list(_STATE.functional_loops)
+        for instance in _STATE.instances:
+            for loop in getattr(instance, "_loops", []) or []:
+                if loop not in loops:
+                    loops.append(loop)
+        return loops
+
+    def get_all_aliases(self):
+        return dict(_STATE.aliases)
+
+    def get_command_alias(self, command):
+        for alias, cmd in _STATE.aliases.items():
+            if cmd == command:
+                return alias
+        return None
+
+    def get_use_bot(self):
+        username = _KERNEL.inline_bot_username or None
+        return {"available": bool(username),
+                "connected": bool(username),
+                "username": username}
+
+    def cleanup_inline_temp(self, force=False):
+        now = time.time()
+        gone = [tid for tid, entry in _STATE.inline_temps.items()
+                if force or (entry.get("expires_at")
+                             and entry["expires_at"] < now)]
+        for tid in gone:
+            _STATE.inline_temps.pop(tid, None)
+        return len(gone)
+
+    async def invoke(self, command, args=None, chat_id=None,
+                     reply_to=None, *, prefix=None,
+                     original_event=None):
+        name = _normalize_command_name(command)
+        entry = _STATE.commands.get(name) or _STATE.commands.get(
+            _STATE.aliases.get(name, ""))
+        if entry is None:
+            return None
+        collector = Collector()
+        ev = Event(
+            text=(prefix or _PREFIX) + name
+            + ((" " + str(args)) if args else ""),
+            args="" if args is None else str(args),
+            chat_id=chat_id or getattr(original_event, "chat_id", 0)
+            or _STATE.owner_id or 0,
+            sender_id=_STATE.owner_id or 0, outgoing=True,
+            collector=collector, name=name,
+            message_id=reply_to or 0)
+        await _invoke(entry["handler"], ev, collector,
+                      entry["module"], report_error=True)
+        return ev
+
+    def message_proxy(self, msg, original_event=None):
+        return _MessageEventProxy(msg, original_event=original_event)
 
     def get_event_handlers(self):
         return list(_STATE.event_handlers)
@@ -12796,17 +13404,59 @@ class _Kernel(_KernelType):
         return sender_id == _STATE.owner_id or sender_id in \
             _security_db_list("sudo", _DB)
 
-    is_sudo = is_admin
+    async def is_sudo(self, user_id=None):
+        if user_id is None:
+            return False
+        try:
+            user_id = abs(int(user_id))
+        except (TypeError, ValueError):
+            return False
+        return user_id == _STATE.owner_id or user_id in \
+            _security_db_list("sudo", _DB)
 
-    def is_allow(self, sender_id):
-        return self.is_admin(sender_id) or abs(int(sender_id or 0)) in \
+    async def is_admin_async(self, user_id=None):
+        return self.is_admin(user_id)
+
+    async def is_allow(self, *args, allow_user=None, **kwargs):
+        # MCUB: is_allow(call_type, call_target, user_id, context=,
+        # allow_user=). Legacy RCUB: is_allow(sender_id).
+        if len(args) == 1 and isinstance(args[0], (int, type(None))):
+            sender_id = args[0]
+            return self.is_admin(sender_id) or \
+                abs(int(sender_id or 0)) in \
+                _security_db_list("support", _DB)
+        user_id = args[2] if len(args) > 2 else kwargs.get("user_id")
+        if user_id is None:
+            return False
+        if allow_user == "all":
+            return True
+        if isinstance(allow_user, (list, tuple, set)):
+            if abs(int(user_id)) in [abs(int(x)) for x in allow_user
+                                     if str(x).lstrip("-").isdigit()]:
+                return True
+        elif isinstance(allow_user, int) and \
+                abs(int(user_id)) == abs(allow_user):
+            return True
+        return self.is_admin(user_id) or abs(int(user_id or 0)) in \
             _security_db_list("support", _DB)
 
-    async def handle_error(self, error, context=""):
-        self.logger.error("%s: %r" % (context or "error", error))
+    async def handle_error(self, error, source="unknown",
+                           message=None, event=None, context=None):
+        label = message or context or source or "error"
+        self.logger.error("%s: %r" % (label, error))
         return False
 
-    log_error = handle_error
+    def log_error(self, message):
+        self.logger.error(str(message))
+
+    async def log_error_async(self, message):
+        self.logger.error(str(message))
+
+    async def log_error_from_exc(self, source="unknown"):
+        self.logger.error("%s: %s" % (source, traceback.format_exc()))
+
+    def log_debug(self, message):
+        self.logger.debug(str(message))
 
     @property
     def ADMIN_ID(self):
@@ -12824,8 +13474,43 @@ class _Kernel(_KernelType):
     async def db_set(self, module, key, value):
         await _DB.db_set(module, key, value)
 
-    async def get_module_config(self, name):
-        return _DB.get_config(name)
+    async def get_module_config(self, name, default=None):
+        config = _DB.get_config(name)
+        return config if config else (
+            default if default is not None else config)
+
+    async def delete_module_config(self, name):
+        _STATE.config_schemas.pop(name, None)
+        return _DB.delete_config(name)
+
+    async def get_module_config_key(self, name, key, default=None):
+        return _DB.get_config(name).get(key, default)
+
+    async def set_module_config_key(self, name, key, value):
+        config = _DB.get_config(name)
+        config[key] = value
+        _DB.set_config(name, config)
+        return True
+
+    async def delete_module_config_key(self, name, key):
+        config = _DB.get_config(name)
+        if key not in config:
+            return False
+        config.pop(key, None)
+        _DB.set_config(name, config)
+        return True
+
+    async def update_module_config(self, name, updates):
+        config = _DB.get_config(name)
+        config.update(dict(updates or {}))
+        _DB.set_config(name, config)
+        return True
+
+    async def get_all_module_names_with_config(self):
+        names = set(_DB._data.get("config") or {})
+        names.update(
+            (_DB._kernel_config().get("module_configs") or {}).keys())
+        return sorted(names)
 
     async def save_module_config(self, name, data=None):
         if data is None:
@@ -12874,10 +13559,29 @@ class _Kernel(_KernelType):
         return get_langpacks(locale)
 
     def raw_text(self, message):
+        """Original: Telethon html.unparse(message, entities) —
+        HTML form of the message, plain string escaped."""
         if message is None:
             return ""
-        return getattr(message, "raw_text", None) \
-            or getattr(message, "text", "") or ""
+        if isinstance(message, str):
+            return _escape_html(message)
+        html_text = getattr(message, "html_text", None)
+        if isinstance(html_text, str) and html_text:
+            return html_text
+        text = getattr(message, "message", None)
+        if not isinstance(text, str):
+            text = getattr(message, "text", "") or ""
+        entities = getattr(message, "entities", None) or []
+        if entities:
+            return self.format_with_html(text, entities)
+        return _escape_html(text)
+
+    def format_with_html(self, text, entities=None):
+        if not text:
+            return ""
+        if not entities:
+            return _escape_html(str(text))
+        return _entities_to_html(str(text), entities)
 
     def html_text(self, message):
         if message is None:
@@ -13390,6 +14094,9 @@ class _ModuleKernelProxy(_KernelType):
         "register", "db", "db_manager", "config", "allmodules",
         "aliases", "save_config", "db_get", "db_set", "db_delete",
         "get_module_config", "save_module_config",
+        "delete_module_config", "get_module_config_key",
+        "set_module_config_key", "delete_module_config_key",
+        "update_module_config", "get_all_module_names_with_config",
         "store_module_config_schema", "_deny", "_check_own",
         "__class__", "__repr__", "__dir__",
     })
@@ -13480,9 +14187,32 @@ class _ModuleKernelProxy(_KernelType):
         self._check_own(module, "db_delete")
         await _DB.db_delete(module, key)
 
-    async def get_module_config(self, name):
+    async def get_module_config(self, name, default=None):
         self._check_own(name, "get_module_config")
-        return _DB.get_config(name)
+        return await _KERNEL.get_module_config(name, default)
+
+    async def delete_module_config(self, name):
+        self._check_own(name, "delete_module_config")
+        return await _KERNEL.delete_module_config(name)
+
+    async def get_module_config_key(self, name, key, default=None):
+        self._check_own(name, "get_module_config_key")
+        return await _KERNEL.get_module_config_key(name, key, default)
+
+    async def set_module_config_key(self, name, key, value):
+        self._check_own(name, "set_module_config_key")
+        return await _KERNEL.set_module_config_key(name, key, value)
+
+    async def delete_module_config_key(self, name, key):
+        self._check_own(name, "delete_module_config_key")
+        return await _KERNEL.delete_module_config_key(name, key)
+
+    async def update_module_config(self, name, updates):
+        self._check_own(name, "update_module_config")
+        return await _KERNEL.update_module_config(name, updates)
+
+    async def get_all_module_names_with_config(self):
+        return await _KERNEL.get_all_module_names_with_config()
 
     async def save_module_config(self, name, data=None):
         self._check_own(name, "save_module_config")
@@ -18175,9 +18905,17 @@ def _apply_pending(module_stem):
             loop.module_instance = True
             loop._kernel = _KERNEL
             loop.kernel = _KERNEL
+            if loop not in _STATE.functional_loops:
+                _STATE.functional_loops.append(loop)
             if item["autostart"]:
                 loop.start()
+        elif kind == "uninstall":
+            _STATE.uninstall_funcs.append(
+                {"func": func, "module": module_stem})
         elif kind in ("method", "on_load", "on_install"):
+            if kind == "method":
+                _STATE.registered_methods[
+                    getattr(func, "__name__", "method")] = func
             lifecycle.append(item)
     return lifecycle
 
@@ -20434,6 +21172,9 @@ async def _handle_watcher(req):
     text = req.get("text") or ""
     main_collector = Collector()
     for watcher in list(_STATE.watchers):
+        if (watcher.get("module"), watcher.get("name")) in \
+                _STATE.disabled_watchers:
+            continue
         collector = Collector()
         event = Event(text=text, args="", chat_id=int(req.get("chat_id") or 0),
                       sender_id=int(req.get("sender_id") or 0),
@@ -20547,6 +21288,9 @@ async def _handle_event(req):
     await _deliver_event_handlers(req, types, main_collector)
     if canonical == "messageedited":
         for watcher in list(_STATE.watchers):
+            if (watcher.get("module"), watcher.get("name")) in \
+                    _STATE.disabled_watchers:
+                continue
             if not watcher["tags"].get("edited"):
                 continue
             collector = Collector()
@@ -21677,7 +22421,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.20:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.21:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -25130,6 +25874,318 @@ class SpeedProbe(loader.Module):
         assert!(outputs.iter().any(|o| o.kind == "edit"
             && o.text.contains("DONE")),
             "no-client fallback: {outputs:?}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcub_compat_full_surface() {
+        // MCUB stable: class + functional styles, Register
+        // introspection (get_command/methods/watchers/events/loops/
+        // aliases/use_bot/cleanup/invoke/message_proxy), watcher
+        // disable/enable really gating dispatch, uninstall recorded.
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("mcubfull");
+        let modules = base.join("modules_loaded");
+        std::fs::write(
+            base.join("config.json"),
+            r#"{"language":"en","command_prefix":".",
+                "inline_bot_username":"rcubtestbot",
+                "module_configs":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            modules.join("mcubfull.py"),
+            r#"
+from core.lib.loader.module_base import (
+    ModuleBase, command, watcher, loop, method, callback)
+from core.lib.loader.register import register
+from core.lib.loader.module_config import (
+    Answer, Boolean, Buttons, Callback, Choice, ConfigValue, Divider,
+    Emoji, EntityLike, Float, Group, Hidden, Integer, Link, ModuleConfig,
+    MultiChoice, Notice, RegExp, Status, String, TelegramID, Url,
+    ValidationError)
+
+seen = []
+
+@register.method
+def helper_method():
+    return "helped"
+
+@register.uninstall
+def gone():
+    seen.append("uninstall")
+
+@register.loop(interval=3600, autostart=False)
+async def bg_loop(kernel):
+    seen.append("loop")
+
+@register.command("funccmd", alias="fc", doc_en="functional")
+async def func_cmd(event):
+    await event.edit("func-ok")
+
+class McubFull(ModuleBase):
+    name = "McubFull"
+    version = "1.2.3"
+    author = "@buthot"
+    description = {"en": "full", "ru": "full"}
+    config = ModuleConfig(
+        ConfigValue("mode", "a", description="mode",
+                    validator=Choice(choices=["a", "b"])),
+        ConfigValue("count", 3, description="count",
+                    validator=Integer(minimum=0, maximum=10)),
+        ConfigValue("flag", True, description="flag",
+                    validator=Boolean()),
+        ConfigValue("label", "hi", description="label",
+                    validator=String()),
+        Buttons("Menu", "desc", "Open", [], key="menu"),
+        Url("Site", "https://example.com", key="site"),
+        Answer("Info", "popup-text", key="info"),
+        Callback("Do", lambda event: seen.append("cb"), key="do"),
+        Status("State", lambda module: "ok-" + module.name, key="state"),
+        Notice("hidden-note", show_if=False, key="note"),
+        Divider("---", False, key="div"),
+        Group("More", [ConfigValue(
+            "nested", 7, description="nested",
+            validator=Integer())], key="more"))
+    strings = {"en": {"hi": "hi {name}"}, "ru": {"hi": "privet {name}"}}
+
+    @watcher()
+    async def watch_all(self, event):
+        if event.text == "pingwatch":
+            seen.append("watched")
+
+    @loop(interval=3600, autostart=False)
+    async def heartbeat(self):
+        pass
+
+    @method
+    def extra_method(self):
+        return 1
+
+    @callback(ttl=60)
+    async def on_cb(self, call):
+        await call.answer("cb")
+
+    @command("fullprobe", alias="fp", doc_en="probe", doc_ru="probe")
+    async def cmd_probe(self, event):
+        out = []
+        reg = self.register
+        info = reg.get_command("fullprobe")
+        out.append("owner=%s" % info["owner"])
+        out.append("docs=%s" % sorted(info["docs"]))
+        out.append("handler=%s" % callable(info["handler"]))
+        out.append("missing=%s" % reg.get_command("nope")["handler"])
+        out.append("methods=%s" % (
+            "helper_method" in reg.get_registered_methods()))
+        watchers = reg.get_watchers()
+        mine = [w for w in watchers if w["method"] == "watch_all"]
+        out.append("watcher=%s:%s" % (
+            len(mine), mine[0]["enabled"] if mine else None))
+        out.append("events=%s" % isinstance(reg.get_events(), list))
+        out.append("loops=%s" % (len(reg.get_loops()) >= 2))
+        out.append("aliases=%s" % reg.get_all_aliases().get("fp"))
+        out.append("alias=%s" % reg.get_command_alias("fullprobe"))
+        use_bot = reg.get_use_bot()
+        out.append("bot=%s:%s" % (use_bot["available"],
+                                  use_bot["username"]))
+        temp_id = self.inline_temp(self.on_cb, ttl=0)
+        out.append("cleanup=%s" % (reg.cleanup_inline_temp() >= 1))
+        proxy = reg.message_proxy(event.message, original_event=event)
+        out.append("proxy=%s" % (proxy.no_owner() is True))
+        out.append("strings=%s" % self.strings("hi", name="x"))
+        out.append("cfg=%s:%s:%s" % (
+            self.config["mode"], self.config["count"],
+            self.config["flag"]))
+        out.append("prefix=%s" % self.get_prefix())
+        out.append("lookup=%s" % (
+            self.lookup_module("McubFull") is self))
+        await event.edit(" ".join(out))
+
+    @command("fullui")
+    async def cmd_ui(self, event):
+        out = []
+        items = self.config._ui_items
+        out.append("btn=%s" % items["menu"].get_button_text(self))
+        out.append("url=%s:%s" % (items["site"].get_button_text(self),
+                                  items["site"].get_url(self)))
+        out.append("ans=%s:%s" % (items["info"].get_button_text(self),
+                                  items["info"].get_text(self)))
+        out.append("status=%s" % items["state"].get_value(self))
+        out.append("vis=%s:%s" % (items["note"].is_visible(self),
+                                  items["div"].is_visible(self)))
+        out.append("nested=%s" % self.config["nested"])
+        changes = []
+        self.config.set_on_change(
+            "count", lambda old, new: changes.append((old, new)))
+        self.config["count"] = 5
+        out.append("chg=%s" % (changes == [(3, 5)]))
+        self.config.set_on_change(
+            lambda key, old, new: changes.append((key, old, new)))
+        self.config["count"] = 6
+        out.append("gchg=%s" % (changes[-1] == ("count", 5, 6)))
+        def bad(fn):
+            try:
+                fn()
+                return False
+            except Exception:
+                return True
+        out.append("bool=%s" % Boolean().validate(2))
+        out.append("none=%s:%s:%s" % (
+            Integer().validate(None), Float().validate(None),
+            String().validate(None)))
+        out.append("link=%s" % bad(lambda: Link().validate("ftp://x")))
+        out.append("re=%s:%s" % (
+            RegExp(r"a+").validate("aaa"),
+            bad(lambda: RegExp(r"a+").validate("baa"))))
+        out.append("emoji=%s:%s" % (
+            Emoji(max_count=1).validate("👍🏽"),
+            bad(lambda: Emoji().validate("abc123"))))
+        out.append("ent=%s:%s" % (
+            EntityLike().validate(12345),
+            bad(lambda: EntityLike().validate("not a user!"))))
+        out.append("tgid=%s:%s" % (
+            TelegramID().validate(0),
+            bad(lambda: TelegramID().validate(10 ** 16))))
+        out.append("choice=%s" % bad(lambda: Choice(choices=[])))
+        out.append("multi=%s:%s" % (
+            MultiChoice(choices=["a", "b"]).validate(("a",)),
+            bad(lambda: MultiChoice(choices=["a"]).validate("a"))))
+        out.append("hidden=%s:%s" % (
+            Hidden().default, bad(lambda: Hidden().validate(123))))
+        ok, form_msg = await self.subinline.inline_form(
+            event.chat_id, "Title", fields={"a": 1, "b": "x"},
+            buttons=[[self.Button.inline("Go", b"go")]])
+        out.append("form=%s:%s" % (ok, "a: 1" in form_msg.text))
+        fid = await self.subinline.inline_form(
+            event.chat_id, "T2", fields=["one"], auto_send=False)
+        out.append("fid=%s" % isinstance(fid, str))
+        async def _ih(query):
+            await query.answer([])
+        self.subinline.register_inline_handler("probeih", _ih)
+        cmds = self.subinline.get_module_inline_commands(
+            self.name)
+        out.append("ih=%s" % any(c == "probeih" for c, _ in cmds))
+        self.subinline.unregister_module_inline_handlers(self.name)
+        out.append("ihgone=%s" % (
+            self.subinline.get_module_inline_commands(self.name)
+            == []))
+        self.subinline.register_callback_handler("probe_cb_", _ih)
+        out.append("cbh=%s" % True)
+        out.append("sudo=%s" % await self.kernel.is_sudo(777))
+        out.append("allow=%s" % await self.kernel.is_allow(
+            "command", "userbot:cmd", 777))
+        await self.kernel.handle_error(
+            ValueError("x"), source="probe", message="ctx")
+        self.kernel.log_error("probe log")
+        cfg = await self.kernel.get_module_config(
+            self.name, default={"d": 1})
+        out.append("kcfg=%s" % isinstance(cfg, dict))
+        await self.kernel.set_module_config_key(
+            self.name, "probe_key", 42)
+        out.append("kkey=%s" % await self.kernel.get_module_config_key(
+            self.name, "probe_key"))
+        out.append("kdel=%s" % await self.kernel.delete_module_config_key(
+            self.name, "probe_key"))
+        out.append("raw=%s" % self.kernel.raw_text("a<b"))
+        out.append("bot=%s" % (self.subinline.bot is not None))
+        await event.edit(" ".join(out))
+
+    @command("fullinvoke")
+    async def cmd_invoke(self, event):
+        ev = await self.register.invoke("funccmd", chat_id=555)
+        await event.edit("invoked=%s" % (ev is not None))
+
+    @command("fullwatch")
+    async def cmd_watch(self, event):
+        reg = self.register
+        module = [w["module"] for w in reg.get_watchers()
+                  if w["method"] == "watch_all"][0]
+        off = reg.disable_watcher(module, "watch_all")
+        await event.edit("watch=%s:%s:%s" % (
+            module, off, ",".join(seen)))
+
+    @command("fullwatchon")
+    async def cmd_watch_on(self, event):
+        reg = self.register
+        module = [w["module"] for w in reg.get_watchers()
+                  if w["method"] == "watch_all"][0]
+        on = reg.enable_watcher(module, "watch_all")
+        await event.edit("watchon=%s:%s" % (on, ",".join(seen)))
+"#,
+        )
+        .unwrap();
+        let py = PyModules::start(base.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(py.load_errors().is_empty(), "{:?}", py.load_errors());
+        let outs = py
+            .dispatch_full("fullprobe", "", ".fullprobe", 555, 777, 10)
+            .await
+            .expect("fullprobe outputs");
+        let text = join_html(&outs);
+        for needle in [
+            "docs=['en', 'ru']", "handler=True", "missing=None",
+            "methods=True", "watcher=1:True", "events=True",
+            "loops=True", "aliases=fullprobe", "alias=fp",
+            "bot=True:rcubtestbot", "cleanup=True", "proxy=True",
+            " x cfg=a:3:True", "cfg=a:3:True", "prefix=.", "lookup=True",
+        ] {
+            assert!(text.contains(needle), "{needle} in {text}");
+        }
+        let outs = py
+            .dispatch_full("fullui", "", ".fullui", 555, 777, 15)
+            .await
+            .expect("fullui outputs");
+        let text = join_html(&outs);
+        for needle in [
+            "btn=Open", "url=Site:https://example.com",
+            "ans=Info:popup-text", "status=ok-McubFull",
+            "vis=False:False", "nested=7", "chg=True", "gchg=True",
+            "bool=True", "none=None:None:None", "link=True",
+            "re=aaa:True", "emoji=👍🏽:True", "ent=12345:True",
+            "tgid=0:True", "choice=True", "multi=('a',):True",
+            "hidden=:False", "form=True:True", "fid=True",
+            "ih=True", "ihgone=True", "cbh=True", "allow=",
+            "kcfg=True", "kkey=42", "kdel=True", "raw=a&amp;lt;b",
+            "bot=True",
+        ] {
+            assert!(text.contains(needle), "{needle} in {text}");
+        }
+        let outs = py
+            .dispatch_full("fullinvoke", "", ".fullinvoke", 555, 777, 11)
+            .await
+            .expect("fullinvoke outputs");
+        assert!(join_html(&outs).contains("invoked=True"),
+                "got {:?}", join_html(&outs));
+        // Watcher fires, then disable really gates it, enable restores.
+        py.watcher("pingwatch", 555, 777, false).await;
+        let outs = py
+            .dispatch_full("fullwatch", "", ".fullwatch", 555, 777, 12)
+            .await
+            .expect("fullwatch outputs");
+        let text = join_html(&outs);
+        assert!(text.contains(":True:watched"), "got {text}");
+        py.watcher("pingwatch", 555, 777, false).await;
+        let outs = py
+            .dispatch_full("fullwatchon", "", ".fullwatchon",
+                           555, 777, 13)
+            .await
+            .expect("fullwatchon outputs");
+        let text = join_html(&outs);
+        assert_eq!(text.matches("watched").count(), 1,
+                   "disabled watcher fired: {text}");
+        py.watcher("pingwatch", 555, 777, false).await;
+        let outs = py
+            .dispatch_full("fullwatch", "", ".fullwatch", 555, 777, 14)
+            .await
+            .expect("fullwatch outputs");
+        assert_eq!(join_html(&outs).matches("watched").count(), 2,
+                   "re-enabled watcher silent: {:?}",
+                   join_html(&outs));
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

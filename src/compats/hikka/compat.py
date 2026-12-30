@@ -214,11 +214,85 @@ class _HikkaRegExp(RegExp):
             return
         if isinstance(flags, (dict, str)) and description is None:
             description, flags = flags, 0
+        kw.setdefault("fullmatch", False)
         super().__init__(pattern, kw.pop("default", ""),
                          flags=flags or 0, **kw)
         if description is not None:
             self.doc = description if isinstance(description, dict) \
                 else {"en": str(description)}
+
+
+class _HikkaBoolean(Boolean):
+    """Hikka Boolean: only 0/1 numbers, not any number (MCUB)."""
+
+    def validate(self, value):
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) \
+                and value not in (0, 1):
+            raise ValidationError("Expected boolean")
+        return super().validate(value)
+
+
+class _HikkaString(String):
+    """Hikka String: None -> "" (MCUB: None -> None)."""
+
+    def validate(self, value):
+        if value is None:
+            return ""
+        return super().validate(value)
+
+
+class _HikkaMultiChoice(MultiChoice):
+    """Hikka MultiChoice wraps a scalar and returns a list
+    (MCUB: scalar raises, tuple/set preserved)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        choices = self.choices
+
+        def _validate(value):
+            if not isinstance(value, (list, tuple, set)):
+                value = [value]
+            invalid = [v for v in value if v not in choices]
+            if invalid:
+                raise ValidationError("Invalid choices: %s" % invalid)
+            return list(value)
+
+        _validate.keywords = {"possible_values": choices}
+        self.validate = _validate
+
+
+class _HikkaHidden(Hidden):
+    """Hikka Hidden accepts any value (MCUB wraps String)."""
+
+    def __init__(self, validator=None, default=None, **kw):
+        Validator.__init__(self, default, doc=kw.get("doc"))
+        self.validator = validator
+
+    def validate(self, value):
+        if self.validator is None:
+            return value
+        return self.validator.validate(value)
+
+
+class _HikkaTelegramID(TelegramID):
+    """Hikka TelegramID rejects zero by default (MCUB default=0
+    implies allow_zero)."""
+
+    def __init__(self, default=0, *args, **kwargs):
+        super().__init__(default, *args, **kwargs)
+        if not kwargs.get("allow_zero"):
+            self.allow_zero = False
+
+
+class _HikkaEntityLike(EntityLike):
+    """Hikka EntityLike also accepts "me" (self)."""
+
+    def validate(self, value):
+        if isinstance(value, str) and value.strip().lower() in (
+                "me", "self"):
+            return value.strip()
+        return super().validate(value)
 
 
 class _HikkaSeries(Series):
@@ -381,6 +455,24 @@ def _hh_patch_validator_base():
         val = "" if value is None else str(value)
         if not val:
             raise ValidationError("Expected emoji, got empty string")
+        # MCUB parity: letters/plain text are not emoji (Hikka
+        # grapheme counting below still applies to real emoji).
+        import unicodedata as _ud
+        for _i, _ch in enumerate(val):
+            if _ch.isspace():
+                continue
+            _code = ord(_ch)
+            if (0x1F000 <= _code <= 0x1FAFF
+                    or 0x2600 <= _code <= 0x27BF
+                    or 0x2300 <= _code <= 0x23FF
+                    or _code in (0xFE0E, 0xFE0F, 0x200D, 0x20E3,
+                                 0x00A9, 0x00AE, 0x203C, 0x2049,
+                                 0x2122, 0x2139, 0x3030, 0x303D)
+                    or _ud.category(_ch) in ("Mn", "Me", "Cf")):
+                continue
+            if _ch in "0123456789#*" and "⃣" in val[_i:_i + 3]:
+                continue
+            raise ValidationError("Expected emoji characters only")
         count = _hh_grapheme_len(val)
         length = getattr(self, "length", None)
         if length is not None and count != length:
@@ -3822,6 +3914,18 @@ def _hh_patch_shared(shared):
         globals()["_make_module"] = make_module
     validators.RegExp = _HikkaRegExp
     validators.Series = _HikkaSeries
+    validators.EntityLike = _HikkaEntityLike
+    validators.Boolean = _HikkaBoolean
+    validators.String = _HikkaString
+    validators.MultiChoice = _HikkaMultiChoice
+    validators.Hidden = _HikkaHidden
+    validators.TelegramID = _HikkaTelegramID
+    globals()["EntityLike"] = _HikkaEntityLike
+    globals()["Boolean"] = _HikkaBoolean
+    globals()["String"] = _HikkaString
+    globals()["MultiChoice"] = _HikkaMultiChoice
+    globals()["Hidden"] = _HikkaHidden
+    globals()["TelegramID"] = _HikkaTelegramID
     # _register_top_package hardcodes the global RegExp into
     # every <top>.validators module; point it at the facade so
     # hikka/heroku/rcub_modules all get the Hikka signature.

@@ -1,4 +1,16 @@
-# mcub compat
+# mcub compat — stable
+
+Status: **stable** (v2.4.21). Class + functional module styles,
+Register introspection/invoke/watcher gating, ModuleConfig UI items
+(positional args, Group nesting, show_if, owner-resolved callables),
+validator parity with the original, callback arity
+(on_change/on_click/custom_handler), inline_form/fields,
+register_inline/callback handlers, kernel config-key API,
+handle_error/log_error/is_sudo/is_allow signatures and
+raw_text/format_with_html entity unparse are covered by the
+`mcub_compat_full_surface` host test. Honest residuals: unimplemented
+upstream areas still raise ImportError instead of stubbing (see P0-1),
+and device behaviour is verified by the owner, not host tests.
 
 MCUB compat: core.* / core_inline.* / mcub_utils.* + relative-import root.
 
