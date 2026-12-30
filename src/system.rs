@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.10";
+pub const VERSION: &str = "2.4.11";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2707,6 +2707,8 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
                        "Hikka module, runs via Hikka compat"),
         "dragon" => tr2(lang, "Модуль Dragon, работает через Dragon compat",
                         "Dragon module, runs via Dragon compat"),
+        "tetko" => tr2(lang, "Модуль TETKO, работает через TETKO compat",
+                       "TETKO module, runs via TETKO compat"),
         _ => tr2(lang, "Данный модуль MCUB нативный, использует Kernel стиль",
                  "This is a native MCUB module using Kernel style"),
     };

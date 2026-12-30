@@ -1478,6 +1478,7 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("hotaru/compat.py", include_str!("compats/hotaru/compat.py")),
     ("hotaru/loader.py", include_str!("compats/hotaru/loader.py")),
     ("dragon/compat.py", include_str!("compats/dragon/compat.py")),
+    ("tetko/compat.py", include_str!("compats/tetko/compat.py")),
 ];
 
 pub(crate) const SIDECAR_PY: &str = r##"# RCUB python sidecar shim (author: @buthot)
@@ -1518,8 +1519,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.10"
-_VERSION_TUPLE = (2, 4, 10)
+_VERSION = "2.4.11"
+_VERSION_TUPLE = (2, 4, 11)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -6954,7 +6955,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.10"})
+        url, headers={"User-Agent": "RCUB/2.4.11"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -16358,7 +16359,7 @@ def _install_fake_packages():
     shared = {"_attrs": _compat_attrs()}
     shared["utils_mod"] = _make_module("rcub_utils", **_UTILS_ATTRS)
     for name in ("telethon", "hikka", "heroku", "elys", "pixelazer",
-                 "mcub", "ataraxia", "hotaru", "dragon"):
+                 "mcub", "ataraxia", "hotaru", "dragon", "tetko"):
         _load_compat(name, shared)
     # Relative imports (from .. import loader) land on
     # rcub_modules.loader: it must carry every framework's loader
@@ -17166,7 +17167,8 @@ _PIP_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-]+(\[[A-Za-z0-9_,.\-]+\])?"
 _FRAMEWORK_PACKAGES = frozenset({
     "pixelazer", "pixelazertl", "hikka", "hikkatl", "heroku",
     "herokutl", "elys", "elystl", "ataraxia", "ataraxiatl",
-    "hotaru", "hotaru-sdk", "mcub", "core", "core-inline",
+    "hotaru", "hotaru-sdk", "mcub", "core", "core-inline", "tetko",
+    "tetko-userbot",
     "mcub-utils", "rcub-modules",
     "dragon", "dragon-userbot", "pyrogram", "telethon",
     "pixelazer-tl", "heroku-tl", "hikka-tl", "elys-tl",
@@ -18117,6 +18119,9 @@ def _detect_framework_src(src):
         return "heroku"
     if "pixelazer_min" in src[:4096]:
         return "pixelazer"
+    if re.search(r"(?m)^\s*(?:from|import)\s+core\.tetko\b", src) \
+            or re.search(r"(?m)^\s*(?:from|import)\s+tetko\b", src):
+        return "tetko"
     if re.search(r"(?m)^\s*(?:from|import)\s+pyrogram\b", src) \
             or re.search(
                 r"(?m)^\s*from\s+utils\.(?:misc|scripts|db)\b", src) \
@@ -20111,7 +20116,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.10:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.11:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -20290,6 +20295,202 @@ class PixelFull(loader.Module):
             .expect("pf dead");
         assert!(out.contains("pf:import-error:None:a:True"),
                 "got {out}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tetko_compat_full_surface() {
+        if !python3_available() {
+            return;
+        }
+        let base = temp_base("tetko-full");
+        let modules = base.join("modules_loaded");
+        // Canonical tetko-compat 0.9.1 module (docs/en/modules.md
+        // full example shape) + every documented surface: cfg, db,
+        // watcher, callback, loop, rate_limit both orders,
+        // only_for, inline make_button/edit, kernel/context/
+        // registry, shell/ui, exceptions, honest unknown submodule.
+        std::fs::write(
+            modules.join("TetkoFull.py"),
+            r#"
+# requires: tetko
+from core.tetko import Module, command, watcher, callback, loop
+from core.tetko import db_get, db_set, db_del, db_list, db_clear
+from core.tetko import shell, ui, Context, Registry, Command
+from core.tetko import ModuleConfig, Inline, InlineManager
+from core.tetko.decorators import rate_limit
+from core.tetko.exceptions import TetkoError, ModuleLoadError
+from core.tetko.version_utils import check_compat, parse_version
+from core.version import __version__ as kernel_version
+
+try:
+    import core.tetko.no_such_thing
+    HONEST = "stub"
+except ImportError:
+    HONEST = "import-error"
+
+class TetkoFull(Module):
+    name = "TetkoFull"
+    __compat__ = "0.9.1"
+    version = "1.2.3"
+    author = "@tetko"
+    description = {"ru": "Tetko full ru", "en": "Tetko full en"}
+    config = {"greeting": "Hello!", "threshold": 5}
+
+    async def on_load(self):
+        if db_get(self.name, "counter") is None:
+            db_set(self.name, "counter", 0)
+        self._loaded_flag = True
+
+    @command(name="thello", aliases=["thi"], description="Say hi")
+    async def hello_cmd(self, event, args):
+        name = " ".join(args) if args else "world"
+        await event.edit("thello:%s, %s!:%s:%s:%s" % (
+            self.cfg.get("greeting"), name, HONEST,
+            check_compat("0.9.1", "0.9.1"), kernel_version))
+
+    @command(name="tcfg", description={"ru": "Cfg ru", "en": "Cfg en"})
+    async def cfg_cmd(self, event):
+        self.cfg.set("threshold", 10)
+        self.cfg["extra"] = [1, 2]
+        await event.edit("tcfg:%s:%s:%s:%s" % (
+            self.cfg.get("threshold"), self.cfg["extra"],
+            "extra" in self.cfg, self.cfg.all()["greeting"]))
+        self.cfg.delete("extra")
+
+    @command(name="tdb", description="Db")
+    @rate_limit(count=10, seconds=60, ignore_owner=True)
+    async def db_cmd(self, event):
+        count = db_get(self.name, "counter", 0) + 1
+        db_set(self.name, "counter", count)
+        db_set(self.name, "tmp", 1)
+        gone = db_del(self.name, "tmp")
+        await event.edit("tdb:%s:%s:%s" % (
+            count, gone, sorted(db_list(self.name).keys())))
+
+    @rate_limit(count=1, seconds=60, ignore_owner=False)
+    @command(name="trate", description="Rate")
+    async def rate_cmd(self, event):
+        await event.edit("trate:ok")
+
+    @command(name="towner", only_for="owner", description="Owner")
+    async def owner_cmd(self, event):
+        await event.edit("towner:%s:%s:%s" % (
+            self.kernel.context.prefix,
+            self.kernel.registry.find_command("thello").name,
+            self.kernel.registry.modules_count >= 1))
+
+    @command(name="tmenu", description="Menu")
+    async def menu_cmd(self, event, args):
+        buttons = [[
+            self.kernel.inline.make_button("Click", self._on_click),
+            {"label": "edit", "kind": "switch_current",
+             "query": "key "},
+        ]]
+        await self.kernel.inline.edit(event, "Menu", buttons)
+
+    async def _on_click(self, event):
+        await self.kernel.inline.edit(event, "Clicked", [])
+
+    @command(name="tshell", description="Shell")
+    async def shell_cmd(self, event):
+        await event.edit(shell.wrap(["  status     ok"],
+                                    cmd="tshell"), parse_mode="html")
+
+    @watcher()
+    async def on_message(self, event):
+        if (event.raw_text or "") == "tetko-watch":
+            await event.reply("twatch:seen")
+
+    @callback()
+    async def on_button(self, event):
+        data = event.data.decode() if isinstance(event.data, bytes) \
+            else event.data
+        if data == "tetko-btn":
+            await event.answer("tcallback:clicked")
+
+    @loop(interval=3600, autostart=True)
+    async def every_hour(self):
+        self.log.debug("tick")
+"#,
+        )
+        .unwrap();
+        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
+        assert!(base.join("compats/tetko/compat.py").exists());
+        assert!(py.load_errors().is_empty(), "errors: {:?}", py.load_errors());
+        for expected in ["thello", "thi", "tcfg", "tdb", "trate",
+                         "towner", "tmenu", "tshell"] {
+            assert!(py.commands().contains(&expected.to_string()),
+                    "missing {expected} in {:?}", py.commands());
+        }
+        let meta = py.module_meta().into_iter()
+            .find(|m| m.name == "TetkoFull")
+            .expect("TetkoFull meta");
+        assert_eq!(meta.framework, "tetko");
+        assert_eq!(meta.author, "@tetko");
+        assert_eq!(meta.version, "1.2.3");
+        assert!(meta.description.contains("Tetko full"),
+                "desc: {}", meta.description);
+        for (cmd, args, want) in [
+            ("thello", "durov",
+             "thello:Hello!, durov!:import-error:True:0.0.10.0"),
+            ("thi", "", "thello:Hello!, world!"),
+            ("tcfg", "", "tcfg:10:[1, 2]:True:Hello!"),
+            ("tdb", "", "tdb:1:True:['counter']"),
+            ("towner", "", "towner:.:thello:True"),
+        ] {
+            let out = py.dispatch(cmd, args, &format!(".{cmd} {args}"),
+                                  555, 777)
+                .await.unwrap_or_else(|| panic!("{cmd} dead"));
+            assert!(out.contains(want), "{cmd}: got {out}");
+        }
+        // rate_limit above @command: second call in the window is
+        // refused with the TETKO text.
+        let out = py.dispatch("trate", "", ".trate", 555, 777).await
+            .expect("trate dead");
+        assert!(out.contains("trate:ok"), "got {out}");
+        let out = py.dispatch("trate", "", ".trate", 555, 777).await
+            .expect("trate2 dead");
+        assert!(out.contains("Слишком часто"), "got {out}");
+        // Inline menu: make_button token handler + switch button.
+        let outs = py.dispatch_full("tmenu", "", ".tmenu", 555, 777, 0)
+            .await.expect("tmenu dead");
+        let buttons: Vec<_> = outs.iter()
+            .flat_map(|o| o.buttons.iter().flatten()).collect();
+        assert_eq!(buttons.len(), 2, "buttons: {buttons:?}");
+        let token = buttons[0].data.clone()
+            .expect("make_button token");
+        let outs = py.callback(&token, 555, 777, 0, None).await;
+        assert!(outs.iter().any(|o| o.html.contains("Clicked")),
+                "callback outs: {outs:?}");
+        // Watcher + raw-data @callback.
+        let outs = py.watcher("tetko-watch", 555, 888, false).await;
+        assert!(outs.iter().any(|o| o.contains("twatch:seen")),
+                "watcher: {outs:?}");
+        let outs = py.callback("tetko-btn", 555, 777, 0, None).await;
+        assert!(outs.iter().any(|o| o.text.contains("tcallback:clicked")),
+                "raw callback: {outs:?}");
+        // cfg persisted into module_configs (what .cfg edits).
+        drop(py);
+        let cfg_text = std::fs::read_to_string(base.join("config.json"))
+            .unwrap_or_default();
+        assert!(cfg_text.contains("\"threshold\": 10"),
+                "config.json: {cfg_text}");
+        // The shipped example loads and answers too.
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/tetko/tetko_example.py");
+        std::fs::copy(&example, modules.join("tetko_example.py"))
+            .expect("copy tetko example");
+        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
+        assert!(py.load_errors().is_empty(),
+                "example errors: {:?}", py.load_errors());
+        let out = py.dispatch("thello", "durov", ".thello durov",
+                              555, 777).await.expect("example thello");
+        assert!(out.contains("Hello!, durov!"), "got {out}");
+        let out = py.dispatch("tcounter", "", ".tcounter", 555, 777)
+            .await.expect("example tcounter");
+        assert!(out.contains("Counter: 1"), "got {out}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -20725,7 +20926,7 @@ class Z(ModuleBase):
 "#).unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
         for compat in ["telethon", "hikka", "heroku", "elys", "pixelazer", "mcub",
-                       "ataraxia", "hotaru", "dragon"] {
+                       "ataraxia", "hotaru", "dragon", "tetko"] {
             assert!(base.join("compats").join(compat)
                         .join("compat.py").exists(),
                     "missing compats/{compat}/compat.py");

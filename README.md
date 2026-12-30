@@ -4,12 +4,12 @@
 
 # RCUB
 
-**MCUB-fork (`testing`, 2.4.10) rewritten from scratch in Rust — same design, same commands, faster kernel.**
+**MCUB-fork (`testing`, 2.4.11) rewritten from scratch in Rust — same design, same commands, faster kernel.**
 
 Author: **@buthot**
 
 [![Rust](https://img.shields.io/badge/Rust-kernel-orange)](https://www.rust-lang.org/)
-[![Version](https://img.shields.io/badge/version-2.4.10-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.11-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Compats](https://img.shields.io/badge/compats-beta-yellow)](#compats)
 
@@ -18,9 +18,9 @@ Author: **@buthot**
 RCUB is a Telegram userbot. The kernel is native Rust (grammers MTProto),
 the design, command names, `config.json` format and texts follow the
 original MCUB-fork. Python modules keep working through a sidecar and
-per-framework compat layers — Pixelazer is **stable**, the rest are **beta** (see the table below).
+per-framework compat layers — Pixelazer and TETKO are **stable**, the rest are **beta** (see the table below).
 
-> ⚠️ **Beta warning:** RCUB is beta software; the Pixelazer compat is stable, the other compats are beta.
+> ⚠️ **Beta warning:** RCUB is beta software; the Pixelazer and TETKO compats are stable, the other compats are beta.
 > Back up your session and config, expect bugs, and report them with logs.
 > Run exactly **one** copy per account / inline bot — a second poller
 > steals inline updates and breaks forms (`409 Conflict`).
@@ -93,11 +93,12 @@ descriptions. A compat has no extra commands of its own.
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, via `.im` / `.um`) | 🟡 beta |
 | `src/compats/dragon` | Dragon-Userbot (Pyrogram style) | 🟡 beta |
 | `src/compats/pixelazer` | Pixelazer | 🟢 stable |
+| `src/compats/tetko` | TETKO-UserBot (tetko-compat 0.9.1) | 🟢 stable |
 | `src/compats/telethon` | Telethon / raw TL surface | 🟡 beta |
 
 Each compat lives in its own folder with its own README. Complex real
-modules are used as test fixtures; Pixelazer parity is 100% on its
-surface (real UsernameColor module + full-surface regression test),
+modules are used as test fixtures; Pixelazer and TETKO parity are 100% on their
+surfaces (real UsernameColor module + full-surface regression tests),
 the honest remainder for the beta compats is in [`PARITY.md`](PARITY.md) and the design
 comparison in [`DESIGN-COMPARE.md`](DESIGN-COMPARE.md).
 

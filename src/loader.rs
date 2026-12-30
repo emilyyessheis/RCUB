@@ -807,7 +807,8 @@ pub fn is_framework_package(spec: &str) -> bool {
             | "herokutl" | "elys" | "elystl" | "ataraxia"
             | "ataraxiatl" | "hotaru" | "hotaru-sdk" | "mcub" | "core"
             | "core-inline" | "mcub-utils" | "rcub-modules"
-            | "dragon" | "dragon-userbot" | "pyrogram"
+            | "dragon" | "dragon-userbot" | "pyrogram" | "tetko"
+            | "tetko-userbot"
     )
 }
 
@@ -1006,6 +1007,14 @@ pub fn detect_framework(source: &str) -> &'static str {
     let head = &source[..end];
     if head.contains("heroku_min") { return "heroku"; }
     if head.contains("pixelazer_min") { return "pixelazer"; }
+    for line in head.lines() {
+        let l = line.trim_start();
+        if l.starts_with("from core.tetko") || l.starts_with("import core.tetko")
+            || l.starts_with("from tetko ") || l.starts_with("from tetko.")
+            || l.starts_with("import tetko ") || l == "import tetko" {
+            return "tetko";
+        }
+    }
     for line in head.lines() {
         let l = line.trim_start();
         // Import of pyrogram[.x] / utils.misc|scripts|db, with a
@@ -1578,6 +1587,8 @@ mod tests {
         assert_eq!(detect_framework("from ataraxia import loader\n"), "ataraxia");
         assert_eq!(detect_framework("from elys import loader\n"), "elys");
         assert_eq!(detect_framework("from pixelazer import loader\n"), "pixelazer");
+        assert_eq!(detect_framework("from core.tetko import Module, command\n"), "tetko");
+        assert_eq!(detect_framework("from core.tetko.decorators import rate_limit\n"), "tetko");
         assert_eq!(detect_framework("from heroku import loader\n"), "heroku");
         assert_eq!(detect_framework("from hikka import loader\n"), "hikka");
         assert_eq!(detect_framework("x = 'hikka'\n"), "mcub");

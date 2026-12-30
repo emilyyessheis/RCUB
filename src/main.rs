@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.10";
+const VERSION: &str = "2.4.11";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2184,6 +2184,7 @@ fn module_loaded_text(
         let name = match framework {
             "hotaru" => "Hotaru", "ataraxia" => "Ataraxia",
             "elys" => "Elys", "pixelazer" => "Pixelazer",
+            "tetko" => "TETKO",
             "heroku" => "Heroku", "dragon" => "Dragon",
             _ => "Hikka",
         };
