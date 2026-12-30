@@ -3,6 +3,7 @@
 MCUB-fork (ветка `testing`, 2.4.8) переписанный с нуля на Rust.
 Дизайн, имена команд, формат `config.json` и тексты — как в оригинале.
 Автор: @buthot
+Версия: 2.4.13
 
 ## Запуск
 
@@ -51,7 +52,7 @@ cp config.example.json config.json   # заполнить api_id, api_hash, phon
 Не 100% паритет: часть дизайна системных команд (setlang/logs/backup
 формы), raw TL шире известных конструкторов, album-событие, импорт
 Telethon-сессии и ряд мелочей — остаток в `PARITY.md` и
-`DESIGN-COMPARE.md`. Сборка проверена `cargo test` (105 тестов), живой тест
+`DESIGN-COMPARE.md`. Сборка проверена `cargo test` (157 тестов), живой тест
 на устройстве нужен отдельно.
 
 ## Ataraxia и Hotaru модули

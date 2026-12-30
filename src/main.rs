@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.12";
+const VERSION: &str = "2.4.13";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -3265,6 +3265,13 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
         }
         _ => {}
     }
+    if matches!(name.as_str(), "update" | "updates" | "checkupdate") {
+        update_cmd_main(&msg, &name, &args, &prefix, &lang).await;
+        if let Ok(c) = load_config() {
+            *st.cfg.lock().await = c;
+        }
+        return;
+    }
     if system::SYSTEM_COMMANDS.contains(&name.as_str()) {
         if let Some(out) = system::handle_system(&name, &args, &prefix, &lang) {
             edit(&msg, &out).await;
@@ -4390,7 +4397,98 @@ fn remove_legacy_hotaru_module() {
 }
 fn write_restart_context(chat_id: i64, msg_id: i32) {
     let ts = unix_now_f64();
+    // A plain .restart must not resurrect a stale .update checklist.
+    let _ = std::fs::remove_file(".rcub-update-restart.html");
     let _ = std::fs::write("restart.tmp", format!("{chat_id},{msg_id},{ts:.3}"));
+}
+
+/// .update restart context: same restart.tmp plus the final update
+/// checklist, so after the reboot that SAME message becomes
+/// "Restart successful! Current version: ..." instead of the
+/// generic fully-loaded text.
+fn write_update_restart_context(chat_id: i64, msg_id: i32, checklist_html: &str) {
+    let ts = unix_now_f64();
+    let _ = std::fs::write(".rcub-update-restart.html", checklist_html);
+    let _ = std::fs::write(
+        "restart.tmp", format!("{chat_id},{msg_id},{ts:.3},update"));
+}
+
+/// .update / .updates / .checkupdate with a live process: the
+/// blocking system handler runs in spawn_blocking and emits every
+/// real stage (checking -> downloading -> SHA256 -> unpacking ->
+/// installing -> restarting); each stage edits the same message,
+/// so the whole process is visible, not only the final text.
+async fn update_cmd_main(
+    msg: &Message, name: &str, args: &str, prefix: &str, lang: &str,
+) {
+    let (tx, mut rx) =
+        tokio::sync::mpsc::unbounded_channel::<system::UpdateEvent>();
+    let (name, args, prefix, lang) = (
+        name.to_string(), args.to_string(),
+        prefix.to_string(), lang.to_string());
+    let mut task = tokio::task::spawn_blocking(move || {
+        system::set_update_progress(Some(std::sync::Arc::new(
+            move |event| {
+                let _ = tx.send(event);
+            })));
+        let out = system::handle_system(&name, &args, &prefix, &lang);
+        system::set_update_progress(None);
+        out
+    });
+    let mut last = String::new();
+    let mut restart_text: Option<String> = None;
+    let mut final_text: Option<String> = None;
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(system::UpdateEvent::Progress(text)) => {
+                    if text != last {
+                        edit(msg, &text).await;
+                        last = text;
+                    }
+                }
+                Some(system::UpdateEvent::RestartScheduled(text)) => {
+                    restart_text = Some(text);
+                }
+                None => break,
+            },
+            result = &mut task => {
+                final_text = result.ok().flatten();
+                break;
+            }
+        }
+    }
+    // Drain events emitted just before the handler returned
+    // (RestartScheduled is sent right before schedule_restart).
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            system::UpdateEvent::Progress(text) => {
+                if text != last {
+                    edit(msg, &text).await;
+                    last = text;
+                }
+            }
+            system::UpdateEvent::RestartScheduled(text) => {
+                restart_text = Some(text);
+            }
+        }
+    }
+    if let Some(text) = final_text {
+        if text != last {
+            edit(msg, &text).await;
+            last = text;
+        }
+    }
+    if let Some(checklist) = restart_text {
+        // Persist BEFORE the scheduled exit(42) fires (3 s grace):
+        // after reboot this same message shows the restart result.
+        write_update_restart_context(
+            msg.peer_id().bot_api_dialog_id().unwrap_or(0),
+            msg.id(),
+            &checklist,
+        );
+        let _ = last;
+    }
 }
 fn unix_now_f64() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -4784,7 +4882,36 @@ async fn async_main() -> R<()> {
                     } else { 0.0 };
                     let load_errs: Vec<String> = st.py.as_ref()
                         .map(|py| py.load_errors()).unwrap_or_default();
-                    let text = if load_errs.is_empty() {
+                    // .update restart: the same message keeps its
+                    // update checklist and ends with "Restart
+                    // successful! Current version: ..." -- never
+                    // overwritten by the generic fully-loaded text.
+                    let update_checklist =
+                        if parts.get(3) == Some(&"update") {
+                            let saved = std::fs::read_to_string(
+                                ".rcub-update-restart.html")
+                                .unwrap_or_default();
+                            let _ = std::fs::remove_file(
+                                ".rcub-update-restart.html");
+                            Some(system::update_restart_success_text(
+                                &saved, &lang))
+                        } else {
+                            let _ = std::fs::remove_file(
+                                ".rcub-update-restart.html");
+                            None
+                        };
+                    let text = if let Some(checklist) = update_checklist {
+                        if load_errs.is_empty() {
+                            checklist
+                        } else {
+                            let items = load_errs.iter()
+                                .map(|e| format!("{} <code>{}</code>",
+                                    tg("5280654855843646320", "🟢"),
+                                    esc(e.split(": ").next().unwrap_or(e))))
+                                .collect::<Vec<_>>().join("\n");
+                            format!("{checklist}\n<blockquote expandable>{items}</blockquote>")
+                        }
+                    } else if load_errs.is_empty() {
                         if lang == "ru" {
                             format!("{} Твой <b>RCUB</b> полностью загружен!\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules:</b><code> {mod_s} </code>s.</blockquote>",
                                 tg("5350488794988587368", "🎶"))

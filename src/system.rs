@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.12";
+pub const VERSION: &str = "2.4.13";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -111,6 +111,15 @@ pub fn tg_emoji(id: &str, fallback: &str) -> String {
 }
 fn tg(id: &str, fallback: &str) -> String {
     tg_emoji(id, fallback)
+}
+
+/// Premium emoji in href form, the form that actually renders as
+/// premium in a plain userbot edit (exteraGram) and degrades to the
+/// plain fallback without Premium -- same mechanism as loader::tg
+/// and main::tg. Plain <tg-emoji> tags are dropped by the grammers
+/// HTML parser, leaving only the fallback glyph.
+pub fn tg_href(id: &str, fallback: &str) -> String {
+    format!("<a href=\"tg://emoji?id={id}\">{fallback}</a>")
 }
 
 fn ru(lang: &str) -> bool {
@@ -6088,7 +6097,7 @@ pub fn evaluator_full(lang_key: &str, args: &str, lang: &str) -> EvalOutcome {
     let (result_text, result_header) = if let Some(error) = &error {
         (
             format!("{} <code>{}</code>",
-                tg("5388785832956016892", "❌"), esc(error)),
+                tg_href("5388785832956016892", "❌"), esc(error)),
             eval_str(lang, "result_header_error"),
         )
     } else if !output.is_empty() {
@@ -6391,7 +6400,7 @@ pub fn tr_with_reply(
     let words: Vec<&str> = args.split_whitespace().collect();
     let two_letters = |w: &str| w.chars().count() == 2 && w.chars().all(|c| c.is_alphabetic());
     let error = |text: &str| {
-        format!("{} <b>{}</b>", tg("5388785832956016892", "❌"), esc(text))
+        format!("{} <b>{}</b>", tg_href("5388785832956016892", "❌"), esc(text))
     };
     let text: String = if let Some(quote) = quote.filter(|q| !q.is_empty()) {
         if words.first().map(|w| two_letters(w)).unwrap_or(false) {
@@ -6878,7 +6887,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
         ) {
             return format!(
                 "{} {}",
-                tg("5388785832956016892", "❌"),
+                tg_href("5388785832956016892", "❌"),
                 tr2(lang,
                     "Неизвестный аргумент. Доступно: config, db, modules, in <время>, cleanup",
                     "Unknown argument. Available: config, db, modules, in <time>, cleanup")
@@ -6931,7 +6940,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
         let Some(delay) = tokens.get(pos + 1).and_then(|t| parse_delay(t)) else {
             return format!(
                 "{} {}",
-                tg("5388785832956016892", "❌"),
+                tg_href("5388785832956016892", "❌"),
                 tr2(lang, "Неверный формат времени. Пример: 30m, 2h, 90s",
                     "Invalid time format. Example: 30m, 2h, 90s")
             );
@@ -6968,7 +6977,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
         Err(e) if e == "nothing to back up" => {
             return format!(
                 "{} <i><b>{}</b></i>\n{}",
-                tg("5388785832956016892", "❌"),
+                tg_href("5388785832956016892", "❌"),
                 tr2(lang, "Ошибка создания бэкапа", "Backup creation failed"),
                 usage(prefix, "backup", " [config|db|modules] [in <time>] [cleanup] [cloud] [password <pw>]")
             );
@@ -6976,7 +6985,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
         Err(e) => {
             return format!(
                 "{} <i><b>{}</b></i>\n<code>{}</code>",
-                tg("5388785832956016892", "❌"),
+                tg_href("5388785832956016892", "❌"),
                 tr2(lang, "Ошибка создания бэкапа", "Backup creation failed"),
                 esc(&e)
             )
@@ -7020,7 +7029,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
         if provider.is_empty() || provider == "none" || token.is_empty() {
             notes += &format!(
                 "\n{} Cloud provider not configured",
-                tg("5388785832956016892", "❌")
+                tg_href("5388785832956016892", "❌")
             );
         } else {
             match upload_to_cloud(&archive, &provider, &token) {
@@ -7032,7 +7041,7 @@ fn backup_cmd(args: &str, prefix: &str, lang: &str) -> String {
                 ),
                 Err(e) => notes += &format!(
                     "\n{} {}",
-                    tg("5388785832956016892", "❌"),
+                    tg_href("5388785832956016892", "❌"),
                     esc(&trunc(&e, 300))
                 ),
             }
@@ -7106,7 +7115,7 @@ fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
     let Some(archive) = archive else {
         return format!(
             "{} <u>{}</u>\n{}",
-            tg("5388785832956016892", "❌"),
+            tg_href("5388785832956016892", "❌"),
             tr2(lang, "Ответьте на сообщение с бэкапом", "Reply to a backup message"),
             usage(prefix, "restore", " list|<file> [--apply]")
         );
@@ -7140,7 +7149,7 @@ fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
             Err(_e) => {
                 return format!(
                     "{} {}",
-                    tg("5388785832956016892", "❌"),
+                    tg_href("5388785832956016892", "❌"),
                     tr2(lang, "Неверный пароль или архив повреждён",
                         "Wrong password or the archive is corrupted")
                 )
@@ -7168,7 +7177,7 @@ fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
             let _ = std::fs::remove_file(&decrypted);
             return format!(
                 "<blockquote>{} SHA256 {}</blockquote>",
-                tg("5388785832956016892", "❌"),
+                tg_href("5388785832956016892", "❌"),
                 tr2(lang, "не совпадает - файл повреждён!", "mismatch - file is corrupted!")
             );
         }
@@ -7184,7 +7193,7 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
     if verify_sidecar(archive) == Some(false) {
         return format!(
             "<blockquote>{} SHA256 {}</blockquote>",
-            tg("5388785832956016892", "❌"),
+            tg_href("5388785832956016892", "❌"),
             tr2(lang, "не совпадает - файл повреждён!", "mismatch - file is corrupted!")
         );
     }
@@ -7366,6 +7375,236 @@ fn replace_current_exe(new_binary: &Path) -> Result<(), String> {
     std::fs::rename(&staged, &exe).map_err(|e| e.to_string())
 }
 
+/// One update-process event for the client layer (main.rs), which
+/// edits the SAME .update message at every real stage instead of
+/// only showing the final text after the blocking handler returns.
+pub enum UpdateEvent {
+    /// Full checklist text for the current stage.
+    Progress(String),
+    /// Update installed, restart scheduled: carries the final
+    /// checklist text so main.rs can persist it as restart context
+    /// and, after the reboot, edit that same message to
+    /// "Restart successful! Current version: ...".
+    RestartScheduled(String),
+}
+
+thread_local! {
+    static UPDATE_PROGRESS: std::cell::RefCell<
+        Option<std::sync::Arc<dyn Fn(UpdateEvent) + Send + Sync>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Install (or clear) the progress sink for the current thread.
+/// main.rs sets it inside spawn_blocking around handle_system.
+pub fn set_update_progress(
+    cb: Option<std::sync::Arc<dyn Fn(UpdateEvent) + Send + Sync>>,
+) {
+    UPDATE_PROGRESS.with(|slot| *slot.borrow_mut() = cb);
+}
+
+fn emit_update_event(event: UpdateEvent) {
+    UPDATE_PROGRESS.with(|slot| {
+        if let Some(cb) = slot.borrow().as_ref() {
+            cb(event);
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StepState {
+    Pending,
+    Active,
+    Done,
+    Failed,
+    Skipped,
+}
+
+/// Visible update checklist rendered into the one .update message:
+/// masked repo link in the header, href premium emoji everywhere
+/// (existing IDs only), one line per real stage. Pending steps are
+/// hidden once a footer (success/error/already-latest) is set, so a
+/// finished message never shows stages that will not run.
+struct UpdateFlow {
+    lang: String,
+    tag: Option<String>,
+    steps: Vec<(&'static str, StepState)>,
+    footer: Option<String>,
+}
+
+fn update_step_label(key: &str, lang: &str) -> (&'static str, &'static str, &'static str) {
+    // (premium emoji id, fallback, label) -- ids are the ones the
+    // codebase/langpacks already use for these glyphs.
+    match key {
+        "check" => ("5429571366384842791", "🔎",
+            tr2(lang, "Проверка релиза", "Checking for updates")),
+        "fetch" => ("5429571366384842791", "🔎",
+            tr2(lang, "Получение коммита", "Fetching commit")),
+        "download" => ("5469785308386041323", "⬇️",
+            tr2(lang, "Скачивание обновления", "Downloading update")),
+        "verify" => ("5447644880824181073", "🔐",
+            tr2(lang, "Проверка SHA256", "Verifying SHA256")),
+        "signature" => ("5253671358734281000", "🛡",
+            tr2(lang, "Проверка подписи коммита", "Verifying commit signature")),
+        "unpack" => ("5399898266265475100", "📦",
+            tr2(lang, "Распаковка архива", "Unpacking archive")),
+        "merge" => ("5332654441508119011", "📝",
+            tr2(lang, "Применение коммита", "Merging commit")),
+        "build" => ("5332654441508119011", "⚙️",
+            tr2(lang, "Сборка бинарника", "Building binary")),
+        "install" => ("5332654441508119011", "⚙️",
+            tr2(lang, "Установка обновления", "Installing update")),
+        _ => ("5332600281970517875", "🔄",
+            tr2(lang, "Перезапуск", "Restarting")),
+    }
+}
+
+impl UpdateFlow {
+    fn new(lang: &str, steps: &[&'static str]) -> Self {
+        UpdateFlow {
+            lang: lang.to_string(),
+            tag: None,
+            steps: steps.iter().map(|k| (*k, StepState::Pending)).collect(),
+            footer: None,
+        }
+    }
+
+    fn render(&self) -> String {
+        let name = match &self.tag {
+            Some(tag) => format!("RCUB {}", esc(tag)),
+            None => "RCUB".to_string(),
+        };
+        // Masked link: the version/name is the link text, the raw
+        // github.com/... URL never shows.
+        let mut out = format!(
+            "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">{name}</a></b>\n<blockquote>",
+            tg_href("5253464392850221514", "🔃")
+        );
+        let mut lines: Vec<String> = Vec::new();
+        for (key, state) in &self.steps {
+            if *state == StepState::Skipped
+                || (*state == StepState::Pending && self.footer.is_some())
+            {
+                continue;
+            }
+            let (id, fallback, label) = update_step_label(key, &self.lang);
+            let icon = match state {
+                StepState::Done => tg_href("5118861066981344121", "✅"),
+                StepState::Active => tg_href("5426958067763804056", "⏳"),
+                StepState::Failed => tg_href("5388785832956016892", "❌"),
+                _ => tg_href("5413720894091851002", "🔘"),
+            };
+            let text = if matches!(state, StepState::Active | StepState::Failed) {
+                format!("<b>{label}{}</b>",
+                    if *state == StepState::Active { "…" } else { "" })
+            } else {
+                label.to_string()
+            };
+            lines.push(format!("{icon} {} {text}", tg_href(id, fallback)));
+        }
+        out.push_str(&lines.join("\n"));
+        out.push_str("</blockquote>");
+        if let Some(footer) = &self.footer {
+            out.push('\n');
+            out.push_str(footer);
+        }
+        out
+    }
+
+    fn set(&mut self, key: &str, state: StepState) {
+        for (k, st) in &mut self.steps {
+            if *k == key {
+                *st = state;
+            }
+        }
+        emit_update_event(UpdateEvent::Progress(self.render()));
+    }
+
+    fn active(&mut self, key: &str) {
+        self.set(key, StepState::Active);
+    }
+
+    fn done(&mut self, key: &str) {
+        self.set(key, StepState::Done);
+    }
+
+    fn skipped(&mut self, key: &str) {
+        self.set(key, StepState::Skipped);
+    }
+
+    /// Terminal failure at `key`: checklist + error footer.
+    fn fail(&mut self, key: &str, footer: String) -> String {
+        for (k, st) in &mut self.steps {
+            if *k == key {
+                *st = StepState::Failed;
+            }
+        }
+        self.footer = Some(footer);
+        let text = self.render();
+        emit_update_event(UpdateEvent::Progress(text.clone()));
+        text
+    }
+
+    /// Terminal state without a failed step (already latest etc.).
+    fn finish(&mut self, footer: String) -> String {
+        self.footer = Some(footer);
+        let text = self.render();
+        emit_update_event(UpdateEvent::Progress(text.clone()));
+        text
+    }
+
+    /// Installed: restart step stays Active, footer keeps the
+    /// classic success + "Restarting in 2 seconds..." lines, and
+    /// the client layer gets the text to persist as restart
+    /// context before the process exits.
+    fn restart_scheduled(&mut self, footer: String) -> String {
+        for (k, st) in &mut self.steps {
+            if *k == "restart" {
+                *st = StepState::Active;
+            }
+        }
+        self.footer = Some(footer);
+        let text = self.render();
+        emit_update_event(UpdateEvent::Progress(text.clone()));
+        emit_update_event(UpdateEvent::RestartScheduled(text.clone()));
+        text
+    }
+}
+
+/// Post-restart form of the saved .update checklist: same process
+/// lines, restart step done, and the final line exactly
+/// "Restart successful! Current version: vX.Y.Z" (localized like
+/// the rest of the update texts).
+pub fn update_restart_success_text(saved: &str, lang: &str) -> String {
+    let line = format!(
+        "{} <b>{}: v{VERSION}</b>",
+        tg_href("5118861066981344121", "✅"),
+        tr2(lang,
+            "Перезапуск успешен! Текущая версия",
+            "Restart successful! Current version")
+    );
+    let saved = saved.trim();
+    if saved.is_empty() {
+        return format!(
+            "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a></b>\n{line}",
+            tg_href("5253464392850221514", "🔃")
+        );
+    }
+    let mut text = saved
+        .replace(
+            &tg_href("5426958067763804056", "⏳"),
+            &tg_href("5118861066981344121", "✅"),
+        )
+        .replace(
+            tr2(lang, "Перезагрузка через 2 секунды...", "Restarting in 2 seconds..."),
+            &line,
+        );
+    if !text.contains(&line) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    text
+}
+
 /// Progress edit texts for update (client layer edits in sequence:
 /// ❄️ -> git pull success -> update success -> restart).
 pub fn update_progress_text(stage: &str, lang: &str) -> String {
@@ -7373,12 +7612,12 @@ pub fn update_progress_text(stage: &str, lang: &str) -> String {
         "fetch" => "❄️".to_string(),
         "pull" => format!(
             "{} <b>{}</b>",
-            tg("5332654441508119011", "📝"),
+            tg_href("5332654441508119011", "📝"),
             tr2(lang, "Git pull успешен!", "Git pull successful!")
         ),
         _ => format!(
             "{} <b>{}</b> ʕ•ᴥ•ʔ\n\n{}",
-            tg("5332654441508119011", "⚗️"),
+            tg_href("5332654441508119011", "⚗️"),
             tr2(lang, "Обновление успешно!", "Update successful!"),
             tr2(lang, "Перезагрузка через 2 секунды...", "Restarting in 2 seconds...")
         ),
@@ -7388,13 +7627,15 @@ pub fn update_progress_text(stage: &str, lang: &str) -> String {
 fn update_error_text(err: &str, lang: &str) -> String {
     format!(
         "{} <b>{}:</b> <code>{}</code>",
-        tg("5388785832956016892", "❌"),
+        tg_href("5388785832956016892", "❌"),
         tr2(lang, "Ошибка", "Error"),
         esc(&trunc(err, 500))
     )
 }
 
 fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
+    let mut flow = UpdateFlow::new(
+        lang, &["fetch", "signature", "merge", "build", "restart"]);
     let branch = if branch.is_empty() {
         git(&["rev-parse", "--abbrev-ref", "HEAD"], Duration::from_secs(5))
             .ok()
@@ -7411,35 +7652,40 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
     {
-        return update_error_text(&format!("invalid branch: {branch}"), lang);
+        return flow.fail("fetch",
+            update_error_text(&format!("invalid branch: {branch}"), lang));
     }
     // P0: a non-zero fetch exit must not fall through to a stale
     // FETCH_HEAD merge with a success report.
+    flow.active("fetch");
     match git(&["fetch", "origin", &branch], Duration::from_secs(60)) {
         Ok((0, _)) => {}
         Ok((status, out)) => {
-            return update_error_text(
+            return flow.fail("fetch", update_error_text(
                 &format!("git fetch failed (code {status}): {}", trunc(out.trim(), 300)),
                 lang,
-            )
+            ))
         }
-        Err(e) => return update_error_text(&format!("git fetch: {e}"), lang),
+        Err(e) => return flow.fail("fetch",
+            update_error_text(&format!("git fetch: {e}"), lang)),
     }
+    flow.done("fetch");
     let target = match git(&["rev-parse", "FETCH_HEAD"], Duration::from_secs(5)) {
         Ok((0, out)) => out.trim().to_string(),
-        Ok((_, out)) => return update_error_text(out.trim(), lang),
-        Err(e) => return update_error_text(&e, lang),
+        Ok((_, out)) => return flow.fail("fetch", update_error_text(out.trim(), lang)),
+        Err(e) => return flow.fail("fetch", update_error_text(&e, lang)),
     };
     let head = git(&["rev-parse", "HEAD"], Duration::from_secs(5))
         .map(|(_, out)| out.trim().to_string())
         .unwrap_or_default();
     if head == target {
-        return format!(
+        return flow.finish(format!(
             "{} <b>{} {VERSION}</b>",
-            tg("5902002809573740949", "✅"),
+            tg_href("5902002809573740949", "✅"),
             tr2(lang, "Уже последняя версия", "Already the latest version")
-        );
+        ));
     }
+    flow.active("signature");
     // Signature check against the pinned mcub.pub keys (fail closed).
     let mut verified = false;
     let mut verify_note = String::new();
@@ -7478,9 +7724,9 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
         verify_note = "mcub.pub not found".into();
     }
     if !verified && !force {
-        return format!(
+        return flow.fail("signature", format!(
             "{} <b>{}</b>\n\n\n<b>{}:</b> <code>{}</code>\n<b>{}:</b> <code>{}</code>\n<code>{}</code>\n{} <code>update force</code>",
-            tg("5253864872780769235", "❗️"),
+            tg_href("5253864872780769235", "❗️"),
             tr2(lang, "Подпись коммита не совпадает, установка этого обновления может навредить хосту.",
                 "The commit signature does not match, installing this update may harm the host."),
             tr2(lang, "Коммит", "Commit"),
@@ -7489,20 +7735,24 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
             esc(&branch),
             esc(&verify_note),
             tr2(lang, "Продолжить принудительно:", "Continue anyway:")
-        );
+        ));
     }
+    flow.done("signature");
+    flow.active("merge");
     let merge_out = match git(&["merge", "--ff-only", &target], Duration::from_secs(60)) {
         Ok((0, out)) => out,
         Ok((status, out)) => {
-            return update_error_text(
+            return flow.fail("merge", update_error_text(
                 &format!("git merge failed (code {status}): {}", trunc(out.trim(), 300)),
                 lang,
-            )
+            ))
         }
-        Err(e) => return update_error_text(&e, lang),
+        Err(e) => return flow.fail("merge", update_error_text(&e, lang)),
     };
+    flow.done("merge");
     let mut notes = String::new();
     if Path::new("Cargo.toml").exists() {
+        flow.active("build");
         match run_capture("cargo", &["build", "--release"], Duration::from_secs(1800)) {
             Ok((0, _)) => {
                 let built = Path::new("target/release/rcub");
@@ -7514,31 +7764,39 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
                 }
             }
             Ok((status, out)) => {
-                return format!(
+                return flow.fail("build", format!(
                     "⚠️ {} <code>{}</code>, cargo build exit {status}\n<code>{}</code>",
                     tr2(lang, "Код обновлён до", "Code updated to"),
                     esc(&target[..12.min(target.len())]),
                     esc(&trunc(out.trim(), 800))
-                );
+                ));
             }
             Err(e) => notes += &format!("\n⚠️ cargo: <code>{}</code>", esc(&e)),
         }
     }
-    schedule_restart();
-    format!(
+    if Path::new("Cargo.toml").exists() {
+        flow.done("build");
+    } else {
+        flow.skipped("build");
+    }
+    let text = flow.restart_scheduled(format!(
         "{}\n\n<code>{}</code>{}\n{}",
         update_progress_text("pull", lang),
         esc(&trunc(merge_out.trim(), 200)),
         notes,
         update_progress_text("done", lang)
-    )
+    ));
+    schedule_restart();
+    text
 }
 
 fn apply_update_url(url: &str, expected_sha: &str, lang: &str) -> String {
-    apply_update_url_inner(url, expected_sha, lang, false)
+    let mut flow = UpdateFlow::new(
+        lang, &["download", "verify", "unpack", "install", "restart"]);
+    apply_update_url_inner(url, expected_sha, lang, false, &mut flow)
 }
 
-fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_release: bool) -> String {
+fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_release: bool, flow: &mut UpdateFlow) -> String {
     // Binary update replaces the executable: https to a public host
     // AND a pinned sha256 are both mandatory for a config-supplied URL
     // (audit_full/20 #1/#6). The pinned emilyyessheis/RCUB release is
@@ -7548,17 +7806,20 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_rele
         && (expected_sha.trim().len() != 64
             || !expected_sha.trim().bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return format!("❌ {}", tr2(lang,
+        return flow.fail("verify", format!("{} {}", tg_href("5388785832956016892", "❌"), tr2(lang,
             "Для update_url обязателен update_sha256 (64 hex) — обновление отменено",
-            "update_url requires update_sha256 (64 hex) — update aborted"));
+            "update_url requires update_sha256 (64 hex) — update aborted")));
     }
     if let Err(e) = crate::fetch::validate_url(url, false) {
-        return format!("❌ <code>{}</code>", esc(&e));
+        return flow.fail("download",
+            format!("{} <code>{}</code>", tg_href("5388785832956016892", "❌"), esc(&e)));
     }
     let dir = PathBuf::from(format!(".rcub-update-{}", std::process::id()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        return format!("❌ <code>{}</code>", esc(&e.to_string()));
+        return flow.fail("download",
+            format!("{} <code>{}</code>", tg_href("5388785832956016892", "❌"), esc(&e.to_string())));
     }
+    flow.active("download");
     let download = dir.join("download");
     let result = crate::fetch::fetch_to_file(
         url,
@@ -7573,38 +7834,49 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_rele
         Ok((0, _)) => {}
         Ok((status, out)) => {
             cleanup(&dir);
-            return format!("❌ curl exit {status}\n<code>{}</code>", esc(&trunc(out.trim(), 300)));
+            return flow.fail("download", format!(
+                "{} curl exit {status}\n<code>{}</code>",
+                tg_href("5388785832956016892", "❌"), esc(&trunc(out.trim(), 300))));
         }
         Err(e) => {
             cleanup(&dir);
-            return format!("❌ <code>{}</code>", esc(&e));
+            return flow.fail("download",
+                format!("{} <code>{}</code>", tg_href("5388785832956016892", "❌"), esc(&e)));
         }
     }
+    flow.done("download");
     if !expected_sha.trim().is_empty() {
+        flow.active("verify");
         let actual = sha256_file(&download).unwrap_or_default();
         if !actual.eq_ignore_ascii_case(expected_sha.trim()) {
             cleanup(&dir);
-            return format!(
-                "❌ <b>SHA256 {}</b>\n<code>{}</code>",
+            return flow.fail("verify", format!(
+                "{} <b>SHA256 {}</b>\n<code>{}</code>", tg_href("5388785832956016892", "❌"),
                 tr2(lang, "не совпадает, обновление отменено", "mismatch, update aborted"),
                 esc(&actual)
-            );
+            ));
         }
+        flow.done("verify");
+    } else {
+        // Pinned release without an API digest: no SHA step ran.
+        flow.skipped("verify");
     }
     // tar.gz archive containing rcub, or a bare binary.
     let mut binary = download.clone();
     if url.contains(".tar.gz") || url.ends_with(".tgz") {
+        flow.active("unpack");
         let listing = run_capture("tar", &["-tzf", download.to_str().unwrap_or("")], Duration::from_secs(30));
         match listing {
             Ok((0, out)) => {
                 if out.lines().any(|e| e.trim().starts_with('/') || e.split('/').any(|p| p == "..")) {
                     cleanup(&dir);
-                    return format!("❌ {}", tr2(lang, "Опасный путь в архиве обновления", "Unsafe path in update archive"));
+                    return flow.fail("unpack", format!("{} {}", tg_href("5388785832956016892", "❌"), tr2(lang, "Опасный путь в архиве обновления", "Unsafe path in update archive")));
                 }
             }
             _ => {
                 cleanup(&dir);
-                return "❌ tar: cannot list update archive".into();
+                return flow.fail("unpack",
+                    format!("{} tar: cannot list update archive", tg_href("5388785832956016892", "❌")));
             }
         }
         let _ = run_capture(
@@ -7633,18 +7905,29 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_rele
             Some(found) => binary = found,
             None => {
                 cleanup(&dir);
-                return "❌ rcub binary not found in update archive".into();
+                return flow.fail("unpack",
+                    format!("{} rcub binary not found in update archive", tg_href("5388785832956016892", "❌")));
             }
         }
     }
+    if url.contains(".tar.gz") || url.ends_with(".tgz") {
+        flow.done("unpack");
+    } else {
+        flow.skipped("unpack");
+    }
+    flow.active("install");
     let replaced = replace_current_exe(&binary);
     cleanup(&dir);
     match replaced {
         Ok(()) => {
+            flow.done("install");
+            let text = flow.restart_scheduled(
+                update_progress_text("done", lang));
             schedule_restart();
-            update_progress_text("done", lang)
+            text
         }
-        Err(e) => format!("❌ <code>{}</code>", esc(&e)),
+        Err(e) => flow.fail("install",
+            format!("{} <code>{}</code>", tg_href("5388785832956016892", "❌"), esc(&e))),
     }
 }
 
@@ -7723,47 +8006,46 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 }
 
 fn apply_update_release(force: bool, lang: &str) -> String {
+    let mut flow = UpdateFlow::new(lang,
+        &["check", "download", "verify", "unpack", "install", "restart"]);
+    flow.active("check");
     let release = match fetch_latest_release() {
         Ok(r) => r,
         Err(e) => {
-            return format!(
-                "❌ {}: <code>{}</code>",
+            return flow.fail("check", format!(
+                "{} {}: <code>{}</code>", tg_href("5388785832956016892", "❌"),
                 tr2(lang, "Не удалось проверить релизы RCUB", "Could not check RCUB releases"),
                 esc(&trunc(&e, 300))
-            )
+            ))
         }
     };
+    flow.tag = Some(release.tag.clone());
+    flow.done("check");
     let newer = version_tuple(&release.tag) > version_tuple(VERSION);
     if !newer && !force {
-        return format!(
+        return flow.finish(format!(
             "{} <b>{} {VERSION}</b>\n{}: <code>{}</code>",
-            tg("5902002809573740949", "✅"),
+            tg_href("5902002809573740949", "✅"),
             tr2(lang, "Уже последняя версия", "Already the latest version"),
             tr2(lang, "последний релиз", "latest release"),
             esc(&release.tag)
-        );
+        ));
     }
     if !cfg!(target_arch = "aarch64") && !force {
-        return format!(
-            "❌ {}",
+        return flow.fail("download", format!(
+            "{} {}", tg_href("5388785832956016892", "❌"),
             tr2(lang,
                 "Готовый релиз собран под arm64; на этой архитектуре обновитесь из исходников или update force",
                 "The prebuilt release is arm64; on this architecture update from source or use update force")
-        );
+        ));
     }
-    let result = apply_update_url_inner(&release.asset_url, &release.digest, lang, true);
-    format!(
-        "⬆️ <b>RCUB {}</b> · <a href=\"{}\">github.com/{}</a>\n{}",
-        esc(&release.tag),
-        esc(&release.html_url),
-        UPDATE_REPO,
-        result
-    )
+    apply_update_url_inner(&release.asset_url, &release.digest, lang, true, &mut flow)
 }
 
 fn check_update_release(lang: &str) -> String {
     let mut lines = vec![format!(
-        "🔄 <b>RCUB</b> v{VERSION} · author: @buthot · <a href=\"https://github.com/{UPDATE_REPO}\">github.com/{UPDATE_REPO}</a>"
+        "{} <b><a href=\"https://github.com/{UPDATE_REPO}\">RCUB v{VERSION}</a></b> · author: @buthot",
+        tg_href("5332600281970517875", "🔄")
     )];
     match fetch_latest_release() {
         Ok(release) => {
@@ -7773,12 +8055,12 @@ fn check_update_release(lang: &str) -> String {
                 esc(&release.tag)
             ));
             lines.push(if version_tuple(&release.tag) > version_tuple(VERSION) {
-                tr2(lang,
-                    "⬆️ Доступно обновление RCUB; применить: <code>update</code>.",
-                    "⬆️ An RCUB update is available; apply with <code>update</code>.")
-                .to_string()
+                format!("{} {}", tg_href("5253464392850221514", "🔃"), tr2(lang,
+                    "Доступно обновление RCUB; применить: <code>update</code>.",
+                    "An RCUB update is available; apply with <code>update</code>."))
             } else {
-                tr2(lang, "✅ Уже актуальная версия.", "✅ Already up to date.").to_string()
+                format!("{} {}", tg_href("5118861066981344121", "✅"), tr2(lang,
+                    "Уже актуальная версия.", "Already up to date."))
             });
         }
         Err(e) => lines.push(format!(
@@ -8284,7 +8566,7 @@ fn api_protection_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> Strin
                     else {
                         return format!(
                             "{} <b>{}</b>",
-                            tg("5388785832956016892", "❌"),
+                            tg_href("5388785832956016892", "❌"),
                             tr2(lang, "Неверный параметр или значение",
                                 "Invalid parameter or value")
                         );
@@ -8337,7 +8619,7 @@ fn api_protection_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> Strin
                     if !valid {
                         return format!(
                             "{} <b>{}</b>",
-                            tg("5388785832956016892", "❌"),
+                            tg_href("5388785832956016892", "❌"),
                             tr2(lang, "Неверный параметр или значение",
                                 "Invalid parameter or value")
                         );
@@ -9978,6 +10260,74 @@ mod tests {
         )
         .is_none());
     }
+    #[test]
+    fn update_flow_checklist_masked_href_and_restart_text() {
+        // Every real stage edits the same message; capture events.
+        let events = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&events);
+        set_update_progress(Some(std::sync::Arc::new(move |event| {
+            let text = match event {
+                UpdateEvent::Progress(t) => t,
+                UpdateEvent::RestartScheduled(t) => format!("RESTART:{t}"),
+            };
+            sink.lock().unwrap().push(text);
+        })));
+        let mut flow = UpdateFlow::new("en",
+            &["check", "download", "verify", "unpack", "install", "restart"]);
+        flow.active("check");
+        flow.tag = Some("v2.4.13".into());
+        flow.done("check");
+        flow.active("download");
+        flow.done("download");
+        flow.active("verify");
+        flow.done("verify");
+        flow.active("unpack");
+        flow.done("unpack");
+        flow.active("install");
+        flow.done("install");
+        let final_text = flow.restart_scheduled(
+            update_progress_text("done", "en"));
+        set_update_progress(None);
+        let events = events.lock().unwrap();
+        // One edit per stage transition, not only the final text.
+        assert!(events.len() >= 10, "{}", events.len());
+        assert!(events[0].contains("Checking for updates"), "{}", events[0]);
+        assert!(events.iter().any(|t| t.contains("Downloading update")));
+        assert!(events.iter().any(|t| t.contains("Verifying SHA256")));
+        assert!(events.iter().any(|t| t.contains("Unpacking archive")));
+        assert!(events.iter().any(|t| t.contains("Installing update")));
+        assert!(events.last().unwrap().starts_with("RESTART:"));
+        // Masked link: name/version is the link text, raw URL hidden.
+        assert!(final_text.contains(
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.13</a>"),
+            "{final_text}");
+        assert!(!final_text.contains(">github.com/"), "{final_text}");
+        assert!(!final_text.contains("github.com/emilyyessheis/RCUB<"),
+            "{final_text}");
+        // href premium emoji, never a bare <tg-emoji> tag.
+        assert!(final_text.contains("<a href=\"tg://emoji?id="),
+            "{final_text}");
+        assert!(!final_text.contains("<tg-emoji"), "{final_text}");
+        // Classic final lines preserved.
+        assert!(final_text.contains("Update successful!"), "{final_text}");
+        assert!(final_text.contains("Restarting in 2 seconds..."),
+            "{final_text}");
+        // After reboot the same checklist ends with her exact line.
+        let after = update_restart_success_text(&final_text, "en");
+        assert!(after.contains("Checking for updates"), "{after}");
+        assert!(after.contains(
+            "Restart successful! Current version: v2.4.13"), "{after}");
+        assert!(!after.contains("Restarting in 2 seconds"), "{after}");
+        assert!(!after.contains("fully loaded"), "{after}");
+        // Empty saved checklist still yields the success line.
+        let bare = update_restart_success_text("", "en");
+        assert!(bare.contains(
+            "Restart successful! Current version: v2.4.13"), "{bare}");
+        assert!(bare.contains(
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.13</a>"),
+            "{bare}");
+    }
+
     #[test]
     fn terminal_designs() {
         let cfg = term_cfg();

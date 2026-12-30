@@ -651,3 +651,19 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   Proven on real UsernameColor + pixelazer_compat_full_surface
   (all submodules, watcher, inline handler, config facade).
 - Version 2.4.10. Tests: 155/155.
+
+## Round 2026-12-30: .update process in one message (2.4.13)
+- `.update` edits the SAME message through every real stage
+  (checking release -> downloading -> verifying SHA256 -> unpacking
+  -> installing -> restarting) as a visible checklist; the blocking
+  handler emits progress events, main.rs applies the edits. The
+  git/url update paths emit their real stages too.
+- Header is a masked link (RCUB vX.Y.Z -> github.com/emilyyessheis/RCUB,
+  no raw URL text); premium emoji are href form
+  (`tg://emoji?id=`, existing IDs only), degrading to plain without
+  Premium. `.checkupdate` masked/href too.
+- After the restart the same message keeps the checklist and ends
+  with "Restart successful! Current version: v2.4.13" (restart.tmp
+  `update` marker + saved checklist), never the generic
+  fully-loaded text. Plain `.restart` unchanged.
+- Version 2.4.13. Tests: 157/157. Device test pending.
