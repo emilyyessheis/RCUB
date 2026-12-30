@@ -1,6 +1,7 @@
 // author: @buthot
 // RCUB - MCUB-fork (testing 2.4.8) rewritten in Rust from scratch.
 // Design, command names, config format and texts follow the original.
+#![recursion_limit = "256"]
 mod fetch;
 mod inline;
 mod loader;
@@ -26,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.16";
+const VERSION: &str = "2.4.17";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2203,15 +2204,17 @@ fn module_loaded_text(
     let description = inline::patch_module_rich_html(
         &esc(&meta.description_for(lang)), true);
     let author = inline::patch_module_rich_html(&esc(&meta.author), true);
-    let mut text = loader::loader_str(lang, "module_loaded", &[
-        ("module_name", &esc(&display)),
-        ("version", &esc(&meta.version)),
-        ("emoji", loader::random_kaomoji()),
-        ("description", &description),
-        ("commands_list", &commands_list),
-        ("author", &author),
-        ("source_link", source_link),
-    ]);
+    let mut text = loader::strip_empty_meta(
+        &loader::loader_str(lang, "module_loaded", &[
+            ("module_name", &esc(&display)),
+            ("version", &esc(&meta.version)),
+            ("emoji", loader::random_kaomoji()),
+            ("description", &description),
+            ("commands_list", &commands_list),
+            ("author", &author),
+            ("source_link", source_link),
+        ]),
+        &meta.version, &meta.author);
     // module_type / module_config blocks (man.py texts via langpack).
     let framework = loader::detect_framework(source);
     let type_text = if framework != "mcub" {
@@ -2384,8 +2387,12 @@ async fn install_module_source(
     }
     log.add_key("log_getting_metadata", &[]);
     let meta = loader::module_metadata(&source);
-    log.add_key("log_author", &[("author", &meta.author)]);
-    log.add_key("log_version", &[("version", &meta.version)]);
+    if meta.author != "unknown" {
+        log.add_key("log_author", &[("author", &meta.author)]);
+    }
+    if meta.version != "?.?.?" {
+        log.add_key("log_version", &[("version", &meta.version)]);
+    }
     log.add_key("log_description",
                 &[("description", &meta.description_for(lang))]);
     // Canonical name (# name: / class name) wins over file name.
@@ -5542,10 +5549,589 @@ fn photo_json(raw: &grammers_tl_types::types::MessageMediaPhoto) -> Json {
             obj.insert("height".into(), biggest.and_then(|s| s.get("h").cloned()).unwrap_or(Json::Null));
             obj.insert("size".into(), biggest.and_then(|s| s.get("size").cloned()).unwrap_or(Json::Null));
             obj.insert("sizes".into(), Json::Array(sizes.clone()));
+            obj.insert("video_sizes".into(), match &photo.video_sizes {
+                Some(list) => Json::Array(list.iter().map(|v| match v {
+                    grammers_tl_types::enums::VideoSize::Size(t) => json!({
+                        "type": t.r#type, "w": t.w, "h": t.h,
+                        "size": t.size,
+                        "video_start_ts": t.video_start_ts,
+                    }),
+                    grammers_tl_types::enums::VideoSize::EmojiMarkup(t) =>
+                        json!({"type": "emoji_markup",
+                               "emoji_id": t.emoji_id}),
+                    grammers_tl_types::enums::VideoSize::StickerMarkup(_) =>
+                        json!({"type": "sticker_markup"}),
+                }).collect()),
+                None => Json::Null,
+            });
             obj.insert("thumbs".into(), Json::Array(sizes));
         }
     }
     out
+}
+
+
+fn raw_chat_json(chat: &grammers_tl_types::enums::Chat) -> Json {
+    use grammers_tl_types::enums::Chat as C;
+    match chat {
+        C::Channel(t) => json!({"__type__": "Channel", "id": t.id,
+            "title": t.title, "username": t.username,
+            "broadcast": t.broadcast, "megagroup": t.megagroup,
+            "access_hash": t.access_hash}),
+        C::Chat(t) => json!({"__type__": "Chat", "id": t.id,
+            "title": t.title}),
+        C::Empty(t) => json!({"__type__": "ChatEmpty", "id": t.id}),
+        C::Forbidden(t) => json!({"__type__": "ChatForbidden",
+            "id": t.id, "title": t.title}),
+        C::ChannelForbidden(t) => json!({
+            "__type__": "ChannelForbidden", "id": t.id,
+            "title": t.title, "access_hash": t.access_hash}),
+        _ => json!({"__type__": "Chat"}),
+    }
+}
+
+fn raw_photo_json(photo: &grammers_tl_types::enums::Photo) -> Json {
+    match photo {
+        grammers_tl_types::enums::Photo::Photo(_) => {
+            let wrapper = grammers_tl_types::types::MessageMediaPhoto {
+                spoiler: false,
+                live_photo: false,
+                photo: Some(photo.clone()),
+                video: None,
+                ttl_seconds: None,
+            };
+            photo_json(&wrapper)
+        }
+        grammers_tl_types::enums::Photo::Empty(t) => json!({
+            "kind": "photo", "id": t.id, "sizes": [],
+        }),
+    }
+}
+
+fn raw_document_enum_json(
+    doc: &grammers_tl_types::enums::Document,
+) -> Json {
+    match doc {
+        grammers_tl_types::enums::Document::Document(_) => {
+            let wrapper =
+                grammers_tl_types::types::MessageMediaDocument {
+                    nopremium: false,
+                    spoiler: false,
+                    video: false,
+                    round: false,
+                    voice: false,
+                    document: Some(doc.clone()),
+                    alt_documents: None,
+                    video_cover: None,
+                    video_timestamp: None,
+                    ttl_seconds: None,
+                };
+            document_json(&wrapper, document_kind(&wrapper))
+        }
+        grammers_tl_types::enums::Document::Empty(t) => json!({
+            "kind": "document", "id": t.id,
+        }),
+    }
+}
+
+fn story_item_json(item: &grammers_tl_types::enums::StoryItem) -> Json {
+    use grammers_tl_types::enums::StoryItem as S;
+    match item {
+        S::Item(t) => json!({
+            "__type__": "StoryItem",
+            "id": t.id,
+            "date": t.date,
+            "expire_date": t.expire_date,
+            "caption": t.caption,
+            "pinned": t.pinned,
+            "public": t.public,
+            "close_friends": t.close_friends,
+            "noforwards": t.noforwards,
+            "edited": t.edited,
+            "out": t.out,
+            "media": raw_media_json(&t.media),
+            "music": t.music.as_ref().map(raw_document_enum_json),
+            "from_id": t.from_id.as_ref().map(peer_json),
+        }),
+        S::Skipped(t) => json!({
+            "__type__": "StoryItemSkipped",
+            "id": t.id,
+            "date": t.date,
+            "expire_date": t.expire_date,
+            "close_friends": t.close_friends,
+        }),
+        S::Deleted(t) => json!({
+            "__type__": "StoryItemDeleted",
+            "id": t.id,
+        }),
+    }
+}
+
+fn webpage_json(page: &grammers_tl_types::enums::WebPage) -> Json {
+    use grammers_tl_types::enums::WebPage as W;
+    match page {
+        W::Page(t) => json!({
+            "kind": "webpage",
+            "id": t.id,
+            "url": t.url,
+            "display_url": t.display_url,
+            "hash": t.hash,
+            "type": t.r#type,
+            "site_name": t.site_name,
+            "title": t.title,
+            "description": t.description,
+            "photo": t.photo.as_ref().map(raw_photo_json),
+            "document": t.document.as_ref()
+                .map(raw_document_enum_json),
+            "author": t.author,
+            "duration": t.duration,
+            "embed_url": t.embed_url,
+            "embed_type": t.embed_type,
+            "embed_width": t.embed_width,
+            "embed_height": t.embed_height,
+            "has_large_media": t.has_large_media,
+            "attributes": t.attributes.as_ref().map(|attrs| {
+                attrs.iter().map(|a| match a {
+                    grammers_tl_types::enums::WebPageAttribute::Story(st) =>
+                        json!({
+                            "__type__": "WebPageAttributeStory",
+                            "peer": peer_json(&st.peer),
+                            "id": st.id,
+                            "story": st.story.as_ref()
+                                .map(story_item_json),
+                        }),
+                    grammers_tl_types::enums::WebPageAttribute::Theme(th) =>
+                        json!({"__type__": "WebPageAttributeTheme",
+                               "documents": th.documents.as_deref()
+                                   .unwrap_or(&[]).iter()
+                                   .map(raw_document_enum_json)
+                                   .collect::<Vec<_>>()}),
+                    grammers_tl_types::enums::WebPageAttribute::StickerSet(ss) =>
+                        json!({"__type__": "WebPageAttributeStickerSet",
+                               "stickers": ss.stickers.iter()
+                                   .map(raw_document_enum_json)
+                                   .collect::<Vec<_>>()}),
+                    grammers_tl_types::enums::WebPageAttribute::UniqueStarGift(g) =>
+                        json!({"__type__": "WebPageAttributeUniqueStarGift",
+                               "gift": star_gift_json(&g.gift)}),
+                    _ => json!({"__type__": "WebPageAttribute"}),
+                }).collect::<Vec<_>>()
+            }),
+        }),
+        W::Empty(t) => json!({"kind": "webpage", "id": t.id}),
+        W::Pending(t) => json!({
+            "kind": "webpage", "id": t.id, "url": t.url,
+            "date": t.date,
+        }),
+        W::NotModified(_) => json!({"kind": "webpage"}),
+    }
+}
+
+
+fn star_gift_rarity_json(
+    rarity: &grammers_tl_types::enums::StarGiftAttributeRarity,
+) -> Json {
+    use grammers_tl_types::enums::StarGiftAttributeRarity as R;
+    match rarity {
+        R::Rarity(t) => json!({
+            "__type__": "StarGiftAttributeRarity",
+            "permille": t.permille,
+        }),
+        R::Uncommon => json!({"__type__": "StarGiftAttributeRarityUncommon"}),
+        R::Rare => json!({"__type__": "StarGiftAttributeRarityRare"}),
+        R::Epic => json!({"__type__": "StarGiftAttributeRarityEpic"}),
+        R::Legendary => json!({"__type__": "StarGiftAttributeRarityLegendary"}),
+    }
+}
+
+fn text_with_entities_json(
+    value: &grammers_tl_types::enums::TextWithEntities,
+) -> Json {
+    let grammers_tl_types::enums::TextWithEntities::Entities(t) = value;
+    json!({
+        "__type__": "TextWithEntities",
+        "text": t.text,
+        "entities": t.entities.iter().map(entity_json)
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn star_gift_attribute_json(
+    attr: &grammers_tl_types::enums::StarGiftAttribute,
+) -> Json {
+    use grammers_tl_types::enums::StarGiftAttribute as A;
+    match attr {
+        A::Model(t) => json!({
+            "__type__": "StarGiftAttributeModel",
+            "name": t.name,
+            "document": raw_document_enum_json(&t.document),
+            "rarity": star_gift_rarity_json(&t.rarity),
+            "crafted": t.crafted,
+        }),
+        A::Pattern(t) => json!({
+            "__type__": "StarGiftAttributePattern",
+            "name": t.name,
+            "document": raw_document_enum_json(&t.document),
+            "rarity": star_gift_rarity_json(&t.rarity),
+        }),
+        A::Backdrop(t) => json!({
+            "__type__": "StarGiftAttributeBackdrop",
+            "name": t.name,
+            "backdrop_id": t.backdrop_id,
+            "center_color": t.center_color,
+            "edge_color": t.edge_color,
+            "pattern_color": t.pattern_color,
+            "text_color": t.text_color,
+            "rarity": star_gift_rarity_json(&t.rarity),
+        }),
+        A::OriginalDetails(t) => json!({
+            "__type__": "StarGiftAttributeOriginalDetails",
+            "sender_id": t.sender_id.as_ref().map(peer_json),
+            "recipient_id": peer_json(&t.recipient_id),
+            "date": t.date,
+            "message": t.message.as_ref().map(text_with_entities_json),
+        }),
+    }
+}
+
+fn star_gift_json(gift: &grammers_tl_types::enums::StarGift) -> Json {
+    use grammers_tl_types::enums::StarGift as G;
+    match gift {
+        G::Gift(t) => json!({
+            "__type__": "StarGift",
+            "id": t.id,
+            "sticker": raw_document_enum_json(&t.sticker),
+            "stars": t.stars,
+            "title": t.title,
+            "availability_remains": t.availability_remains,
+            "availability_total": t.availability_total,
+            "convert_stars": t.convert_stars,
+            "upgrade_stars": t.upgrade_stars,
+            "limited": t.limited,
+            "sold_out": t.sold_out,
+            "birthday": t.birthday,
+            "require_premium": t.require_premium,
+            "first_sale_date": t.first_sale_date,
+            "last_sale_date": t.last_sale_date,
+        }),
+        G::Unique(t) => json!({
+            "__type__": "StarGiftUnique",
+            "id": t.id,
+            "gift_id": t.gift_id,
+            "title": t.title,
+            "slug": t.slug,
+            "num": t.num,
+            "owner_id": t.owner_id.as_ref().map(peer_json),
+            "owner_name": t.owner_name,
+            "owner_address": t.owner_address,
+            "attributes": t.attributes.iter()
+                .map(star_gift_attribute_json).collect::<Vec<_>>(),
+            "availability_issued": t.availability_issued,
+            "availability_total": t.availability_total,
+            "value_amount": t.value_amount,
+            "value_currency": t.value_currency,
+            "value_usd_amount": t.value_usd_amount,
+            "theme_peer": t.theme_peer.as_ref().map(peer_json),
+            "burned": t.burned,
+            "crafted": t.crafted,
+        }),
+    }
+}
+
+fn saved_gift_json(
+    gift: &grammers_tl_types::enums::SavedStarGift,
+) -> Json {
+    let grammers_tl_types::enums::SavedStarGift::Gift(t) = gift;
+    json!({
+        "__type__": "SavedStarGift",
+        "name_hidden": t.name_hidden,
+        "unsaved": t.unsaved,
+        "refunded": t.refunded,
+        "can_upgrade": t.can_upgrade,
+        "pinned_to_top": t.pinned_to_top,
+        "from_id": t.from_id.as_ref().map(peer_json),
+        "date": t.date,
+        "gift": star_gift_json(&t.gift),
+        "message": t.message.as_ref().map(text_with_entities_json),
+        "msg_id": t.msg_id,
+        "saved_id": t.saved_id,
+        "convert_stars": t.convert_stars,
+        "upgrade_stars": t.upgrade_stars,
+        "transfer_stars": t.transfer_stars,
+        "gift_num": t.gift_num,
+    })
+}
+
+/// RichMessage as Telethon sees it: blocks with photo/document refs
+/// plus the photos/documents vectors.
+fn rich_message_json(
+    rich: &grammers_tl_types::enums::RichMessage,
+) -> Json {
+    let grammers_tl_types::enums::RichMessage::Message(t) = rich;
+    json!({
+        "__type__": "RichMessage",
+        "rtl": t.rtl,
+        "part": t.part,
+        "blocks": t.blocks.iter().map(page_block_json)
+            .collect::<Vec<_>>(),
+        "photos": t.photos.iter().map(raw_photo_json)
+            .collect::<Vec<_>>(),
+        "documents": t.documents.iter()
+            .map(raw_document_enum_json).collect::<Vec<_>>(),
+    })
+}
+
+fn page_block_json(block: &grammers_tl_types::enums::PageBlock) -> Json {
+    use grammers_tl_types::enums::PageBlock as B;
+    match block {
+        B::Photo(t) => json!({
+            "__type__": "PageBlockPhoto", "photo_id": t.photo_id,
+            "caption": page_caption_json(&t.caption),
+            "url": t.url, "webpage_id": t.webpage_id,
+        }),
+        B::Video(t) => json!({
+            "__type__": "PageBlockVideo", "video_id": t.video_id,
+            "caption": page_caption_json(&t.caption),
+            "autoplay": t.autoplay, "loop": t.r#loop,
+        }),
+        B::Audio(t) => json!({
+            "__type__": "PageBlockAudio", "audio_id": t.audio_id,
+            "caption": page_caption_json(&t.caption),
+        }),
+        B::Cover(t) => json!({
+            "__type__": "PageBlockCover",
+            "cover": page_block_json(&t.cover),
+        }),
+        B::Slideshow(t) => json!({
+            "__type__": "PageBlockSlideshow",
+            "items": t.items.iter().map(page_block_json)
+                .collect::<Vec<_>>(),
+            "caption": page_caption_json(&t.caption),
+        }),
+        B::Collage(t) => json!({
+            "__type__": "PageBlockCollage",
+            "items": t.items.iter().map(page_block_json)
+                .collect::<Vec<_>>(),
+            "caption": page_caption_json(&t.caption),
+        }),
+        B::Channel(t) => json!({
+            "__type__": "PageBlockChannel",
+            "channel": raw_chat_json(&t.channel),
+        }),
+        B::Embed(t) => json!({
+            "__type__": "PageBlockEmbed", "url": t.url,
+            "html": t.html, "poster_photo_id": t.poster_photo_id,
+            "caption": page_caption_json(&t.caption),
+        }),
+        B::EmbedPost(t) => json!({
+            "__type__": "PageBlockEmbedPost", "url": t.url,
+            "webpage_id": t.webpage_id,
+            "author_photo_id": t.author_photo_id,
+            "author": t.author, "date": t.date,
+            "blocks": t.blocks.iter().map(page_block_json)
+                .collect::<Vec<_>>(),
+            "caption": page_caption_json(&t.caption),
+        }),
+        B::Title(t) => json!({"__type__": "PageBlockTitle",
+            "text": rich_text_json(&t.text)}),
+        B::Subtitle(t) => json!({"__type__": "PageBlockSubtitle",
+            "text": rich_text_json(&t.text)}),
+        B::AuthorDate(t) => json!({"__type__": "PageBlockAuthorDate",
+            "author": rich_text_json(&t.author), "published_date": t.published_date, "date": t.published_date}),
+        B::Header(t) => json!({"__type__": "PageBlockHeader",
+            "text": rich_text_json(&t.text)}),
+        B::Subheader(t) => json!({"__type__": "PageBlockSubheader",
+            "text": rich_text_json(&t.text)}),
+        B::Paragraph(t) => json!({"__type__": "PageBlockParagraph",
+            "text": rich_text_json(&t.text)}),
+        B::Preformatted(t) => json!({
+            "__type__": "PageBlockPreformatted",
+            "text": rich_text_json(&t.text), "language": t.language}),
+        B::Footer(t) => json!({"__type__": "PageBlockFooter",
+            "text": rich_text_json(&t.text)}),
+        B::Divider => json!({"__type__": "PageBlockDivider"}),
+        B::Anchor(t) => json!({"__type__": "PageBlockAnchor",
+            "name": t.name}),
+        B::List(t) => json!({"__type__": "PageBlockList",
+            "items": t.items.iter().map(|item| match item {
+                grammers_tl_types::enums::PageListItem::Text(x) => json!({
+                    "__type__": "PageListItemText",
+                    "text": rich_text_json(&x.text)}),
+                grammers_tl_types::enums::PageListItem::Blocks(x) => json!({
+                    "__type__": "PageListItemBlocks",
+                    "blocks": x.blocks.iter().map(page_block_json)
+                        .collect::<Vec<_>>()}),
+            }).collect::<Vec<_>>()}),
+        B::Blockquote(t) => json!({
+            "__type__": "PageBlockBlockquote",
+            "text": rich_text_json(&t.text),
+            "caption": rich_text_json(&t.caption)}),
+        B::Pullquote(t) => json!({
+            "__type__": "PageBlockPullquote",
+            "text": rich_text_json(&t.text),
+            "caption": rich_text_json(&t.caption)}),
+        B::Table(t) => json!({"__type__": "PageBlockTable",
+            "title": rich_text_json(&t.title)}),
+        B::Details(t) => json!({"__type__": "PageBlockDetails",
+            "blocks": t.blocks.iter().map(page_block_json)
+                .collect::<Vec<_>>(),
+            "title": rich_text_json(&t.title), "open": t.open}),
+        B::RelatedArticles(t) => json!({
+            "__type__": "PageBlockRelatedArticles",
+            "title": rich_text_json(&t.title)}),
+        B::Map(t) => json!({"__type__": "PageBlockMap",
+            "zoom": t.zoom, "w": t.w, "h": t.h,
+            "caption": page_caption_json(&t.caption)}),
+        B::BlockquoteBlocks(t) => json!({
+            "__type__": "PageBlockBlockquoteBlocks",
+            "blocks": t.blocks.iter().map(page_block_json)
+                .collect::<Vec<_>>(),
+            "caption": rich_text_json(&t.caption)}),
+        B::Heading1(t) => json!({"__type__": "PageBlockHeading1",
+            "text": rich_text_json(&t.text)}),
+        B::Heading2(t) => json!({"__type__": "PageBlockHeading2",
+            "text": rich_text_json(&t.text)}),
+        B::Heading3(t) => json!({"__type__": "PageBlockHeading3",
+            "text": rich_text_json(&t.text)}),
+        B::Heading4(t) => json!({"__type__": "PageBlockHeading4",
+            "text": rich_text_json(&t.text)}),
+        B::Heading5(t) => json!({"__type__": "PageBlockHeading5",
+            "text": rich_text_json(&t.text)}),
+        B::Heading6(t) => json!({"__type__": "PageBlockHeading6",
+            "text": rich_text_json(&t.text)}),
+        B::Math(t) => json!({"__type__": "PageBlockMath",
+            "source": t.source}),
+        B::Thinking(t) => json!({"__type__": "PageBlockThinking",
+            "text": rich_text_json(&t.text)}),
+        B::Unsupported => json!({"__type__": "PageBlockUnsupported"}),
+        B::Kicker(t) => json!({"__type__": "PageBlockKicker",
+            "text": rich_text_json(&t.text)}),
+        B::OrderedList(t) => json!({
+            "__type__": "PageBlockOrderedList",
+            "reversed": t.reversed, "start": t.start,
+            "type": t.r#type,
+            "items": t.items.iter().map(|item| match item {
+                grammers_tl_types::enums::PageListOrderedItem::Text(x) => json!({
+                    "__type__": "PageListOrderedItemText",
+                    "num": x.num,
+                    "text": rich_text_json(&x.text)}),
+                grammers_tl_types::enums::PageListOrderedItem::Blocks(x) => json!({
+                    "__type__": "PageListOrderedItemBlocks",
+                    "num": x.num,
+                    "blocks": x.blocks.iter().map(page_block_json)
+                        .collect::<Vec<_>>()}),
+            }).collect::<Vec<_>>()}),
+        B::InputPageBlockMap(t) => json!({
+            "__type__": "InputPageBlockMap",
+            "zoom": t.zoom, "w": t.w, "h": t.h,
+            "caption": page_caption_json(&t.caption)}),
+        B::ButtonRow(t) => json!({
+            "__type__": "PageBlockButtonRow",
+            "align_left": t.align_left,
+            "align_center": t.align_center,
+            "align_right": t.align_right,
+            "buttons": t.buttons.len()}),
+        B::Document(t) => json!({
+            "__type__": "PageBlockDocument",
+            "document_id": t.document_id,
+            "caption": page_caption_json(&t.caption)}),
+    }
+}
+
+fn page_caption_json(
+    caption: &grammers_tl_types::enums::PageCaption,
+) -> Json {
+    let grammers_tl_types::enums::PageCaption::Caption(t) = caption;
+    json!({"__type__": "PageCaption",
+           "text": rich_text_json(&t.text),
+           "credit": rich_text_json(&t.credit)})
+}
+
+fn rich_text_json(text: &grammers_tl_types::enums::RichText) -> Json {
+    use grammers_tl_types::enums::RichText as R;
+    match text {
+        R::TextEmpty => json!({"__type__": "TextEmpty"}),
+        R::TextPlain(t) => json!({"__type__": "TextPlain",
+            "text": t.text}),
+        R::TextBold(t) => json!({"__type__": "TextBold",
+            "text": rich_text_json(&t.text)}),
+        R::TextItalic(t) => json!({"__type__": "TextItalic",
+            "text": rich_text_json(&t.text)}),
+        R::TextUnderline(t) => json!({"__type__": "TextUnderline",
+            "text": rich_text_json(&t.text)}),
+        R::TextStrike(t) => json!({"__type__": "TextStrike",
+            "text": rich_text_json(&t.text)}),
+        R::TextFixed(t) => json!({"__type__": "TextFixed",
+            "text": rich_text_json(&t.text)}),
+        R::TextUrl(t) => json!({"__type__": "TextUrl",
+            "text": rich_text_json(&t.text), "url": t.url,
+            "webpage_id": t.webpage_id}),
+        R::TextEmail(t) => json!({"__type__": "TextEmail",
+            "text": rich_text_json(&t.text), "email": t.email}),
+        R::TextConcat(t) => json!({"__type__": "TextConcat",
+            "texts": t.texts.iter().map(rich_text_json)
+                .collect::<Vec<_>>()}),
+        R::TextSubscript(t) => json!({"__type__": "TextSubscript",
+            "text": rich_text_json(&t.text)}),
+        R::TextSuperscript(t) => json!({"__type__": "TextSuperscript",
+            "text": rich_text_json(&t.text)}),
+        R::TextMarked(t) => json!({"__type__": "TextMarked",
+            "text": rich_text_json(&t.text)}),
+        R::TextPhone(t) => json!({"__type__": "TextPhone",
+            "text": rich_text_json(&t.text), "phone": t.phone}),
+        R::TextImage(t) => json!({"__type__": "TextImage",
+            "document_id": t.document_id, "w": t.w, "h": t.h}),
+        R::TextAnchor(t) => json!({"__type__": "TextAnchor",
+            "text": rich_text_json(&t.text), "name": t.name}),
+        R::TextMath(t) => json!({"__type__": "TextMath",
+            "source": t.source}),
+        R::TextCustomEmoji(t) => json!({"__type__": "TextCustomEmoji",
+            "document_id": t.document_id, "alt": t.alt}),
+        R::TextSpoiler(t) => json!({"__type__": "TextSpoiler",
+            "text": rich_text_json(&t.text)}),
+        R::TextMention(t) => json!({"__type__": "TextMention",
+            "text": rich_text_json(&t.text)}),
+        R::TextHashtag(t) => json!({"__type__": "TextHashtag",
+            "text": rich_text_json(&t.text)}),
+        R::TextBotCommand(t) => json!({"__type__": "TextBotCommand",
+            "text": rich_text_json(&t.text)}),
+        R::TextCashtag(t) => json!({"__type__": "TextCashtag",
+            "text": rich_text_json(&t.text)}),
+        R::TextAutoUrl(t) => json!({"__type__": "TextAutoUrl",
+            "text": rich_text_json(&t.text)}),
+        R::TextAutoEmail(t) => json!({"__type__": "TextAutoEmail",
+            "text": rich_text_json(&t.text)}),
+        R::TextAutoPhone(t) => json!({"__type__": "TextAutoPhone",
+            "text": rich_text_json(&t.text)}),
+        R::TextBankCard(t) => json!({"__type__": "TextBankCard",
+            "text": rich_text_json(&t.text)}),
+        R::TextMentionName(t) => json!({"__type__": "TextMentionName",
+            "text": rich_text_json(&t.text), "user_id": t.user_id}),
+        R::TextDate(t) => json!({"__type__": "TextDate",
+            "text": rich_text_json(&t.text), "date": t.date,
+            "relative": t.relative, "short_time": t.short_time,
+            "long_time": t.long_time, "short_date": t.short_date,
+            "long_date": t.long_date, "day_of_week": t.day_of_week}),
+        R::TextDiff(t) => json!({"__type__": "TextDiff",
+            "text": rich_text_json(&t.text),
+            "old_text": rich_text_json(&t.old_text)}),
+        R::TextButton(t) => json!({"__type__": "TextButton",
+            "text": rich_text_json(&t.text)}),
+        R::TextTonAddress(t) => json!({"__type__": "TextTonAddress",
+            "text": rich_text_json(&t.text)}),
+    }
+}
+
+fn peer_json(peer: &grammers_tl_types::enums::Peer) -> Json {
+    use grammers_tl_types::enums::Peer as P;
+    match peer {
+        P::User(t) => json!({"__type__": "PeerUser",
+            "user_id": t.user_id}),
+        P::Chat(t) => json!({"__type__": "PeerChat",
+            "chat_id": t.chat_id}),
+        P::Channel(t) => json!({"__type__": "PeerChannel",
+            "channel_id": t.channel_id}),
+    }
 }
 
 /// Real media dict for the Python sidecar _Media (kind/id/access_hash/
@@ -5576,11 +6162,9 @@ fn media_json(media: &grammers_client::media::Media) -> Json {
         M::GeoLive(g) => json!({"kind": "geo_live", "heading": g.heading(), "period": g.period(),
             "proximity_notification_radius": g.proximity_notification_radius()}),
         M::WebPage(w) => {
-            let url = match &w.raw.webpage {
-                grammers_tl_types::enums::WebPage::Page(page) => Some(page.url.clone()),
-                _ => None,
-            };
-            json!({"kind": "webpage", "url": url})
+            let mut value = webpage_json(&w.raw.webpage);
+            value["webpage"] = webpage_json(&w.raw.webpage);
+            value
         }
         _ => json!({"kind": "media"}),
     }
@@ -5600,8 +6184,12 @@ fn reply_json(msg: &grammers_client::message::Message) -> Json {
 }
 
 fn message_json(msg: &grammers_client::message::Message) -> Json {
-    let media = msg.media();
-    let media_value = media.as_ref().map(media_json).unwrap_or(Json::Null);
+    let media_value = match &msg.raw {
+        grammers_tl_types::enums::Message::Message(raw) => raw.media
+            .as_ref().map(raw_media_json).unwrap_or(Json::Null),
+        _ => msg.media().as_ref().map(media_json)
+            .unwrap_or(Json::Null),
+    };
     let kind = media_value.get("kind").and_then(Json::as_str).unwrap_or("").to_string();
     let slot = |name: &str| {
         if kind == name { media_value.clone() } else { Json::Null }
@@ -5664,6 +6252,11 @@ fn message_json(msg: &grammers_client::message::Message) -> Json {
         "reply_to": reply,
         "grouped_id": msg.grouped_id(),
         "media": media_value,
+        "noforwards": match &msg.raw {
+            grammers_tl_types::enums::Message::Message(raw) =>
+                raw.noforwards,
+            _ => false,
+        },
         "photo": slot("photo"),
         "video": slot("video"),
         "document": slot("document"),
@@ -5673,7 +6266,11 @@ fn message_json(msg: &grammers_client::message::Message) -> Json {
         "gif": slot("gif"),
         "fwd_from": fwd,
         "action": msg.action().map(|a| format!("{a:?}").split(['(', ' ']).next().unwrap_or("").to_string()),
-        "rich_message": msg.rich_message().is_some(),
+        "rich_message": match &msg.raw {
+            grammers_tl_types::enums::Message::Message(raw) => raw
+                .rich_message.as_ref().map(rich_message_json),
+            _ => None,
+        },
         "is_channel": is_channel,
         "is_group": is_group,
         "is_private": !is_channel && !is_group,
@@ -6265,17 +6862,26 @@ async fn resolve_peer_ref(
     session: &Arc<SqliteSession>,
     action: &Json,
 ) -> Result<PeerRef, String> {
+    if let Some(raw) = action.get("invalid_entity").and_then(Json::as_str) {
+        return Err(loader::cannot_find_entity(raw));
+    }
     if let Some(username) = action.get("username").and_then(Json::as_str) {
+        // Telethon validates the format locally: an invalid name
+        // never reaches contacts.resolveUsername (USERNAME_INVALID
+        // must not leak into chat as a raw RPC error).
+        let Some(username) = loader::valid_username(username) else {
+            return Err(loader::cannot_find_entity(username));
+        };
         let peer = client
-            .resolve_username(username)
+            .resolve_username(&username)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("USERNAME_NOT_OCCUPIED: @{username}"))?;
+            .map_err(|_| loader::cannot_find_entity(&username))?
+            .ok_or_else(|| loader::cannot_find_entity(&username))?;
         return peer
             .to_ref()
             .await
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("PEER_ID_INVALID: @{username}"));
+            .ok_or_else(|| loader::cannot_find_entity(&username));
     }
     let chat_id = action.get("chat_id").and_then(Json::as_i64).unwrap_or(0);
     let peer_id = PeerId::from_bot_api_dialog_id(chat_id)
@@ -7119,6 +7725,189 @@ fn spec_with_buttons(action: &Json, premium: bool) -> MsgSpec {
     spec_from_json(action, premium, Some(&with_buttons))
 }
 
+
+/// messages.Messages -> (message dicts, server total). Slice and
+/// ChannelMessages carry the real count Telethon exposes as
+/// TotalList.total; the plain variant is the whole result.
+fn messages_page(
+    result: grammers_tl_types::enums::messages::Messages,
+) -> (Vec<Json>, i64) {
+    use grammers_tl_types::enums::messages::Messages as M;
+    match result {
+        M::Messages(t) => {
+            let total = t.messages.len() as i64;
+            (t.messages.iter().map(raw_message_json).collect(), total)
+        }
+        M::Slice(t) => (
+            t.messages.iter().map(raw_message_json).collect(),
+            t.count as i64,
+        ),
+        M::ChannelMessages(t) => (
+            t.messages.iter().map(raw_message_json).collect(),
+            t.count as i64,
+        ),
+        M::NotModified(t) => (Vec::new(), t.count as i64),
+    }
+}
+
+/// Sidecar filter name (InputMessagesFilter* minus the prefix, or a
+/// plain alias) -> TL constructor. Unknown names are an error, not
+/// a silent empty filter.
+fn messages_filter(
+    name: Option<&str>,
+) -> Result<Option<grammers_tl_types::enums::MessagesFilter>, String> {
+    use grammers_tl_types::enums::MessagesFilter as F;
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    let key = name
+        .strip_prefix("InputMessagesFilter")
+        .unwrap_or(name)
+        .to_lowercase()
+        .replace(['_', '-', ' '], "");
+    Ok(Some(match key.as_str() {
+        "empty" | "none" => return Ok(None),
+        "photos" | "photo" => F::InputMessagesFilterPhotos,
+        "video" | "videos" => F::InputMessagesFilterVideo,
+        "photovideo" | "photosvideos" | "photovideos" => {
+            F::InputMessagesFilterPhotoVideo
+        }
+        "document" | "documents" | "file" | "files" => {
+            F::InputMessagesFilterDocument
+        }
+        "url" | "urls" | "link" | "links" => F::InputMessagesFilterUrl,
+        "gif" | "gifs" => F::InputMessagesFilterGif,
+        "voice" | "voices" => F::InputMessagesFilterVoice,
+        "music" | "audio" | "audios" => F::InputMessagesFilterMusic,
+        "chatphotos" | "chatphoto" => F::InputMessagesFilterChatPhotos,
+        "phonecalls" | "phonecall" | "calls" => {
+            F::InputMessagesFilterPhoneCalls(
+                grammers_tl_types::types::InputMessagesFilterPhoneCalls {
+                    missed: false,
+                },
+            )
+        }
+        "roundvoice" => F::InputMessagesFilterRoundVoice,
+        "roundvideo" | "videonote" | "videonotes" => {
+            F::InputMessagesFilterRoundVideo
+        }
+        "mymentions" | "mentions" => F::InputMessagesFilterMyMentions,
+        "geo" | "location" => F::InputMessagesFilterGeo,
+        "contacts" | "contact" => F::InputMessagesFilterContacts,
+        "pinned" => F::InputMessagesFilterPinned,
+        "poll" | "polls" => F::InputMessagesFilterPoll,
+        _ => return Err(format!("unknown messages filter: {name}")),
+    }))
+}
+
+/// A media_ref dict (sidecar _Media.to_dict / registry stub) as a
+/// downloadable: sticker/gift/story/music/profile-photo documents
+/// and photos download by InputFileLocation, no message needed.
+struct RefDownloadable {
+    location: grammers_tl_types::enums::InputFileLocation,
+    size: Option<usize>,
+    dc_id: Option<i32>,
+}
+
+impl grammers_client::media::Downloadable for RefDownloadable {
+    fn to_raw_input_location(
+        &self,
+    ) -> Option<grammers_tl_types::enums::InputFileLocation> {
+        Some(self.location.clone())
+    }
+    fn size(&self) -> Option<usize> {
+        self.size
+    }
+    fn dc_id(&self) -> Option<i32> {
+        self.dc_id
+    }
+}
+
+fn media_ref_downloadable(
+    action: &Json,
+) -> Option<Result<RefDownloadable, String>> {
+    let media_ref = action.get("media_ref")?.as_object()?;
+    // Nested wrappers: {"document": {...}} / {"photo": {...}}.
+    let inner = ["document", "photo", "sticker", "music", "video"]
+        .iter()
+        .find_map(|k| media_ref.get(*k).and_then(Json::as_object)
+            .filter(|o| o.get("id").and_then(Json::as_i64)
+                .is_some_and(|id| id != 0)));
+    let media_ref = inner.unwrap_or(media_ref);
+    let id = media_ref.get("id").and_then(Json::as_i64)
+        .filter(|id| *id != 0)?;
+    let access_hash = media_ref.get("access_hash")
+        .and_then(Json::as_i64).unwrap_or(0);
+    let file_reference = match media_ref.get("file_reference") {
+        Some(Json::String(text)) if !text.is_empty() => {
+            match b64_decode(text) {
+                Ok(bytes) => bytes,
+                Err(e) => return Some(Err(format!(
+                    "download_media: bad file_reference: {e}"))),
+            }
+        }
+        Some(Json::Array(bytes)) => bytes.iter()
+            .filter_map(Json::as_u64).map(|b| b as u8).collect(),
+        _ => Vec::new(),
+    };
+    let kind = media_ref.get("kind").and_then(Json::as_str)
+        .or_else(|| action.get("media_kind").and_then(Json::as_str))
+        .unwrap_or("document");
+    let size = media_ref.get("size").and_then(Json::as_i64)
+        .filter(|v| *v > 0).map(|v| v as usize);
+    let dc_id = media_ref.get("dc_id").and_then(Json::as_i64)
+        .filter(|v| *v != 0).map(|v| v as i32);
+    let thumb = action.get("thumb").cloned().unwrap_or(Json::Null);
+    let location = if kind == "photo" {
+        // Largest size by default; thumb=<index|type> picks one.
+        let sizes = media_ref.get("sizes").and_then(Json::as_array)
+            .or_else(|| media_ref.get("thumbs").and_then(Json::as_array));
+        let thumb_size = match (&thumb, sizes) {
+            (Json::String(name), _) if !name.is_empty() => name.clone(),
+            (Json::Number(n), Some(list)) => list
+                .get(n.as_u64().unwrap_or(0) as usize)
+                .and_then(|v| v.get("type")).and_then(Json::as_str)
+                .unwrap_or("w").to_string(),
+            (_, Some(list)) => list.iter()
+                .max_by_key(|v| v.get("size").and_then(Json::as_i64)
+                    .unwrap_or(0))
+                .and_then(|v| v.get("type")).and_then(Json::as_str)
+                .unwrap_or("w").to_string(),
+            _ => "w".to_string(),
+        };
+        grammers_tl_types::types::InputPhotoFileLocation {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size,
+        }.into()
+    } else {
+        let thumb_size = match &thumb {
+            Json::String(name) => name.clone(),
+            Json::Number(n) => media_ref.get("thumbs")
+                .and_then(Json::as_array)
+                .and_then(|list| list.get(n.as_u64().unwrap_or(0) as usize))
+                .and_then(|v| v.get("type")).and_then(Json::as_str)
+                .unwrap_or_default().to_string(),
+            Json::Bool(true) => media_ref.get("thumbs")
+                .and_then(Json::as_array)
+                .and_then(|list| list.iter().max_by_key(|v| {
+                    v.get("size").and_then(Json::as_i64).unwrap_or(0)
+                }))
+                .and_then(|v| v.get("type")).and_then(Json::as_str)
+                .unwrap_or_default().to_string(),
+            _ => String::new(),
+        };
+        grammers_tl_types::types::InputDocumentFileLocation {
+            id,
+            access_hash,
+            file_reference,
+            thumb_size,
+        }.into()
+    };
+    Some(Ok(RefDownloadable { location, size, dc_id }))
+}
+
 async fn execute_py_action(
     client: Client,
     ctx: Arc<ActionCtx>,
@@ -7401,6 +8190,68 @@ async fn execute_py_action(
         "download_media" => {
             let want_bytes = payload_bool(&action, "want_bytes");
             let message_id = action.get("message_id").and_then(Json::as_i64).unwrap_or(0) as i32;
+            // Direct media_ref (sticker/gift/story/music/photo with
+            // no message, webpage/paid inner media): download by
+            // InputFileLocation. Only when there is no usable
+            // message reference, or the ref came from a wrapper.
+            let has_message = message_id != 0
+                && (action.get("chat_id").and_then(Json::as_i64)
+                    .is_some_and(|id| id != 0)
+                    || action.get("username").is_some());
+            if let Some(downloadable) = media_ref_downloadable(&action)
+                .filter(|_| !has_message
+                    || payload_str(&action, "media_kind")
+                        .is_some_and(|k| matches!(k,
+                            "webpage" | "paid_media")))
+            {
+                let downloadable = downloadable?;
+                let media_ref = action.get("media_ref")
+                    .cloned().unwrap_or(Json::Null);
+                let kind = media_ref.get("kind").and_then(Json::as_str)
+                    .or_else(|| payload_str(&action, "media_kind"))
+                    .unwrap_or("document");
+                let default_name = payload_str(&action, "media_name")
+                    .map(str::to_string)
+                    .or_else(|| media_ref.get("file_name")
+                        .and_then(Json::as_str).map(str::to_string))
+                    .or_else(|| media_ref.get("name")
+                        .and_then(Json::as_str).map(str::to_string))
+                    .unwrap_or_else(|| {
+                        let ext = match kind {
+                            "photo" => "jpg",
+                            "video" | "gif" => "mp4",
+                            "voice" => "ogg",
+                            "audio" | "music" => "mp3",
+                            "sticker" => "webp",
+                            _ => "bin",
+                        };
+                        format!("rcub_download_{}.{ext}",
+                            media_ref.get("id")
+                                .and_then(Json::as_i64).unwrap_or(0))
+                    });
+                let path = download_target(&action, &default_name);
+                if let Some(parent) = path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                api_gate("GetFile")?;
+                client.download_media(&downloadable, &path).await
+                    .map_err(err)?;
+                if action.get("thumb").is_none_or(|t| t.is_null())
+                    && kind != "photo"
+                {
+                    if let Some(expected) = media_ref.get("size")
+                        .and_then(Json::as_i64).filter(|v| *v > 0)
+                    {
+                        let got = tokio::fs::metadata(&path).await
+                            .map(|m| m.len() as i64).unwrap_or(0);
+                        if got != expected {
+                            return Err(format!(
+                                "download_media: got {got} bytes, expected {expected} ({default_name})"));
+                        }
+                    }
+                }
+                return finish_download(&path, want_bytes).await;
+            }
             let peer_ref = peer(&action).await?;
             api_gate("GetMessages")?;
             let messages = client.get_messages_by_id(peer_ref, &[message_id]).await.map_err(err)?;
@@ -7720,35 +8571,314 @@ async fn execute_py_action(
                 .unwrap_or_default();
             api_gate("GetMessages")?;
             let messages = client.get_messages_by_id(peer_ref, &ids).await.map_err(err)?;
-            Ok(json!({"messages": messages.iter().flatten().map(message_json).collect::<Vec<_>>()}))
+            let list: Vec<Json> = messages.iter().flatten()
+                .map(message_json).collect();
+            Ok(json!({"messages": list, "total": list.len()}))
         }
         "iter_messages" => {
+            // Telethon get_messages/iter_messages: server-side
+            // search/filter/from_user/reply_to/min_id/max_id/
+            // offset_date, limit=0 count-only, limit=None all
+            // (capped), TotalList.total from the slice count.
             let peer_ref = peer(&action).await?;
-            let limit = action.get("limit").and_then(Json::as_i64).unwrap_or(100).clamp(1, 1000) as usize;
-            api_gate("GetHistory")?;
-            let mut iter = client.iter_messages(peer_ref).limit(limit);
-            if let Some(offset) = action.get("offset_id").and_then(Json::as_i64).filter(|v| *v != 0) {
-                iter = iter.offset_id(offset as i32);
-            }
-            if action.get("reverse").and_then(Json::as_bool).unwrap_or(false) {
-                iter = iter.reverse(true);
-            }
-            let search = action.get("search").and_then(Json::as_str).map(str::to_lowercase);
-            let mut out = Vec::new();
-            while out.len() < limit {
-                match iter.next().await.map_err(err)? {
-                    Some(msg) => {
-                        if let Some(needle) = &search {
-                            if !msg.text().to_lowercase().contains(needle) {
-                                continue;
-                            }
-                        }
-                        out.push(message_json(&msg));
+            let limit_raw = action.get("limit").cloned()
+                .unwrap_or(Json::Null);
+            let count_only = limit_raw.as_i64() == Some(0);
+            let wanted: usize = match limit_raw.as_i64() {
+                Some(0) => 0,
+                Some(n) if n > 0 => (n as usize).min(10_000),
+                _ => 10_000,
+            };
+            let offset_id = action.get("offset_id")
+                .and_then(Json::as_i64).unwrap_or(0) as i32;
+            let offset_date = action.get("offset_date")
+                .and_then(Json::as_i64).unwrap_or(0) as i32;
+            let min_id = action.get("min_id")
+                .and_then(Json::as_i64).unwrap_or(0) as i32;
+            let max_id = action.get("max_id")
+                .and_then(Json::as_i64).unwrap_or(0) as i32;
+            let search = payload_str(&action, "search")
+                .map(str::to_string);
+            let filter = messages_filter(
+                action.get("filter").and_then(Json::as_str))?;
+            let reply_to = action.get("reply_to")
+                .and_then(Json::as_i64).filter(|v| *v != 0)
+                .map(|v| v as i32);
+            let reverse = action.get("reverse")
+                .and_then(Json::as_bool).unwrap_or(false);
+            let from_user = match action.get("from_user") {
+                Some(value) if value.is_object() => Some(
+                    resolve_peer_ref(&client, session, value).await?),
+                _ => None,
+            };
+            let peer_input: grammers_tl_types::enums::InputPeer =
+                peer_ref.into();
+            let needs_raw = search.is_some() || filter.is_some()
+                || from_user.is_some() || reply_to.is_some()
+                || min_id != 0 || max_id != 0 || offset_date != 0;
+            if !needs_raw {
+                api_gate("GetHistory")?;
+                // Count first so .total is the chat total even
+                // when only a page is returned.
+                let count_result = client.invoke(
+                    &f::messages::GetHistory {
+                        peer: peer_input.clone(),
+                        offset_id: 0,
+                        offset_date: 0,
+                        add_offset: 0,
+                        limit: 1,
+                        max_id: 0,
+                        min_id: 0,
+                        hash: 0,
+                    }).await.map_err(err)?;
+                let (_, total) = messages_page(count_result);
+                if count_only {
+                    return Ok(json!({"messages": [], "total": total}));
+                }
+                let mut iter = client.iter_messages(peer_ref)
+                    .limit(wanted);
+                if offset_id != 0 {
+                    iter = iter.offset_id(offset_id);
+                }
+                if reverse {
+                    iter = iter.reverse(true);
+                }
+                let mut out = Vec::new();
+                while out.len() < wanted {
+                    match iter.next().await.map_err(err)? {
+                        Some(msg) => out.push(message_json(&msg)),
+                        None => break,
                     }
-                    None => break,
+                }
+                return Ok(json!({"messages": out, "total": total}));
+            }
+            let mut out: Vec<Json> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut total: i64 = 0;
+            let mut cursor = offset_id;
+            loop {
+                let remaining = if count_only {
+                    1
+                } else {
+                    wanted.saturating_sub(out.len()).min(100)
+                };
+                if remaining == 0 {
+                    break;
+                }
+                let result = if let Some(msg_id) = reply_to {
+                    api_gate("GetReplies")?;
+                    client.invoke(&f::messages::GetReplies {
+                        peer: peer_input.clone(),
+                        msg_id,
+                        offset_id: cursor,
+                        offset_date,
+                        add_offset: 0,
+                        limit: remaining as i32,
+                        max_id,
+                        min_id,
+                        hash: 0,
+                    }).await.map_err(err)?
+                } else {
+                    api_gate("Search")?;
+                    client.invoke(&f::messages::Search {
+                        peer: peer_input.clone(),
+                        q: search.clone().unwrap_or_default(),
+                        from_id: from_user.map(Into::into),
+                        saved_peer_id: None,
+                        saved_reaction: None,
+                        top_msg_id: None,
+                        filter: filter.clone().unwrap_or(
+                            grammers_tl_types::enums::MessagesFilter::InputMessagesFilterEmpty),
+                        min_date: 0,
+                        max_date: offset_date,
+                        offset_id: cursor,
+                        add_offset: 0,
+                        limit: remaining as i32,
+                        max_id,
+                        min_id,
+                        hash: 0,
+                    }).await.map_err(err)?
+                };
+                let (page, page_total) = messages_page(result);
+                total = page_total;
+                if count_only || page.is_empty() {
+                    break;
+                }
+                let mut added = 0usize;
+                let mut last_id = cursor;
+                for message in page {
+                    let id = message.get("id")
+                        .and_then(Json::as_i64).unwrap_or(0) as i32;
+                    if id != 0 {
+                        last_id = id;
+                    }
+                    if message.get("empty")
+                        .and_then(Json::as_bool).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if seen.insert(id) {
+                        out.push(message);
+                        added += 1;
+                    }
+                }
+                if added == 0 || last_id == cursor {
+                    break;
+                }
+                cursor = last_id;
+                if out.len() >= wanted {
+                    break;
                 }
             }
-            Ok(json!({"messages": out}))
+            if count_only {
+                out.clear();
+            }
+            if reverse {
+                out.reverse();
+            }
+            Ok(json!({"messages": out, "total": total}))
+        }
+        "get_stories" => {
+            let peer_ref = peer(&action).await?;
+            let peer_input: grammers_tl_types::enums::InputPeer =
+                peer_ref.into();
+            let limit = action.get("limit").and_then(Json::as_i64)
+                .filter(|v| *v > 0).map(|v| v as usize);
+            let ids: Vec<i32> = action.get("ids")
+                .and_then(Json::as_array)
+                .map(|a| a.iter()
+                    .filter_map(|v| v.as_i64().map(|i| i as i32))
+                    .collect())
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                api_gate("GetStoriesById")?;
+                let result = client.invoke(
+                    &f::stories::GetStoriesById {
+                        peer: peer_input,
+                        id: ids,
+                    }).await.map_err(err)?;
+                let grammers_tl_types::enums::stories::Stories::Stories(t) = result;
+                let stories: Vec<Json> = t.stories.iter()
+                    .map(story_item_json).collect();
+                return Ok(json!({
+                    "stories": stories,
+                    "total": t.count,
+                }));
+            }
+            if payload_bool(&action, "archived")
+                || payload_bool(&action, "pinned")
+            {
+                let archived = payload_bool(&action, "archived");
+                let wanted = limit.unwrap_or(10_000).min(10_000);
+                let mut out: Vec<Json> = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut total: i64 = 0;
+                let mut cursor = 0i32;
+                loop {
+                    let remaining = wanted.saturating_sub(out.len())
+                        .min(100);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let result = if archived {
+                        api_gate("GetStoriesArchive")?;
+                        client.invoke(&f::stories::GetStoriesArchive {
+                            peer: peer_input.clone(),
+                            offset_id: cursor,
+                            limit: remaining as i32,
+                        }).await.map_err(err)?
+                    } else {
+                        api_gate("GetPinnedStories")?;
+                        client.invoke(&f::stories::GetPinnedStories {
+                            peer: peer_input.clone(),
+                            offset_id: cursor,
+                            limit: remaining as i32,
+                        }).await.map_err(err)?
+                    };
+                    let grammers_tl_types::enums::stories::Stories::Stories(t) = result;
+                    total = t.count as i64;
+                    if t.stories.is_empty() {
+                        break;
+                    }
+                    let mut added = 0usize;
+                    for story in &t.stories {
+                        let value = story_item_json(story);
+                        let id = value.get("id")
+                            .and_then(Json::as_i64).unwrap_or(0);
+                        if id != 0 {
+                            cursor = id as i32;
+                        }
+                        if seen.insert(id) {
+                            out.push(value);
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        break;
+                    }
+                }
+                return Ok(json!({"stories": out, "total": total}));
+            }
+            api_gate("GetPeerStories")?;
+            let result = client.invoke(&f::stories::GetPeerStories {
+                peer: peer_input,
+            }).await.map_err(err)?;
+            let grammers_tl_types::enums::stories::PeerStories::Stories(wrapper) = result;
+            let grammers_tl_types::enums::PeerStories::Stories(inner) =
+                wrapper.stories;
+            let mut stories: Vec<Json> = inner.stories.iter()
+                .map(story_item_json).collect();
+            let total = stories.len();
+            if let Some(limit) = limit {
+                stories.truncate(limit);
+            }
+            Ok(json!({"stories": stories, "total": total}))
+        }
+        "get_saved_gifts" => {
+            let peer_ref = peer(&action).await?;
+            let peer_input: grammers_tl_types::enums::InputPeer =
+                peer_ref.into();
+            let wanted = action.get("limit").and_then(Json::as_i64)
+                .filter(|v| *v > 0).map(|v| v as usize)
+                .unwrap_or(10_000).min(10_000);
+            let mut out: Vec<Json> = Vec::new();
+            let mut total: i64 = 0;
+            let mut offset = String::new();
+            loop {
+                let remaining = wanted.saturating_sub(out.len())
+                    .min(100);
+                if remaining == 0 {
+                    break;
+                }
+                api_gate("GetSavedStarGifts")?;
+                let result = client.invoke(
+                    &f::payments::GetSavedStarGifts {
+                        exclude_unsaved: false,
+                        exclude_saved: false,
+                        exclude_unlimited: false,
+                        exclude_unique: false,
+                        sort_by_value: false,
+                        exclude_upgradable: false,
+                        exclude_unupgradable: false,
+                        peer_color_available: false,
+                        exclude_hosted: false,
+                        peer: peer_input.clone(),
+                        collection_id: None,
+                        offset: offset.clone(),
+                        limit: remaining as i32,
+                    }).await.map_err(err)?;
+                let grammers_tl_types::enums::payments::SavedStarGifts::Gifts(t) = result;
+                total = t.count as i64;
+                let page_len = t.gifts.len();
+                out.extend(t.gifts.iter().map(saved_gift_json));
+                match t.next_offset.filter(|o| !o.is_empty()) {
+                    Some(next) if page_len > 0 && next != offset => {
+                        offset = next;
+                    }
+                    _ => break,
+                }
+            }
+            Ok(json!({"gifts": out, "total": total}))
         }
         "iter_dialogs" => {
             let limit = action.get("limit").and_then(Json::as_i64).unwrap_or(100).clamp(1, 1000) as usize;
@@ -7928,6 +9058,7 @@ const RAW_SUPPORTED: &[(&str, &str)] = &[
     ("stickers", "GetStickerSetRequest"),
     ("users", "GetFullUserRequest"),
     ("users", "GetUsersRequest"),
+    ("users", "GetSavedMusicRequest"),
     ("account", "GetNotifySettingsRequest"),
     ("account", "ResetNotifySettingsRequest"),
     ("account", "UpdateNotifySettingsRequest"),
@@ -8167,7 +9298,7 @@ fn raw_username_value(value: &Json) -> Option<String> {
     if name.is_empty() || name.starts_with('+') {
         None
     } else {
-        Some(name.to_string())
+        loader::valid_username(name)
     }
 }
 
@@ -8181,6 +9312,12 @@ async fn raw_peer(
     };
     if let Some(name) = raw_username_value(value) {
         return resolve_peer_ref(client, session, &json!({"username": name})).await;
+    }
+    if let Some(raw) = value.as_str().filter(|v| !v.trim().is_empty()) {
+        // A bare string peer that is not a valid username/id.
+        if raw.trim().parse::<i64>().is_err() {
+            return Err(loader::cannot_find_entity(raw.trim()));
+        }
     }
     let peer_ref = raw_peer_ref_value(value)
         .ok_or_else(|| format!("raw peer: cannot decode {value}"))?;
@@ -8542,8 +9679,30 @@ fn raw_document_json(doc: &grammers_tl_types::enums::Document) -> Json {
 fn raw_media_json(media: &grammers_tl_types::enums::MessageMedia) -> Json {
     use grammers_tl_types::enums::MessageMedia as M;
     match media {
-        M::Photo(photo) => photo_json(photo),
-        M::Document(doc) => document_json(doc, document_kind(doc)),
+        M::Photo(photo) => {
+            let mut value = photo_json(photo);
+            value["ttl_seconds"] = json!(photo.ttl_seconds);
+            value["live_photo"] = json!(photo.live_photo);
+            value["video"] = match &photo.video {
+                Some(doc) => raw_document_enum_json(doc),
+                None => Json::Null,
+            };
+            value["photo"] = match &photo.photo {
+                Some(inner) => raw_photo_json(inner),
+                None => Json::Null,
+            };
+            value
+        }
+        M::Document(doc) => {
+            let mut value = document_json(doc, document_kind(doc));
+            value["document"] = match &doc.document {
+                Some(inner) => raw_document_enum_json(inner),
+                None => Json::Null,
+            };
+            value["spoiler"] = json!(doc.spoiler);
+            value["ttl_seconds"] = json!(doc.ttl_seconds);
+            value
+        }
         M::Geo(geo) => json!({"kind": "geo",
             "lat": match &geo.geo {
                 grammers_tl_types::enums::GeoPoint::Point(p) => p.lat,
@@ -8559,12 +9718,30 @@ fn raw_media_json(media: &grammers_tl_types::enums::MessageMedia) -> Json {
             "user_id": c.user_id}),
         M::Dice(d) => json!({"kind": "dice", "emoticon": d.emoticon,
                              "value": d.value}),
-        M::WebPage(w) => json!({"kind": "webpage",
-            "url": match &w.webpage {
-                grammers_tl_types::enums::WebPage::Page(page) =>
-                    Some(page.url.clone()),
-                _ => None,
-            }}),
+        M::WebPage(w) => {
+            let mut value = webpage_json(&w.webpage);
+            value["webpage"] = webpage_json(&w.webpage);
+            value
+        }
+        M::PaidMedia(t) => json!({
+            "kind": "paid_media", "stars_amount": t.stars_amount,
+            "extended_media": t.extended_media.iter().map(|ext| {
+                match ext {
+                    grammers_tl_types::enums::MessageExtendedMedia::Media(m) =>
+                        json!({"__type__": "MessageExtendedMedia",
+                               "media": raw_media_json(&m.media)}),
+                    grammers_tl_types::enums::MessageExtendedMedia::Preview(p) =>
+                        json!({"__type__": "MessageExtendedMediaPreview",
+                               "w": p.w, "h": p.h,
+                               "video_duration": p.video_duration}),
+                }
+            }).collect::<Vec<_>>(),
+        }),
+        M::Story(t) => json!({
+            "kind": "story", "id": t.id,
+            "peer": peer_json(&t.peer),
+            "story": t.story.as_ref().map(story_item_json),
+        }),
         M::Poll(_) => json!({"kind": "poll"}),
         M::Venue(v) => json!({"kind": "venue", "title": v.title,
                               "address": v.address}),
@@ -8653,7 +9830,9 @@ fn raw_message_json(message: &grammers_tl_types::enums::Message) -> Json {
                 "sticker": slot("sticker"),
                 "gif": slot("gif"),
                 "reactions": reactions,
-                "rich_message": m.rich_message.is_some(),
+                "noforwards": m.noforwards,
+                "rich_message": m.rich_message.as_ref()
+                    .map(rich_message_json),
             })
         }
         M::Service(m) => json!({
@@ -9656,16 +10835,6 @@ fn raw_rich_message(
         .map_err(|e| e.to_string())
 }
 
-fn raw_photo_json(photo: &grammers_tl_types::enums::Photo) -> Json {
-    photo_json(&grammers_tl_types::types::MessageMediaPhoto {
-        spoiler: false,
-        live_photo: false,
-        photo: Some(photo.clone()),
-        ttl_seconds: None,
-        video: None,
-    })
-}
-
 fn notify_settings_json(
     settings: &grammers_tl_types::enums::PeerNotifySettings,
 ) -> Json {
@@ -9916,15 +11085,18 @@ async fn execute_raw_action(
             Ok(json!(free))
         }
         ("contacts", "ResolveUsernameRequest") => {
+            let raw_name = raw_str(action, "username");
+            let Some(username) = loader::valid_username(&raw_name)
+            else {
+                return Err(loader::cannot_find_entity(&raw_name));
+            };
             let resolved = client
                 .invoke(&f::contacts::ResolveUsername {
-                    username: raw_str(action, "username")
-                        .trim_start_matches('@')
-                        .to_string(),
+                    username,
                     referer: raw_opt_str(action, "referer"),
                 })
                 .await
-                .map_err(err)?;
+                .map_err(|_| loader::cannot_find_entity(&raw_name))?;
             Ok(raw_resolved_peer_json(client, resolved))
         }
         ("contacts", "ResolvePhoneRequest") => {
@@ -10455,6 +11627,30 @@ async fn execute_raw_action(
                 max_id: raw_i32(action, "max_id", 0),
             }).await.map_err(err)?;
             Ok(raw_affected_messages_json(affected))
+        }
+        ("users", "GetSavedMusicRequest") => {
+            let user_ref = raw_peer(client, session,
+                raw_kw(action, "id")).await?;
+            let user: grammers_tl_types::enums::InputUser =
+                user_ref.into();
+            let result = client.invoke(&f::users::GetSavedMusic {
+                id: user,
+                offset: raw_i32(action, "offset", 0),
+                limit: raw_i32(action, "limit", 100),
+                hash: raw_i64(action, "hash", 0),
+            }).await.map_err(err)?;
+            Ok(match result {
+                grammers_tl_types::enums::users::SavedMusic::Music(t) =>
+                    json!({
+                        "__raw__": true,
+                        "count": t.count,
+                        "documents": t.documents.iter()
+                            .map(raw_document_json).collect::<Vec<_>>(),
+                    }),
+                grammers_tl_types::enums::users::SavedMusic::NotModified(t) =>
+                    json!({"__raw__": true, "count": t.count,
+                           "documents": []}),
+            })
         }
         ("users", "GetFullUserRequest") => {
             let user_ref = raw_peer(client, session, raw_kw(action, "id")).await?;
@@ -14830,14 +16026,16 @@ async fn setprefix_cmd_main(
         }
     }
     if words.len() == 2 && words[1].starts_with('@') {
-        let username = words[1].trim_start_matches('@');
-        if let Ok(Some(peer)) = client.resolve_username(username).await {
+        // Invalid username format never reaches resolveUsername.
+        if let Some(username) = loader::valid_username(words[1]) {
+            if let Ok(Some(peer)) = client.resolve_username(&username).await {
             if let Some(id) = peer.id().bare_id() {
                 let out = system::handle_system(
                     "setprefix", &format!("{} {id}", words[0]),
                     prefix, lang).unwrap_or_default();
                 edit(msg, &out).await;
                 return;
+            }
             }
         }
     }
@@ -15741,8 +16939,12 @@ async fn dlm_send_file(
     let source = String::from_utf8_lossy(&bytes).to_string();
     let meta = loader::module_metadata(&source);
     log.add_key("log_getting_metadata", &[]);
-    log.add_key("log_author", &[("author", &meta.author)]);
-    log.add_key("log_version", &[("version", &meta.version)]);
+    if meta.author != "unknown" {
+        log.add_key("log_author", &[("author", &meta.author)]);
+    }
+    if meta.version != "?.?.?" {
+        log.add_key("log_version", &[("version", &meta.version)]);
+    }
     log.add_key("log_description",
                 &[("description", &meta.description_for(lang))]);
     if let Some(msg) = progress {
@@ -15769,13 +16971,15 @@ async fn dlm_send_file(
     } else {
         path
     };
-    let caption = loader::loader_str(lang, "file_sent_caption", &[
-        ("module_name", stem),
-        ("description", &meta.description_for(lang)),
-        ("version", &meta.version),
-        ("author", &meta.author),
-        ("size", &bytes.len().to_string()),
-    ]);
+    let caption = loader::strip_empty_meta(
+        &loader::loader_str(lang, "file_sent_caption", &[
+            ("module_name", stem),
+            ("description", &meta.description_for(lang)),
+            ("version", &meta.version),
+            ("author", &meta.author),
+            ("size", &bytes.len().to_string()),
+        ]),
+        &meta.version, &meta.author);
     if let Some(msg) = progress {
         edit(msg, &loader::loader_str(lang, "sending_module",
                                       &[("module_name", stem)])).await;
@@ -16040,14 +17244,16 @@ async fn dlm_cmd_main(
             for (repo, handle) in repos.iter().zip(handles) {
                 if let Ok(Some(source)) = handle.await {
                     let meta = loader::module_metadata(&source);
-                    edit(msg, &loader::loader_str(lang, "module_info", &[
-                        ("module_name", &name),
-                        ("description", &meta.description_for(lang)),
-                        ("version", &meta.version),
-                        ("author", &meta.author),
-                        ("size", &source.len().to_string()),
-                        ("repo", repo),
-                    ])).await;
+                    edit(msg, &loader::strip_empty_meta(
+                        &loader::loader_str(lang, "module_info", &[
+                            ("module_name", &name),
+                            ("description", &meta.description_for(lang)),
+                            ("version", &meta.version),
+                            ("author", &meta.author),
+                            ("size", &source.len().to_string()),
+                            ("repo", repo),
+                        ]),
+                        &meta.version, &meta.author)).await;
                     return;
                 }
             }
@@ -19944,11 +21150,12 @@ mod integrator_tests {
         })).is_none());
         assert!(raw_peer_ref_value(&Json::Null).is_none());
         // Username forms; invite links are not peers.
-        assert_eq!(raw_username_value(&json!("@chan")).as_deref(), Some("chan"));
+        assert_eq!(raw_username_value(&json!("@channelname")).as_deref(), Some("channelname"));
         assert_eq!(
-            raw_username_value(&json!("https://t.me/chan")).as_deref(),
-            Some("chan"));
+            raw_username_value(&json!("https://t.me/channelname")).as_deref(),
+            Some("channelname"));
         assert!(raw_username_value(&json!("https://t.me/+AbCdEf")).is_none());
+        assert!(raw_username_value(&json!("@chan")).is_none());
     }
 
     #[test]

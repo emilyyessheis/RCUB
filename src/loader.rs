@@ -633,7 +633,8 @@ pub fn module_metadata(source: &str) -> ModuleMeta {
             }
         }
     }
-    if meta.author == "unknown" || meta.description == "No description" {
+    if meta.author == "unknown" || meta.version == "?.?.?"
+        || meta.description == "No description" {
         // strings = {...} anywhere (class or module level).
         if let Some(pos) = source.find("strings") {
             let tail = &source[pos..];
@@ -642,6 +643,8 @@ pub fn module_metadata(source: &str) -> ModuleMeta {
                 for (k, v) in dict {
                     if k == "author" && meta.author == "unknown" {
                         meta.author = v;
+                    } else if k == "version" && meta.version == "?.?.?" {
+                        meta.version = v;
                     } else if (k == "_cls_doc" || k == "description")
                         && meta.description == "No description"
                     {
@@ -1045,6 +1048,94 @@ pub fn has_scop_flag(source: &str, flag: &str) -> bool {
             .unwrap_or(false)
     })
 }
+/// Telethon username format: strip `@` / t.me link forms, then
+/// `[a-zA-Z][a-zA-Z0-9_]{4,31}` (5-32 chars). None = not a username
+/// at all: callers must not spend a contacts.resolveUsername RPC on
+/// it (Telegram answers USERNAME_INVALID, Telethon raises ValueError
+/// locally before any request).
+pub fn valid_username(raw: &str) -> Option<String> {
+    let mut name = raw.trim();
+    for prefix in ["https://t.me/", "http://t.me/", "https://telegram.me/",
+                   "http://telegram.me/", "t.me/", "telegram.me/"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            name = rest;
+            break;
+        }
+    }
+    let name = name.trim_start_matches('@')
+        .split(['/', '?', '#']).next().unwrap_or("");
+    if (5..=32).contains(&name.len())
+        && name.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// Clean Telethon-style entity error (never a raw RPC code in chat).
+pub fn cannot_find_entity(raw: &str) -> String {
+    format!("Cannot find any entity corresponding to \"{raw}\"")
+}
+
+/// A module that declares no version/author (XCdn) must not be
+/// shown with invented `?.?.?` / `unknown`: strip those segments
+/// from a rendered langpack template. The original MCUB does show
+/// the placeholders; RCUB omits empty metadata on purpose.
+pub fn strip_empty_meta(text: &str, version: &str, author: &str) -> String {
+    let mut out = text.to_string();
+    if version.is_empty() || version == "?.?.?" {
+        for pat in ["(<code>?.?.?</code>) ", "(<code>?.?.?</code>)",
+                    "<code>?.?.?</code>"] {
+            out = out.replace(pat, "");
+        }
+        // "Version: <code></code>" style lines (module_info/caption).
+        out = out.lines()
+            .filter(|line| !line.contains("<code></code>")
+                && !line.contains("<code>?.?.?</code>"))
+            .collect::<Vec<_>>().join("\n");
+    }
+    if author.is_empty() || author.eq_ignore_ascii_case("unknown") {
+        // Whole author blockquote / line, any langpack wording.
+        let mut kept = String::new();
+        let mut rest = out.as_str();
+        loop {
+            let Some(start) = rest.find("<blockquote") else {
+                kept.push_str(rest);
+                break;
+            };
+            let Some(end_rel) = rest[start..].find("</blockquote>") else {
+                kept.push_str(rest);
+                break;
+            };
+            let end = start + end_rel + "</blockquote>".len();
+            let segment = &rest[start..end];
+            kept.push_str(&rest[..start]);
+            if !(segment.contains("unknown")
+                || segment.contains("Unknown")
+                || segment.trim_end_matches("</blockquote>")
+                    .trim_end().ends_with(':'))
+            {
+                kept.push_str(segment);
+            }
+            rest = &rest[end..];
+            if rest.starts_with('\n') {
+                rest = &rest[1..];
+                kept.push('\n');
+            }
+        }
+        out = kept.lines()
+            .filter(|line| {
+                let l = line.trim();
+                !(l.ends_with("unknown</i>") || l.ends_with(": unknown")
+                    || l.ends_with(": </i>") || l.ends_with(":</i>"))
+            })
+            .collect::<Vec<_>>().join("\n");
+    }
+    out
+}
+
 /// Framework a module was written for, by imports/manifest:
 /// dragon/hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
 /// Dragon (pyrogram / utils.misc) is checked before hikka.
@@ -1088,6 +1179,23 @@ pub fn detect_framework(source: &str) -> &'static str {
     }
     if head.contains("HOTARU = {") || head.contains("HOTARU={") {
         return "hotaru";
+    }
+    // Telethon-fork imports name the framework even when the module
+    // itself uses the relative Hikka form (`from .. import loader`):
+    // XCdn is Ataraxia because it imports ataraxiatl.*, not Hikka.
+    // Word-boundary match, so `import ataraxiatlx` does not count.
+    for (tl, fw) in [("ataraxiatl", "ataraxia"), ("elystl", "elys"),
+                     ("hikkatl", "hikka"), ("herokutl", "heroku"),
+                     ("pixelazertl", "pixelazer")] {
+        for line in head.lines() {
+            let l = line.trim_start();
+            if (l.starts_with("from ") || l.starts_with("import "))
+                && l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|w| w == tl)
+            {
+                return fw;
+            }
+        }
     }
     for fw in ["hotaru", "ataraxia", "elys", "pixelazer", "heroku", "hikka"] {
         for line in head.lines() {
@@ -1629,6 +1737,44 @@ mod tests {
     }
 
     #[test]
+    fn metadata_xcdn_shape() {
+        // XCdn: no version/author anywhere; strings name + class
+        // docstring are the metadata, placeholders stay placeholders
+        // (display layers omit them, never invent values).
+        let src = "from ataraxiatl.tl.types import Message\n\
+                   from .. import loader, utils\n\n\
+                   @loader.tds\nclass XCdnMod(loader.Module):\n    \
+                   \"\"\"Upload files to CDN\"\"\"\n    \
+                   strings = {\"name\": \"xcdn\", \"hi\": f\"x{1}\"}\n";
+        let m = module_metadata(src);
+        assert_eq!(m.name.as_deref(), Some("xcdn"));
+        assert_eq!(m.description, "Upload files to CDN");
+        assert_eq!(m.version, "?.?.?");
+        assert_eq!(m.author, "unknown");
+        // Class attrs appear later -> picked up.
+        let src = format!("{src}    version = \"2.0\"\n    author = \"@me\"\n");
+        let m = module_metadata(&src);
+        assert_eq!(m.version, "2.0");
+        assert_eq!(m.author, "@me");
+    }
+
+    #[test]
+    fn strip_empty_meta_omits_placeholders() {
+        let text = "<b>Module</b> <code>xcdn</code> <b>loaded!</b> \
+                    (<code>?.?.?</code>) x\n\
+                    <blockquote>desc</blockquote>\n\
+                    <blockquote>Author: unknown</blockquote>\n";
+        let out = strip_empty_meta(text, "?.?.?", "unknown");
+        assert!(!out.contains("?.?.?"), "{out}");
+        assert!(!out.contains("unknown"), "{out}");
+        assert!(out.contains("desc"), "{out}");
+        let kept = strip_empty_meta(
+            "(<code>1.0</code>) <blockquote>Author: @me</blockquote>",
+            "1.0", "@me");
+        assert!(kept.contains("1.0") && kept.contains("@me"));
+    }
+
+    #[test]
     fn framework_detection() {
         assert_eq!(detect_framework("HOTARU = {}\n"), "hotaru");
         assert_eq!(detect_framework("from ataraxia import loader\n"), "ataraxia");
@@ -1652,6 +1798,34 @@ mod tests {
         assert_eq!(detect_framework("x = 'pyrogram'\n"), "mcub");
         assert_eq!(detect_framework("import pyrogramx\n"), "mcub");
         assert_eq!(detect_framework("from .. import loader, utils\n"), "hikka");
+        // XCdn shape: relative loader + ataraxiatl = Ataraxia.
+        assert_eq!(
+            detect_framework(
+                "from ataraxiatl.errors import FloodWaitError\n\
+                 from ataraxiatl.tl.types import Message\n\
+                 from .. import loader, utils\n"),
+            "ataraxia");
+        for (tl, fw) in [("elystl", "elys"), ("hikkatl", "hikka"),
+                         ("herokutl", "heroku"),
+                         ("pixelazertl", "pixelazer")] {
+            assert_eq!(
+                detect_framework(&format!(
+                    "from {tl}.tl.types import Message\n\
+                     from .. import loader, utils\n")),
+                fw, "{tl}");
+        }
+        assert_eq!(detect_framework("import ataraxiatlx\n"), "mcub");
+        assert_eq!(detect_framework("x = 'ataraxiatl'\n"), "mcub");
+        // Username format (Telethon local validation).
+        assert_eq!(valid_username("@durov").as_deref(), Some("durov"));
+        assert_eq!(valid_username("https://t.me/durov/12").as_deref(),
+                   Some("durov"));
+        assert_eq!(valid_username("t.me/Durov").as_deref(), Some("Durov"));
+        for bad in ["]\u{00f7},>#", "ab", "1abcde", "_abcde", "a b c d e",
+                    "@", "", "abcd!", "a23456789012345678901234567890123"] {
+            assert_eq!(valid_username(bad), None, "{bad:?}");
+        }
+        assert!(cannot_find_entity("x").contains("Cannot find"));
         assert_eq!(detect_framework("# scope: heroku_min 2.0.0\nfrom .. import loader\n"), "heroku");
     }
 

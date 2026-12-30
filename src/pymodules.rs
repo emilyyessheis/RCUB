@@ -1506,6 +1506,7 @@ import pathlib
 import random
 import re
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -1521,8 +1522,8 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.16"
-_VERSION_TUPLE = (2, 4, 16)
+_VERSION = "2.4.17"
+_VERSION_TUPLE = (2, 4, 17)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
 
@@ -2478,6 +2479,12 @@ def _media_from_value(value):
     if isinstance(value, _Media):
         return value
     if isinstance(value, dict):
+        if isinstance(value.get("photo"), dict) and \
+                value.get("kind") in (None, "photo"):
+            value = value["photo"]
+        elif isinstance(value.get("document"), dict) and \
+                value.get("kind") in (None, "document"):
+            value = value["document"]
         kind = str(value.get("kind") or value.get("type") or "media")
         return _MEDIA_CLASSES.get(kind, _Media)(value, kind)
     if isinstance(value, str) and value:
@@ -2486,24 +2493,220 @@ def _media_from_value(value):
     return _Media({}, "media")
 
 
-class _FileInfo:
-    """event.file: name/mime/ext/size/duration/width/height."""
+def _attr_field(media, cls_name, field):
+    for attr in getattr(media, "attributes", None) or ():
+        if type(attr).__name__ == cls_name:
+            value = getattr(attr, field, None)
+            if value is not None:
+                return value
+    return None
 
-    def __init__(self, media):
-        self.media = media
-        self.id = getattr(media, "id", None)
-        self.name = getattr(media, "name", None)
-        self.mime_type = getattr(media, "mime_type", None)
-        self.size = getattr(media, "size", None)
-        self.duration = getattr(media, "duration", None)
-        self.width = getattr(media, "width", None)
-        self.height = getattr(media, "height", None)
+
+class File:
+    """ataraxiatl.tl.custom.file.File / Telethon custom File:
+    File(photo|document|message_media) -> name/size/mime_type/ext/
+    title/performer/duration/width/height/id/emoji from the media
+    and its document attributes. Also event.file."""
+
+    def __init__(self, media=None):
+        inner = media
+        # MessageMedia* wrapper / Event -> the photo/document inside.
+        for slot in ("document", "photo"):
+            candidate = getattr(inner, slot, None)
+            if isinstance(candidate, _Media):
+                inner = candidate
+                break
+        self.media = inner
+        self.id = getattr(inner, "id", None)
+        self.name = getattr(inner, "name", None) or _attr_field(
+            inner, "DocumentAttributeFilename", "file_name")
+        self.mime_type = getattr(inner, "mime_type", None)
+        self.size = getattr(inner, "size", None)
+        self.duration = getattr(inner, "duration", None) \
+            or _attr_field(inner, "DocumentAttributeAudio", "duration") \
+            or _attr_field(inner, "DocumentAttributeVideo", "duration")
+        self.width = getattr(inner, "width", None) \
+            or _attr_field(inner, "DocumentAttributeVideo", "w") \
+            or _attr_field(inner, "DocumentAttributeImageSize", "w")
+        self.height = getattr(inner, "height", None) \
+            or _attr_field(inner, "DocumentAttributeVideo", "h") \
+            or _attr_field(inner, "DocumentAttributeImageSize", "h")
+        self.title = getattr(inner, "title", None) or _attr_field(
+            inner, "DocumentAttributeAudio", "title")
+        self.performer = getattr(inner, "performer", None) \
+            or _attr_field(inner, "DocumentAttributeAudio", "performer")
+        self.emoji = getattr(inner, "alt", None) or _attr_field(
+            inner, "DocumentAttributeSticker", "alt") or _attr_field(
+            inner, "DocumentAttributeCustomEmoji", "alt")
+        self.animated = bool(getattr(inner, "animated", False))
         name = self.name or ""
         self.ext = ("." + name.rsplit(".", 1)[-1].lower()
-                    if "." in name else None)
+                    if "." in name else
+                    ".jpg" if isinstance(inner, Photo) else None)
 
     def __bool__(self):
         return self.media is not None
+
+    def __repr__(self):
+        return "File(name=%r, size=%r, mime_type=%r)" % (
+            self.name, self.size, self.mime_type)
+
+
+_FileInfo = File
+
+
+class WebPage(_TLObject):
+    """tl.types.WebPage: url/photo/document/attributes/title/..."""
+
+    _fields = ("id", "url", "display_url", "type", "site_name",
+               "title", "description", "photo", "embed_url",
+               "embed_type", "embed_width", "embed_height",
+               "duration", "author", "document", "cached_page",
+               "attributes")
+
+    def __init__(self, data=None, **fields):
+        data = dict(data) if isinstance(data, dict) else {}
+        data.update(fields)
+        self.id = data.get("id") or 0
+        self.url = data.get("url")
+        self.display_url = data.get("display_url") or self.url
+        self.type = data.get("type")
+        self.site_name = data.get("site_name")
+        self.title = data.get("title")
+        self.description = data.get("description")
+        self.photo = _media_from_value(data.get("photo")) \
+            if data.get("photo") else None
+        self.document = _media_from_value(data.get("document")) \
+            if data.get("document") else None
+        self.author = data.get("author")
+        self.duration = data.get("duration")
+        self.embed_url = data.get("embed_url")
+        self.attributes = [
+            _tl_value_from_dict(a) if isinstance(a, dict) else a
+            for a in (data.get("attributes") or [])]
+        self._data = data
+
+
+class MessageMediaPhoto(Photo):
+    """tl.types.MessageMediaPhoto: .photo (Photo), .video (live
+    photo Document or None), .spoiler/.ttl_seconds. Inherits Photo
+    so legacy media.id/kind/name access keeps working."""
+
+    _fields = ("spoiler", "photo", "ttl_seconds", "live_photo",
+               "video")
+
+    def __init__(self, data=None, kind=None, *args, **fields):
+        if isinstance(data, dict) and isinstance(
+                data.get("photo"), dict):
+            inner = data["photo"]
+            video = data.get("video")
+            super().__init__(inner, "photo")
+            self.photo = Photo(inner, "photo")
+            self.video = _media_from_value(video) if video else None
+            self.spoiler = bool(data.get("spoiler"))
+            self.ttl_seconds = data.get("ttl_seconds")
+            self.live_photo = bool(data.get("live_photo") or video)
+            self._data = inner
+        else:
+            super().__init__(data, kind or "photo", *args, **fields)
+            self.photo = Photo(self._data, "photo")
+            self.video = _media_from_value(fields.get("video")) \
+                if fields.get("video") else None
+            self.spoiler = bool(fields.get("spoiler", self.spoiler))
+            self.ttl_seconds = fields.get("ttl_seconds")
+            self.live_photo = bool(fields.get("live_photo"))
+
+
+class MessageMediaDocument(Document):
+    """tl.types.MessageMediaDocument: .document (Document)."""
+
+    _fields = ("nopremium", "spoiler", "video", "round", "voice",
+               "document", "alt_documents", "video_cover",
+               "video_timestamp", "ttl_seconds")
+
+    def __init__(self, data=None, kind=None, *args, **fields):
+        if isinstance(data, dict) and isinstance(
+                data.get("document"), dict):
+            inner = data["document"]
+            super().__init__(inner, inner.get("kind") or kind
+                             or "document")
+            self.document = Document(
+                inner, inner.get("kind") or "document")
+            self._data = inner
+        else:
+            super().__init__(data, kind, *args, **fields)
+            self.document = Document(self._data, self.kind)
+        self.ttl_seconds = fields.get("ttl_seconds") \
+            if fields else (data.get("ttl_seconds")
+                            if isinstance(data, dict) else None)
+
+
+class MessageMediaWebPage(_Media):
+    """tl.types.MessageMediaWebPage: .webpage (WebPage)."""
+
+    _fields = ("force_large_media", "force_small_media", "manual",
+               "safe", "webpage")
+
+    def __init__(self, data=None, kind=None, *args, **fields):
+        data = dict(data) if isinstance(data, dict) else {}
+        super().__init__(data, "webpage")
+        page = data.get("webpage")
+        self.webpage = page if isinstance(page, WebPage) else \
+            WebPage(page if isinstance(page, dict) else data)
+        self.url = self.webpage.url
+        self.force_large_media = bool(data.get("force_large_media"))
+        self.force_small_media = bool(data.get("force_small_media"))
+
+
+class MessageMediaPaidMedia(_Media):
+    """tl.types.MessageMediaPaidMedia: .extended_media items each
+    carry .media (MessageMediaPhoto/Document or preview)."""
+
+    _fields = ("stars_amount", "extended_media")
+
+    def __init__(self, data=None, kind=None, *args, **fields):
+        data = dict(data) if isinstance(data, dict) else {}
+        super().__init__(data, "paid_media")
+        self.stars_amount = data.get("stars_amount")
+        self.extended_media = []
+        for item in data.get("extended_media") or []:
+            if isinstance(item, dict):
+                media = _message_media_from_value(
+                    item.get("media") or item)
+                self.extended_media.append(types.SimpleNamespace(
+                    media=media,
+                    w=item.get("w"), h=item.get("h"),
+                    duration=item.get("duration")))
+            else:
+                self.extended_media.append(item)
+
+
+def _message_media_from_value(value):
+    """Rust media dict -> Telethon MessageMedia* wrapper (isinstance
+    checks in modules must hold), inner Photo/Document inside."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, (MessageMediaPhoto, MessageMediaDocument,
+                          MessageMediaWebPage,
+                          MessageMediaPaidMedia)):
+        return value
+    if isinstance(value, _Media):
+        if isinstance(value, Photo):
+            return MessageMediaPhoto(value._data, "photo")
+        return MessageMediaDocument(value._data, value.kind)
+    if isinstance(value, dict):
+        kind = str(value.get("kind") or value.get("type") or "media")
+        if kind == "photo":
+            return MessageMediaPhoto(value, "photo")
+        if kind == "webpage":
+            return MessageMediaWebPage(value)
+        if kind in ("paid_media", "paid"):
+            return MessageMediaPaidMedia(value)
+        if kind in ("document", "sticker", "video", "audio",
+                    "voice", "gif", "animation"):
+            return MessageMediaDocument(value, kind)
+        return _media_from_value(value)
+    return _media_from_value(value)
 
 
 class InputPeerUser(_TLObject):
@@ -2550,11 +2753,46 @@ class InputPeerSelf(InputPeerUser):
 
 
 class TotalList(list):
-    """get_dialogs/get_participants result with .total (Telethon)."""
+    """Telethon TotalList: get_messages/get_dialogs/get_participants/
+    get_profile_photos/get_stories results carry .total (the full
+    count, which may exceed len() when limit cut the page)."""
 
     def __init__(self, items=(), total=None):
         super().__init__(items)
         self.total = int(total) if total is not None else len(self)
+
+
+class _AsyncIter:
+    """Telethon iter_* result: async iterator with .total (known
+    after the first fetch; the sidecar fetches one page per RPC, so
+    it is set as soon as iteration starts)."""
+
+    def __init__(self, coro_factory):
+        self._factory = coro_factory
+        self._items = None
+        self._index = 0
+        self.total = None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._items is None:
+            result = await self._factory()
+            if isinstance(result, TotalList):
+                self.total = result.total
+                self._items = list(result)
+            else:
+                self._items = list(result or [])
+                self.total = len(self._items)
+        if self._index >= len(self._items):
+            raise StopAsyncIteration
+        item = self._items[self._index]
+        self._index += 1
+        return item
+
+    async def collect(self):
+        return [item async for item in self]
 
 
 class Dialog:
@@ -4695,6 +4933,14 @@ class FloodWaitError(RPCError):
     pass
 
 
+class FloodPremiumWaitError(FloodWaitError):
+    pass
+
+
+class SlowModeWaitError(FloodWaitError):
+    pass
+
+
 class RcubUnsupportedRawError(RPCError):
     pass
 
@@ -4708,6 +4954,8 @@ def _rpc_error_class(name):
 
 
 _RPC_ERROR_CLASSES = {"RPCError": RPCError, "FloodWaitError": FloodWaitError,
+                      "FloodPremiumWaitError": FloodPremiumWaitError,
+                      "SlowModeWaitError": SlowModeWaitError,
                       "RcubUnsupportedRawError": RcubUnsupportedRawError}
 for _err_name in (
         "UsernameOccupiedError", "UsernameInvalidError",
@@ -4718,7 +4966,8 @@ for _err_name in (
         "ChatAdminRequiredError", "UserNotParticipantError",
         "MessageNotModifiedError", "PeerIdInvalidError",
         "ChatIdInvalidError", "UserIdInvalidError", "BotMethodInvalidError",
-        "SlowModeWaitError", "ChatSendMediaForbiddenError",
+        "ChatSendMediaForbiddenError", "MediaCaptionTooLongError",
+        "ServerError", "TimedOutError", "TimeoutError",
         "MediaEmptyError", "FileReferenceExpiredError"):
     _rpc_error_class(_err_name)
 
@@ -4749,8 +4998,9 @@ def _raise_rpc_error(error):
                 seconds = int(match.group(1))
                 break
         if "SLOW" in upper:
-            raise _rpc_error_class("SlowModeWaitError")(
-                text, seconds=seconds)
+            raise SlowModeWaitError(text, seconds=seconds)
+        if "PREMIUM" in upper:
+            raise FloodPremiumWaitError(text, seconds=seconds)
         raise FloodWaitError(text, seconds=seconds)
     code = re.search(r"\b([A-Z][A-Z0-9_]{3,})\b", text)
     if code:
@@ -5928,6 +6178,41 @@ def _chat_id_from_ref(ref, default=None):
     return entity_id if isinstance(entity_id, int) else default
 
 
+_USERNAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{4,31}")
+
+
+def _valid_username(raw):
+    """Telethon username format after stripping @/t.me forms:
+    [a-zA-Z][a-zA-Z0-9_]{4,31}, else None (no RPC may be spent)."""
+    if not isinstance(raw, str):
+        return None
+    name = raw.strip()
+    for prefix in ("https://t.me/", "http://t.me/",
+                   "https://telegram.me/", "http://telegram.me/",
+                   "t.me/", "telegram.me/"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+            break
+    name = name.lstrip("@").split("/")[0].split("?")[0].split("#")[0]
+    return name if _USERNAME_RE.fullmatch(name) else None
+
+
+def _filter_name(value):
+    """InputMessagesFilter* instance/class/str -> bare filter name
+    Rust maps to the TL constructor (None = no filter)."""
+    if value is None:
+        return None
+    name = value if isinstance(value, str) else type(value).__name__ \
+        if not isinstance(value, type) else value.__name__
+    name = name.removeprefix("InputMessagesFilter")
+    return name or None
+
+
+def _cannot_find(entity):
+    return ValueError(
+        'Cannot find any entity corresponding to "%s"' % (entity,))
+
+
 def _peer_ref_fields(ref):
     """RPC peer selector: {"chat_id": marked} or {"username": name} or
     {"phone": ...} or {"invite_hash": ...}."""
@@ -5946,12 +6231,18 @@ def _peer_ref_fields(ref):
             return {"invite_hash": invite.group(1)}
         if re.fullmatch(r"\+?\d[\d\s()-]{6,}\d", text):
             return {"phone": re.sub(r"[\s()-]", "", text)}
-        return {"username": text.lstrip("@")
-                .removeprefix("https://t.me/").removeprefix("http://t.me/")
-                .removeprefix("t.me/").split("/")[0].split("?")[0]}
+        username = _valid_username(text)
+        if username:
+            return {"username": username}
+        # Not a username/phone/invite/id: Telethon raises locally,
+        # never a contacts.resolveUsername RPC (USERNAME_INVALID).
+        return {"invalid_entity": text}
     username = getattr(ref, "username", None)
     if username:
-        return {"username": username}
+        valid = _valid_username(str(username))
+        if valid:
+            return {"username": valid}
+        return {"invalid_entity": str(username)}
     return {"chat_id": chat_id or 0}
 
 
@@ -6097,6 +6388,13 @@ def _tl_value_from_dict(data):
                 "PeerChannel": PeerChannel}.get(data.get("type"))
     if peer_cls is not None and "id" in data and not type_name:
         return peer_cls(data.get("id") or 0)
+    if data.get("kind") in ("photo", "document", "sticker", "video",
+                            "audio", "voice", "gif", "webpage",
+                            "paid_media") and not (
+            data.get("__type__") or data.get("__stub__")):
+        return _message_media_from_value(data) \
+            if data.get("kind") in ("webpage", "paid_media") \
+            else _media_from_value(data)
     fields = {}
     for key, item in data.items():
         if key in ("__type__", "__stub__", "type_name", "__raw__"):
@@ -6107,6 +6405,16 @@ def _tl_value_from_dict(data):
         elif key == "message" and isinstance(item, dict) \
                 and ("text" in item or "chat_id" in item):
             fields[key] = _event_from_dict(item)
+        elif key in ("document", "sticker", "music") \
+                and isinstance(item, dict):
+            fields[key] = Document(item, item.get("kind")
+                                   or "document")
+        elif key in ("photo", "video") and isinstance(item, dict):
+            fields[key] = _media_from_value(item)
+        elif key == "media" and isinstance(item, dict):
+            fields[key] = _message_media_from_value(item)
+        elif key == "webpage" and isinstance(item, dict):
+            fields[key] = WebPage(item)
         elif key.isidentifier():
             fields[key] = _tl_value_from_dict(item)
     factory = globals().get("_tl_type_class")
@@ -6195,7 +6503,8 @@ class Event(_TLObject):
         self.id = int(message_id or extra.get("message_id")
                       or extra.get("id") or 0)
         self.date = _tl_datetime(extra.get("date"))
-        self.media = _media_from_value(extra.get("media"))
+        self.media = _message_media_from_value(extra.get("media"))
+        self.noforwards = bool(extra.get("noforwards"))
         for slot in ("photo", "video", "document", "audio", "voice",
                      "sticker", "gif"):
             value = _media_from_value(extra.get(slot))
@@ -6213,13 +6522,21 @@ class Event(_TLObject):
                 elif slot == "voice" and self.media.voice:
                     value = self.media
             setattr(self, slot, value)
+        if self.document is not None and not isinstance(
+                self.document, Document):
+            self.document = Document(self.document._data,
+                                     self.document.kind)
+        if self.photo is not None and not isinstance(self.photo, Photo):
+            self.photo = Photo(self.photo._data, "photo")
         if self.media is None:
             for slot in ("photo", "video", "document", "audio", "voice",
                          "sticker", "gif"):
                 if getattr(self, slot) is not None:
                     self.media = getattr(self, slot)
                     break
-        self.file = _FileInfo(self.media) if self.media is not None else None
+        self.file = File(self.media) if isinstance(
+            self.media, (MessageMediaPhoto, MessageMediaDocument)) \
+            else None
         self.action = _action_from_value(extra.get("action"))
         self.grouped_id = extra.get("grouped_id")
         fwd = extra.get("fwd_from")
@@ -6519,6 +6836,14 @@ class Event(_TLObject):
 
     async def download_media(self, file=None, *args, **kwargs):
         return await _CLIENT.download_media(self, file, **kwargs)
+
+    async def get_input_chat(self):
+        chat = await self.get_chat()
+        return chat.input_entity
+
+    async def get_input_sender(self):
+        sender = await self.get_sender()
+        return sender.input_entity
 
     async def get_chat(self):
         try:
@@ -6961,7 +7286,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.16"})
+        url, headers={"User-Agent": "RCUB/2.4.17"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -7573,7 +7898,26 @@ class _RichBlock:
         return _rich_plain_text(self._data)
 
     def to_dict(self):
-        return _serialize_rich_node(self._data)
+        """Telethon TLObject.to_dict form: {"_": "PageBlockPhoto",
+        "photo_id": ...} recursively (modules walk it for refs)."""
+        def convert(value):
+            if isinstance(value, _RichBlock):
+                return value.to_dict()
+            if isinstance(value, dict):
+                fields = value.get("fields") if isinstance(
+                    value.get("fields"), dict) else value
+                name = value.get("__stub__") or value.get("__type__") \
+                    or value.get("type")
+                out = {"_": name} if name else {}
+                for k, v in fields.items():
+                    if k not in ("__stub__", "__type__", "type",
+                                 "fields", "args", "kwargs", "module"):
+                        out[k] = convert(v)
+                return out
+            if isinstance(value, list):
+                return [convert(v) for v in value]
+            return value
+        return convert(self._data)
 
     def __repr__(self):
         return "%s(%s)" % (self.__tl_type__,
@@ -7643,8 +7987,13 @@ class _RichMessage:
                 or fields.get("rich_markdown")
             self.blocks = [_RichBlock(b) if isinstance(b, dict) else b
                            for b in (fields.get("blocks") or [])]
-            self.photos = fields.get("photos") or []
-            self.documents = fields.get("documents") or []
+            self.photos = [
+                Photo(v, "photo") if isinstance(v, dict) else v
+                for v in (fields.get("photos") or [])]
+            self.documents = [
+                Document(v, v.get("kind") or "document")
+                if isinstance(v, dict) else v
+                for v in (fields.get("documents") or [])]
             self.users = fields.get("users") or []
             self.rtl = bool(fields.get("rtl"))
             self.noautolink = bool(fields.get("noautolink"))
@@ -9599,6 +9948,8 @@ _RAW_FIELDS = {
         "from_peer", "id", "to_peer", "silent", "background",
         "with_my_score", "drop_author", "drop_media_captions",
         "random_id", "schedule_date", "send_as", "noforwards"),
+    ("users", "GetSavedMusicRequest"): ("id", "offset", "limit",
+                                         "hash"),
     ("users", "GetFullUserRequest"): ("id",),
     ("users", "GetUsersRequest"): ("id",),
     ("photos", "UploadProfilePhotoRequest"): ("file", "video",
@@ -9873,6 +10224,8 @@ def _raw_value(value):
             or "telethon" in type(value).__module__ \
             or "herokutl" in type(value).__module__ \
             or "hikkatl" in type(value).__module__ \
+            or "ataraxiatl" in type(value).__module__ \
+            or "elystl" in type(value).__module__ \
             or "pixelazertl" in type(value).__module__:
         return {"__stub__": cls_name,
                 "module": type(value).__module__,
@@ -9974,9 +10327,20 @@ def _raw_result(result):
         elif key == "messages":
             fields[key] = _messages_from_result(value)
         elif key == "documents" and isinstance(value, list):
-            fields[key] = [_media_from_value(
-                dict(v, kind=v.get("kind") or "document")
-                if isinstance(v, dict) else v) for v in value]
+            fields[key] = [
+                Document(v, v.get("kind") or "document")
+                if isinstance(v, dict) else v for v in value]
+        elif key == "photos" and isinstance(value, list):
+            fields[key] = [
+                Photo(v, "photo") if isinstance(v, dict) else v
+                for v in value]
+        elif key in ("document", "sticker", "photo", "video",
+                     "music") and isinstance(value, dict):
+            fields[key] = _media_from_value(value) \
+                if key in ("photo", "video") else Document(
+                    value, value.get("kind") or "document")
+        elif key == "media" and isinstance(value, dict):
+            fields[key] = _message_media_from_value(value)
         elif key in ("user", "chat", "channel") \
                 and isinstance(value, dict):
             fields[key] = Entity.from_dict(value)
@@ -10572,11 +10936,13 @@ class _ClientProxy(_ClientType):
             cached = _STATE.entity_cache[chat_id]
             if cached.username or cached.title or cached.first_name:
                 return cached
-        result = await _rpc({
-            "kind": "get_entity", **_peer_ref_fields(entity)})
+        fields = _peer_ref_fields(entity)
+        if "invalid_entity" in fields:
+            raise _cannot_find(entity)
+        result = await _rpc({"kind": "get_entity", **fields})
         resolved = Entity.from_dict(result)
         if not resolved.id:
-            raise RPCError("get_entity: cannot resolve %r" % (entity,))
+            raise _cannot_find(entity)
         return resolved
 
     async def get_input_entity(self, entity, *args, **kwargs):
@@ -10593,6 +10959,10 @@ class _ClientProxy(_ClientType):
         return (await self.get_entity(entity)).chat_id
 
     async def get_messages(self, entity, *args, **kwargs):
+        """Telethon get_messages: TotalList with .total; limit=0 is a
+        count-only query (empty list, real total), filter/search/
+        from_user/min_id/max_id/offset_date/reply_to go to the server
+        (messages.search / getReplies), not a local substring scan."""
         ids = kwargs.get("ids")
         if ids is not None:
             single = isinstance(ids, int)
@@ -10602,29 +10972,39 @@ class _ClientProxy(_ClientType):
             messages = _messages_from_result(result, self._collector())
             if single:
                 return messages[0] if messages else None
-            return messages
-        limit = kwargs.get("limit") or (args[0] if args else 1)
-        result = await _rpc({
-            "kind": "iter_messages", **_peer_ref_fields(entity),
-            "limit": int(limit or 1),
-            "offset_id": int(kwargs.get("offset_id") or 0),
-            "search": kwargs.get("search")})
-        return _messages_from_result(result, self._collector())
-
-    async def iter_messages(self, entity, *args, **kwargs):
-        limit = kwargs.get("limit")
-        if limit is None and args:
+            total = result.get("total") if isinstance(result, dict) \
+                else None
+            return TotalList(messages, total)
+        if "limit" in kwargs:
+            limit = kwargs.get("limit")
+        elif args:
             limit = args[0]
+        else:
+            limit = 1
+        # Telethon: limit=None means "all" (sidecar cap 1000/page RPC;
+        # Rust paginates), limit=0 means count only.
         result = await _rpc({
             "kind": "iter_messages", **_peer_ref_fields(entity),
-            "limit": int(limit) if limit else 100,
+            "limit": None if limit is None else int(limit),
             "offset_id": int(kwargs.get("offset_id") or 0),
+            "offset_date": _schedule_value(kwargs.get("offset_date")),
             "min_id": int(kwargs.get("min_id") or 0),
             "max_id": int(kwargs.get("max_id") or 0),
             "search": kwargs.get("search"),
+            "filter": _filter_name(kwargs.get("filter")),
+            "from_user": _peer_ref_fields(kwargs["from_user"])
+            if kwargs.get("from_user") is not None else None,
+            "reply_to": kwargs.get("reply_to"),
             "reverse": bool(kwargs.get("reverse"))})
-        for message in _messages_from_result(result, self._collector()):
-            yield message
+        messages = _messages_from_result(result, self._collector())
+        total = result.get("total") if isinstance(result, dict) else None
+        return TotalList(messages, total)
+
+    def iter_messages(self, entity, *args, **kwargs):
+        if "limit" not in kwargs and not args:
+            kwargs["limit"] = None
+        return _AsyncIter(
+            lambda: self.get_messages(entity, *args, **kwargs))
 
     async def get_dialogs(self, *args, **kwargs):
         limit = kwargs.get("limit")
@@ -10646,9 +11026,8 @@ class _ClientProxy(_ClientType):
             items, total = result or [], None
         return TotalList([Dialog(d) for d in items], total)
 
-    async def iter_dialogs(self, *args, **kwargs):
-        for dialog in await self.get_dialogs(*args, **kwargs):
-            yield dialog
+    def iter_dialogs(self, *args, **kwargs):
+        return _AsyncIter(lambda: self.get_dialogs(*args, **kwargs))
 
     async def get_participants(self, entity, *args, **kwargs):
         limit = kwargs.get("limit")
@@ -10690,10 +11069,53 @@ class _ClientProxy(_ClientType):
             participants.append(user)
         return TotalList(participants, total)
 
-    async def iter_participants(self, entity, *args, **kwargs):
-        for participant in await self.get_participants(
-                entity, *args, **kwargs):
-            yield participant
+    def iter_participants(self, entity, *args, **kwargs):
+        return _AsyncIter(
+            lambda: self.get_participants(entity, *args, **kwargs))
+
+    async def get_stories(self, entity, *args, **kwargs):
+        """ataraxiatl get_stories: active (default), pinned=True,
+        archived=True, or ids=[...]; TotalList[StoryItem|Skipped]."""
+        ids = kwargs.get("ids")
+        limit = kwargs.get("limit")
+        if limit is None and args:
+            limit = args[0]
+        result = await _rpc({
+            "kind": "get_stories", **_peer_ref_fields(entity),
+            "limit": int(limit) if limit else None,
+            "archived": bool(kwargs.get("archived")),
+            "pinned": bool(kwargs.get("pinned")),
+            "ids": [int(i) for i in ids] if ids else None})
+        items = result.get("stories") if isinstance(result, dict) \
+            else result
+        stories = [_tl_value_from_dict(v) if isinstance(v, dict)
+                   else v for v in (items or [])]
+        total = result.get("total") if isinstance(result, dict) \
+            else None
+        return TotalList(stories, total)
+
+    def iter_stories(self, entity, *args, **kwargs):
+        return _AsyncIter(
+            lambda: self.get_stories(entity, *args, **kwargs))
+
+    async def get_saved_gifts(self, entity, *args, **kwargs):
+        limit = kwargs.get("limit")
+        if limit is None and args:
+            limit = args[0]
+        result = await _rpc({
+            "kind": "get_saved_gifts", **_peer_ref_fields(entity),
+            "limit": int(limit) if limit else None})
+        items = result.get("gifts") if isinstance(result, dict) \
+            else result
+        gifts = [_tl_value_from_dict(v) if isinstance(v, dict)
+                 else v for v in (items or [])]
+        total = result.get("total") if isinstance(result, dict) \
+            else None
+        return TotalList(gifts, total)
+
+    def iter_saved_gifts(self, entity, *args, **kwargs):
+        return _AsyncIter(
+            lambda: self.get_saved_gifts(entity, *args, **kwargs))
 
     async def get_permissions(self, entity, user=None, **kwargs):
         if user is None:
@@ -10900,28 +11322,73 @@ class _ClientProxy(_ClientType):
         return forwarded
 
     async def download_media(self, message, file=None, **kwargs):
+        """Telethon download_media: message/Event, Photo/Document,
+        MessageMedia* wrapper, story/gift/music media; file may be a
+        path, bytes, or a file-like object; progress_callback(current,
+        total) is called (awaited when async) while copying into a
+        file-like. workers= is accepted (grammers downloads big
+        files concurrently itself; the exact worker count is not
+        controllable through the RPC)."""
         if file is None:
             file = kwargs.get("file")
         want_bytes = file is bytes or kwargs.get("as_bytes")
-        path = None
-        if isinstance(file, (str, pathlib.PurePath)):
-            path = str(file)
+        file_like = hasattr(file, "write") and not isinstance(
+            file, (str, pathlib.PurePath))
+        path = str(file) if isinstance(
+            file, (str, pathlib.PurePath)) else None
+        progress = kwargs.get("progress_callback")
+        media = None
         if isinstance(message, Event):
             action = {"kind": "download_media",
                       "chat_id": message.chat_id,
                       "message_id": message.id}
             media = message.media
+            # Webpage/paid/rich media has no single downloadable
+            # message media in grammers: hand Rust the inner ref.
+            inner = getattr(media, "document", None) or getattr(
+                media, "photo", None)
+            if isinstance(media, (MessageMediaWebPage,
+                                  MessageMediaPaidMedia)) \
+                    and isinstance(inner, _Media):
+                action["media_ref"] = inner.to_dict()
         elif isinstance(message, _Media):
+            inner = getattr(message, "document", None) or getattr(
+                message, "photo", None) or message
             action = {"kind": "download_media",
                       "chat_id": kwargs.get("chat_id"),
                       "message_id": kwargs.get("message_id"),
+                      "media_ref": inner.to_dict()}
+            media = inner
+        elif isinstance(message, (Photo, Document)):
+            action = {"kind": "download_media",
                       "media_ref": message.to_dict()}
+            media = message
+        elif getattr(message, "_data", None) is not None or \
+                type(message).__name__ in ("Document", "Photo"):
+            # Registry TL stub carrying fields but no _Media data:
+            # only id/access_hash/file_reference can travel.
+            ref = {"kind": "photo" if type(message).__name__
+                   == "Photo" else "document",
+                   "id": getattr(message, "id", None),
+                   "access_hash": getattr(message, "access_hash", None),
+                   "dc_id": getattr(message, "dc_id", None),
+                   "size": getattr(message, "size", None),
+                   "mime_type": getattr(message, "mime_type", None)}
+            file_reference = getattr(message, "file_reference", None)
+            if isinstance(file_reference, (bytes, bytearray)):
+                ref["file_reference"] = base64.b64encode(
+                    bytes(file_reference)).decode()
+            action = {"kind": "download_media", "media_ref": ref}
             media = message
         else:
             action = {"kind": "download_media",
                       "chat_id": kwargs.get("chat_id"),
                       "message_id": int(message or 0)}
-            media = None
+        tmp_path = None
+        if file_like:
+            fd, tmp_path = tempfile.mkstemp(prefix="rcub_dl_")
+            os.close(fd)
+            path = tmp_path
         action.update({
             "path": path, "want_bytes": bool(want_bytes),
             "thumb": _jsonable(kwargs.get("thumb"))
@@ -10930,18 +11397,54 @@ class _ClientProxy(_ClientType):
             "media_name": getattr(media, "name", None),
             "media_kind": getattr(media, "kind", None),
         })
-        result = await _rpc(action)
-        if isinstance(result, dict):
-            if result.get("data_b64") is not None:
-                return base64.b64decode(result["data_b64"])
-            if want_bytes and result.get("path"):
-                with open(result["path"], "rb") as handle:
-                    return handle.read()
-            return result.get("path") or result
-        if want_bytes and isinstance(result, str):
-            with open(result, "rb") as handle:
-                return handle.read()
-        return result
+        try:
+            result = await _rpc(action)
+            if isinstance(result, dict) and \
+                    result.get("data_b64") is not None:
+                data = base64.b64decode(result["data_b64"])
+                if file_like:
+                    file.write(data)
+                    if progress is not None:
+                        await _maybe_await(progress(len(data),
+                                                    len(data)))
+                    return file
+                return data
+            result_path = result.get("path") \
+                if isinstance(result, dict) else result
+            if file_like:
+                if not result_path or not os.path.exists(result_path):
+                    return None
+                total = os.path.getsize(result_path)
+                done = 0
+                with open(result_path, "rb") as handle:
+                    while True:
+                        chunk = handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        file.write(chunk)
+                        done += len(chunk)
+                        if progress is not None:
+                            await _maybe_await(progress(done, total))
+                if hasattr(file, "flush"):
+                    file.flush()
+                return file
+            if want_bytes and isinstance(result_path, str):
+                with open(result_path, "rb") as handle:
+                    data = handle.read()
+                if progress is not None:
+                    await _maybe_await(progress(len(data), len(data)))
+                return data
+            if progress is not None and isinstance(result_path, str) \
+                    and os.path.exists(result_path):
+                size = os.path.getsize(result_path)
+                await _maybe_await(progress(size, size))
+            return result_path
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     async def download_profile_photo(self, entity, file=None, **kwargs):
         want_bytes = file is bytes
@@ -10973,10 +11476,9 @@ class _ClientProxy(_ClientType):
             dict(item, kind="photo") if isinstance(item, dict) else item)
             for item in items], total)
 
-    async def iter_profile_photos(self, entity, limit=None, **kwargs):
-        for photo in await self.get_profile_photos(entity, limit,
-                                                   **kwargs):
-            yield photo
+    def iter_profile_photos(self, entity, limit=None, **kwargs):
+        return _AsyncIter(
+            lambda: self.get_profile_photos(entity, limit, **kwargs))
 
     async def upload_file(self, file, **kwargs):
         result = await _rpc({"kind": "upload_file",
@@ -14575,7 +15077,11 @@ _TL_EXPLICIT.update({
     "InputPeerUser": InputPeerUser, "InputPeerChat": InputPeerChat,
     "InputPeerChannel": InputPeerChannel,
     "InputPeerSelf": InputPeerSelf,
-    "Document": Document, "Photo": Photo,
+    "Document": Document, "Photo": Photo, "WebPage": WebPage,
+    "MessageMediaPhoto": MessageMediaPhoto,
+    "MessageMediaDocument": MessageMediaDocument,
+    "MessageMediaWebPage": MessageMediaWebPage,
+    "MessageMediaPaidMedia": MessageMediaPaidMedia,
 })
 
 
@@ -14586,7 +15092,7 @@ _TL_HONEST_RESTS = frozenset((
     "events", "extensions", "extensions.html",
     "extensions.markdown", "extensions.richparser",
     "tl.tlobject", "tl.custom.message", "tl.custom.button",
-    "tl.custom.draft",
+    "tl.custom.draft", "tl.custom.file", "custom.file",
 ))
 
 
@@ -15611,6 +16117,44 @@ def _import_real_telethon():
         return None
 
 
+def _get_display_name(entity):
+    if entity is None:
+        return ""
+    title = getattr(entity, "title", None)
+    if title:
+        return title
+    name = " ".join(p for p in (getattr(entity, "first_name", None),
+                                getattr(entity, "last_name", None)) if p)
+    return name or getattr(entity, "username", None) or \
+        _entity_from_ref(entity).name
+
+
+def _get_input_user(entity):
+    """ataraxiatl.utils.get_input_user: Entity/InputPeerUser ->
+    InputUser(user_id, access_hash); self -> InputUserSelf."""
+    if type(entity).__name__ in ("InputUser", "InputUserSelf"):
+        return entity
+    resolved = _entity_from_ref(entity)
+    if resolved.is_self:
+        return _tl_type_class("InputUserSelf")()
+    return _tl_type_class("InputUser")(
+        user_id=resolved.id, access_hash=resolved.access_hash or 0)
+
+
+def _get_input_channel(entity):
+    if type(entity).__name__ == "InputChannel":
+        return entity
+    resolved = _entity_from_ref(entity)
+    return _tl_type_class("InputChannel")(
+        channel_id=resolved.id,
+        access_hash=resolved.access_hash or 0)
+
+
+def _get_input_chat(entity):
+    resolved = _entity_from_ref(entity)
+    return _tl_type_class("InputChat")(chat_id=resolved.id)
+
+
 def _install_telethon_stubs():
     """Canonical stub universe: one class per TL constructor
     (registry, layer 233) shared by every alias top and by
@@ -15634,7 +16178,10 @@ def _install_telethon_stubs():
 
     utils_attrs = {
         "get_peer_id": lambda e: _chat_id_from_ref(e) or 0,
-        "get_display_name": lambda e: _entity_from_ref(e).name,
+        "get_display_name": _get_display_name,
+        "get_input_user": _get_input_user,
+        "get_input_channel": _get_input_channel,
+        "get_input_chat": _get_input_chat,
         "resolve_id": _resolve_id,
         "get_input_peer": lambda e: _entity_from_ref(e).input_entity,
         "get_input_entity": lambda e: _entity_from_ref(e).input_entity,
@@ -15654,6 +16201,7 @@ def _install_telethon_stubs():
     custom_attrs = {
         "Message": Event, "Dialog": Dialog, "Draft": _Draft,
         "Button": _TelethonButton, "RichBuilder": _RichBuilder,
+        "File": File,
     }
     import typing as _typing
     for top in _TELETHON_TOPS:
@@ -15700,6 +16248,8 @@ def _install_telethon_stubs():
                      Button=_TelethonButton)
         _make_module(top + ".tl.custom.draft", stub=True,
                      Draft=_Draft)
+        _make_module(top + ".tl.custom.file", stub=True, File=File)
+        _make_module(top + ".custom.file", stub=True, File=File)
         top_types_mod = _make_module(top + ".types", package=True,
                                      stub=True, **tl_types)
         top_types_mod.__all__ = types_mod.__all__
@@ -18135,6 +18685,14 @@ def _detect_framework_src(src):
                 r"(?m)^\s*from\s+utils\s+import\s+.*"
                 r"\b(?:misc|scripts|db)\b", src):
         return "dragon"
+    # Telethon-fork imports name the framework even with the
+    # relative Hikka form (XCdn: ataraxiatl + from .. import loader
+    # is Ataraxia, not Hikka).
+    for tl, fw in (("ataraxiatl", "ataraxia"), ("elystl", "elys"),
+                   ("hikkatl", "hikka"), ("herokutl", "heroku"),
+                   ("pixelazertl", "pixelazer")):
+        if re.search(r"(?m)^\s*(?:from|import)\s+" + tl + r"\b", src):
+            return fw
     for fw in ("hotaru", "ataraxia", "elys", "pixelazer",
                "heroku", "hikka"):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + fw + r"\b", src) \
@@ -19816,7 +20374,7 @@ mod tests {
             "async def db_get",
             "async def send_message",
             "async def get_me",
-            "async def iter_messages",
+            "def iter_messages",
             "\"load_all\"",
             "\"command\"",
             "\"watcher\"",
@@ -20144,7 +20702,7 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.16:True:"), "got {out}");
+        assert!(out.contains("elys:2.4.17:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -20761,6 +21319,246 @@ modules_help["example"] = {
             .expect("example_edit output");
         assert!(out.contains("dragon example"), "got {out}");
         assert!(out.contains("hi"), "got {out}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+
+    #[tokio::test]
+    async fn xcdn_like_ataraxia_module() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        std::env::set_var("RCUB_OWNER_ID", "777");
+        let base = temp_base("xcdn-like");
+        std::fs::write(
+            base.join("modules_loaded/xcdn_like.py"),
+            r#"
+from .. import loader, utils
+import ataraxiatl
+from ataraxiatl import errors, types
+from ataraxiatl.errors import FloodPremiumWaitError
+from ataraxiatl.tl.custom.file import File
+from ataraxiatl.tl.functions.users import GetSavedMusicRequest
+from ataraxiatl.tl.types import (
+    Document, MessageMediaDocument, MessageMediaPhoto,
+    MessageMediaWebPage, Photo, StarGift, StoryItem,
+)
+from ataraxiatl.utils import get_input_user
+
+assert issubclass(FloodPremiumWaitError, errors.FloodWaitError)
+assert GetSavedMusicRequest is not None
+assert StarGift is not None and StoryItem is not None
+
+@loader.tds
+class XCdnLikeMod(loader.Module):
+    """XCdn-like description from the class docstring."""
+
+    strings = {"name": "xcdn", "hello": "hello {name}"}
+
+    @loader.command()
+    async def xcdnlike(self, message):
+        client = self.client
+        parts = []
+        # Invalid username: clean ValueError, no RPC at all.
+        try:
+            await client.get_entity("]÷,>#")
+            parts.append("bad:no-error")
+        except ValueError as exc:
+            parts.append("bad:%s" % exc)
+        try:
+            await client.get_input_entity("@ab")
+            parts.append("bad2:no-error")
+        except ValueError as exc:
+            parts.append("bad2:%s" % exc)
+        ent = await client.get_entity("@durov")
+        parts.append("ent:%s:%s" % (ent.id, ent.username))
+        parts.append("input:%s" % type(get_input_user(ent)).__name__)
+        # TotalList.total: count-only and page queries.
+        found = await client.get_messages(ent, limit=0)
+        parts.append("count:%s:%s" % (len(found), found.total))
+        page = await client.get_messages(
+            ent, limit=2, filter=types.InputMessagesFilterPhotos)
+        parts.append("page:%s:%s" % (len(page), page.total))
+        it = client.iter_messages(ent, limit=2)
+        seen = [m.id async for m in it]
+        parts.append("iter:%s:%s" % (seen, it.total))
+        by_ids = await client.get_messages(ent, ids=[5, 6])
+        parts.append("ids:%s:%s" % (len(by_ids), by_ids.total))
+        dialogs = await client.get_dialogs(limit=5)
+        parts.append("dialogs:%s" % dialogs.total)
+        stories = await client.get_stories(ent)
+        story = stories[0]
+        parts.append("stories:%s:%s:%s:%s" % (
+            stories.total, type(story).__name__,
+            isinstance(story.media, MessageMediaPhoto),
+            isinstance(story.music, Document)))
+        gifts = await client.get_saved_gifts(ent)
+        gift = gifts[0]
+        parts.append("gifts:%s:%s:%s" % (
+            gifts.total, gift.gift.slug,
+            isinstance(gift.gift.sticker, Document)))
+        # File / media wrappers from a fetched message.
+        msg = page[0]
+        parts.append("media:%s:%s:%s" % (
+            isinstance(msg.media, MessageMediaPhoto),
+            isinstance(msg.photo, Photo),
+            msg.file.name if msg.file else None))
+        doc = Document(
+            id=11, access_hash=22, file_reference=b"ref", date=None,
+            mime_type="audio/mpeg", size=123, dc_id=2,
+            attributes=[])
+        info = File(doc)
+        parts.append("file:%s:%s" % (info.mime_type, info.size))
+        parts.append("prefix:%s" % self.get_prefix())
+        parts.append("strings:%s" % self.strings("hello", name="x"))
+        parts.append("esc:%s" % utils.escape_html("<b>&"))
+        await utils.answer(message, "xcdnlike:" + "|".join(parts))
+"#,
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_handler = Arc::clone(&seen);
+        let handler: ActionHandler = Arc::new(move |action: Value| {
+            let seen = Arc::clone(&seen_handler);
+            Box::pin(async move {
+                seen.lock().unwrap().push(action.clone());
+                let kind = action.get("kind")
+                    .and_then(Value::as_str).unwrap_or("");
+                Ok(match kind {
+                    "get_me" => json!({"id": 777, "chat_id": 777,
+                        "kind": "user", "username": "owner",
+                        "first_name": "Owner"}),
+                    "get_entity" => json!({"id": 4242,
+                        "chat_id": 4242, "kind": "user",
+                        "username": "durov", "first_name": "Pavel",
+                        "access_hash": 999}),
+                    "iter_messages" => {
+                        if action.get("limit").and_then(Value::as_i64)
+                            == Some(0)
+                        {
+                            json!({"messages": [], "total": 42})
+                        } else {
+                            json!({"messages": [
+                                {"id": 5, "chat_id": 4242,
+                                 "sender_id": 4242, "text": "pic",
+                                 "media": {"kind": "photo", "id": 77,
+                                    "access_hash": 1,
+                                    "file_reference": "cmVm",
+                                    "dc_id": 2,
+                                    "sizes": [{"type": "x", "w": 10,
+                                               "h": 10,
+                                               "size": 100}],
+                                    "photo": {"kind": "photo",
+                                              "id": 77,
+                                              "access_hash": 1,
+                                              "file_reference": "cmVm",
+                                              "dc_id": 2,
+                                              "sizes": []}}},
+                                {"id": 6, "chat_id": 4242,
+                                 "sender_id": 777, "text": "second"}],
+                                "total": 42})
+                        }
+                    }
+                    "get_messages" => json!({"messages": [
+                        {"id": 5, "chat_id": 4242, "text": "a"},
+                        {"id": 6, "chat_id": 4242, "text": "b"}],
+                        "total": 2}),
+                    "iter_dialogs" => json!({"dialogs": [
+                        {"id": 4242, "chat_id": 4242, "kind": "user",
+                         "username": "durov"}], "total": 7}),
+                    "get_stories" => json!({"stories": [{
+                        "__type__": "StoryItem", "id": 3,
+                        "date": 1700000000, "expire_date": 1700086400,
+                        "noforwards": true,
+                        "media": {"kind": "photo", "id": 88,
+                            "access_hash": 2,
+                            "file_reference": "cmVm", "dc_id": 2,
+                            "sizes": [],
+                            "photo": {"kind": "photo", "id": 88,
+                                "access_hash": 2,
+                                "file_reference": "cmVm", "dc_id": 2,
+                                "sizes": []}},
+                        "music": {"kind": "audio", "id": 99,
+                            "access_hash": 3,
+                            "file_reference": "cmVm", "dc_id": 2,
+                            "mime_type": "audio/mpeg", "size": 10,
+                            "attributes": []}}],
+                        "total": 1}),
+                    "get_saved_gifts" => json!({"gifts": [{
+                        "__type__": "SavedStarGift", "date": 1700000000,
+                        "gift": {"__type__": "StarGiftUnique",
+                            "id": 1, "gift_id": 2, "title": "Gift",
+                            "slug": "gift-1", "num": 1,
+                            "attributes": [{
+                                "__type__": "StarGiftAttributeModel",
+                                "name": "Model",
+                                "document": {"kind": "sticker",
+                                    "id": 55, "access_hash": 4,
+                                    "file_reference": "cmVm",
+                                    "dc_id": 2,
+                                    "mime_type": "application/x-tgsticker",
+                                    "size": 10, "attributes": []}}],
+                            "sticker": {"kind": "sticker", "id": 56,
+                                "access_hash": 5,
+                                "file_reference": "cmVm", "dc_id": 2,
+                                "mime_type": "application/x-tgsticker",
+                                "size": 10, "attributes": []}}}],
+                        "total": 1}),
+                    _ => json!(true),
+                })
+            })
+        });
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(), Some(handler))
+            .await
+            .unwrap();
+        assert!(py.load_errors().is_empty(),
+                "errors: {:?}", py.load_errors());
+        let meta = py.module_meta();
+        let xcdn = meta.iter().find(|m| m.name == "xcdn")
+            .unwrap_or_else(|| panic!("no xcdn in {meta:?}"));
+        assert_eq!(xcdn.framework, "ataraxia", "meta: {xcdn:?}");
+        assert!(xcdn.description.contains("XCdn-like description"),
+                "description: {xcdn:?}");
+        assert!(xcdn.version.is_empty() || xcdn.version == "?.?.?",
+                "invented version: {xcdn:?}");
+        assert!(xcdn.author.is_empty()
+                || xcdn.author.eq_ignore_ascii_case("unknown"),
+                "invented author: {xcdn:?}");
+        assert!(py.commands().iter().any(|c| c == "xcdnlike"),
+                "commands: {:?}", py.commands());
+        let out = py.dispatch(
+            "xcdnlike", "", ".xcdnlike", 555, 777).await
+            .expect("xcdnlike output");
+        for needle in [
+            "bad:Cannot find any entity corresponding to \"]÷,&gt;#\"",
+            "bad2:Cannot find any entity corresponding to \"@ab\"",
+            "ent:4242:durov",
+            "input:InputUser",
+            "count:0:42",
+            "page:2:42",
+            "iter:[5, 6]:42",
+            "ids:2:2",
+            "dialogs:7",
+            "stories:1:StoryItem:True:True",
+            "gifts:1:gift-1:True",
+            "media:True:True:",
+            "file:audio/mpeg:123",
+            "strings:hello x",
+            "esc:&amp;lt;b&amp;gt;&amp;amp;",
+        ] {
+            assert!(out.contains(needle),
+                    "missing {needle:?} in {out}");
+        }
+        // The invalid usernames never reached RPC.
+        let actions = seen.lock().unwrap().clone();
+        assert!(!actions.iter().any(|a| {
+            a.to_string().contains("]÷,>#")
+                || a.get("username").and_then(Value::as_str)
+                    == Some("ab")
+        }), "invalid username reached RPC: {actions:?}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -21917,7 +22715,7 @@ class ActionsMod(ModuleBase):
     @command("act")
     async def cmd_act(self, event):
         me = await self.client.get_me()
-        ent = await self.client.get_entity("@chan")
+        ent = await self.client.get_entity("@channelname")
         sent = await self.client.send_message(-1004242, "to <b>chan</b>")
         history = [m.text async for m in
                    self.client.iter_messages(ent, limit=2)]

@@ -2846,7 +2846,9 @@ pub fn parse_chat_ref(chat: &Value) -> Result<ChatRef, String> {
     }
     match crate::system::normalize_username(&text) {
         Some(username) => Ok(ChatRef::Username(username)),
-        None => Err(format!("Cannot resolve chat: {text}")),
+        // Invalid username format: no resolveUsername RPC, clean
+        // Telethon-style error.
+        None => Err(crate::loader::cannot_find_entity(&text)),
     }
 }
 

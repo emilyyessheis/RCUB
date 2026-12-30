@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.16";
+pub const VERSION: &str = "2.4.17";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2659,14 +2659,17 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
             get("author"));
         let description = pick(
             live.as_ref().map(|m| m.description.clone()), get("description"));
+        // No invented version/author: a module that declares
+        // neither (XCdn) shows neither in man (the original MCUB
+        // shows ?.?.?/unknown; RCUB omits empty metadata).
         (
-            if version.is_empty() {
-                "?.?.?".into()
+            if version == "?.?.?" {
+                String::new()
             } else {
                 version.trim_start_matches('v').to_string()
             },
-            if author.is_empty() {
-                tr2(lang, "Неизвестно", "Unknown").to_string()
+            if author.eq_ignore_ascii_case("unknown") {
+                String::new()
             } else { author },
             description,
         )
@@ -2674,14 +2677,20 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
     let crystal = man_emoji(&cfg, "man_emoji");
     let alembic = man_emoji(&cfg, "man_emoji_author");
     let tot = tg("5404696015318054899", "▪️");
-    let mut out = if rich {
-        format!(
-            "<p>{crystal} <b>{}</b> <code>v{}</code></p>\n",
-            esc(&entry.name),
-            esc(&version)
-        )
+    let version_part = if version.is_empty() {
+        String::new()
+    } else if rich {
+        format!(" <code>v{}</code>", esc(&version))
     } else {
-        format!("{crystal} <b>{}</b> <code>v{}</code>\n", esc(&entry.name), esc(version.trim_start_matches('v')))
+        format!(" <code>v{}</code>",
+                esc(version.trim_start_matches('v')))
+    };
+    let mut out = if rich {
+        format!("<p>{crystal} <b>{}</b>{version_part}</p>\n",
+                esc(&entry.name))
+    } else {
+        format!("{crystal} <b>{}</b>{version_part}\n",
+                esc(&entry.name))
     };
     let desc = if description.is_empty() { tr2(lang, "Нет описания", "No description").to_string() } else { description };
     out += &format!(
@@ -2934,11 +2943,13 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
             })
             .collect();
     section(&mut out, "Inline command", inline_lines);
-    out += &format!(
-        "<blockquote>{alembic} <b>{}:</b> <i>{}</i></blockquote>",
-        tr2(lang, "Автор", "Author"),
-        esc(&author)
-    );
+    if !author.is_empty() {
+        out += &format!(
+            "<blockquote>{alembic} <b>{}:</b> <i>{}</i></blockquote>",
+            tr2(lang, "Автор", "Author"),
+            esc(&author)
+        );
+    }
     if entry.system {
         let note = format!(
             "{} <b>{}</b>",
@@ -9371,32 +9382,31 @@ pub fn user_modules() -> Vec<String> {
 }
 
 fn parse_module_meta(path: &Path) -> Vec<(String, String)> {
+    // Full metadata parse (header, strings dict, class docstring,
+    // class attrs version/author) — the old 120-line header scan
+    // missed e.g. XCdn (class at line 1172, strings name, docstring
+    // description, no version/author). Placeholders are omitted,
+    // never returned as ?.?.?/unknown.
     let Ok(text) = std::fs::read_to_string(path) else {
         return vec![];
     };
-    let mut meta: Vec<(String, String)> = vec![];
-    for line in text.lines().take(120) {
-        let line = line.trim().trim_start_matches('#').trim();
-        let line = line.strip_prefix("meta ").unwrap_or(line);
-        for key in ["name", "version", "author", "description", "developer"] {
-            for sep in [':', '='] {
-                if let Some(rest) = line.strip_prefix(key).and_then(|r| r.trim_start().strip_prefix(sep)) {
-                    let value = rest
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'' || c == ',')
-                        .to_string();
-                    let key = if key == "developer" { "author" } else { key };
-                    if !value.is_empty()
-                        && value.len() < 200
-                        && !meta.iter().any(|(k, _)| k == key)
-                    {
-                        meta.push((key.to_string(), value));
-                    }
-                }
-            }
-        }
+    let meta = crate::loader::module_metadata(&text);
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(name) = meta.name.filter(|n| !n.is_empty()) {
+        out.push(("name".to_string(), name));
     }
-    meta
+    if !meta.version.is_empty() && meta.version != "?.?.?" {
+        out.push(("version".to_string(), meta.version));
+    }
+    if !meta.author.is_empty()
+        && !meta.author.eq_ignore_ascii_case("unknown")
+    {
+        out.push(("author".to_string(), meta.author));
+    }
+    if !meta.description.is_empty() {
+        out.push(("description".to_string(), meta.description));
+    }
+    out
 }
 
 fn loader_list(lang: &str) -> String {
@@ -10499,8 +10509,8 @@ mod tests {
         // expanded_assets. Foreign repo / traversal tags rejected.
         assert_eq!(
             release_tag_from_url(
-                "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.16"),
-            Some("v2.4.16".into()));
+                "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17"),
+            Some("v2.4.17".into()));
         assert_eq!(
             release_tag_from_url(
                 "https://github.com/hairpin01/MCUB-fork/releases/tag/v9"),
@@ -10548,7 +10558,7 @@ mod tests {
         let mut flow = UpdateFlow::new("en",
             &["check", "download", "verify", "unpack", "install", "restart"]);
         flow.active("check");
-        flow.tag = Some("v2.4.16".into());
+        flow.tag = Some("v2.4.17".into());
         flow.done("check");
         flow.active("download");
         flow.done("download");
@@ -10583,7 +10593,7 @@ mod tests {
         assert!(events[2].contains("Restarting…"), "{}", events[2]);
         assert!(events[3].starts_with("RESTART:"), "{}", events[3]);
         assert!(final_text.contains(
-            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.16</a>"),
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.17</a>"),
             "{final_text}");
         assert!(final_text.contains("<a href=\"tg://emoji?id="),
             "{final_text}");
@@ -10592,23 +10602,23 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.16"), "{after}");
+            "Restart successful! Current version: v2.4.17"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.16"), "{bare}");
+            "Restart successful! Current version: v2.4.17"), "{bare}");
         // Already-latest exact format with hidden release link.
         let release = ReleaseInfo {
-            tag: "v2.4.16".into(),
+            tag: "v2.4.17".into(),
             asset_url: String::new(),
             digest: String::new(),
-            html_url: "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.16".into(),
+            html_url: "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17".into(),
         };
         let latest = already_latest_footer("en", &release);
-        assert!(latest.contains("Already the latest version 2.4.16"),
+        assert!(latest.contains("Already the latest version 2.4.17"),
             "{latest}");
         assert!(latest.contains(
-            "Latest release: <a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.16\">v2.4.16</a>"),
+            "Latest release: <a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17\">v2.4.17</a>"),
             "{latest}");
         assert!(!latest.contains("latest release:"), "{latest}");
         assert!(!latest.contains(">github.com"), "{latest}");
