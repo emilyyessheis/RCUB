@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.21";
+pub const VERSION: &str = "2.4.22";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -906,9 +906,12 @@ pub fn strip_formatting(raw: &str) -> String {
 pub fn parse_typed_value(raw: &str, current: Option<&Json>) -> Result<Json, ()> {
     let s = strip_formatting(raw);
     match current {
-        Some(Json::Bool(_)) => match s.trim() {
-            "true" => Ok(Json::Bool(true)),
-            "false" => Ok(Json::Bool(false)),
+        // config.py parse_value is case-insensitive for bool
+        // ("True" from the cfg form must not Validation-error);
+        // Boolean validator also accepts 1/0/yes/no/on/off.
+        Some(Json::Bool(_)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Json::Bool(true)),
+            "false" | "0" | "no" | "off" => Ok(Json::Bool(false)),
             _ => Err(()),
         },
         Some(Json::Num(n)) if !n.contains('.') => s
@@ -4045,6 +4048,19 @@ pub fn module_config_defaults(module: &str) -> Vec<(&'static str, &'static str)>
             ("error_pills", "false"), ("copy_buttons", "false"),
             ("output_file", "false"), ("background", "false"),
         ],
+        // MCUB_info.py ModuleConfig, in original order. Name is
+        // MCUB_info; accept the MCUB_Info/mcub_info spellings too,
+        // .info reads module_configs.MCUB_info.
+        "MCUB_info" | "MCUB_Info" | "mcub_info" => vec![
+            ("info_quote_media", "false"),
+            ("info_invert_media", "false"),
+            ("info_banner_url", ""),
+            ("info_custom_text", ""),
+            ("info_start_emoji",
+             "<tg-emoji emoji-id=\"5469913852462242978\">🏓</tg-emoji>"),
+            ("info_rich_files", "{}"),
+            ("info_rich_mode", "false"),
+        ],
         // tester.py ModuleConfig (Ping group, then Logs group).
         "tester" => vec![
             ("quote_media", "false"), ("invert_media", "false"),
@@ -4439,14 +4455,22 @@ fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang:
     );
     // Resolve scope: (module, rest tokens)
     let first = tokens[0].as_str();
+    let first_lc = first.to_ascii_lowercase();
+    let canon = |m: &str| -> String {
+        if m.eq_ignore_ascii_case("mcub_info") {
+            "MCUB_info".to_string()
+        } else {
+            m.to_string()
+        }
+    };
     let (module, rest): (Option<String>, &[String]) =
-        if matches!(first, "-k" | "--kernel") {
+        if matches!(first_lc.as_str(), "-k" | "--kernel") {
             (None, &tokens[1..])
-        } else if matches!(first, "-m" | "--module" | "module") {
+        } else if matches!(first_lc.as_str(), "-m" | "--module" | "module") {
             if tokens.len() < 2 {
                 return not_enough;
             }
-            (Some(tokens[1].clone()), &tokens[2..])
+            (Some(canon(&tokens[1])), &tokens[2..])
         } else if matches!(first, "set" | "del" | "add" | "list" | "dict") {
             (None, tokens)
         } else {
@@ -4454,7 +4478,7 @@ fn fcfg_cmd(cfg: &mut Json, tokens: &[String], _args: &str, _prefix: &str, lang:
             if tokens.len() < 3 {
                 return not_enough;
             }
-            (Some(tokens[0].clone()), &tokens[1..])
+            (Some(canon(&tokens[0])), &tokens[1..])
         };
     // Action: legacy verb or plain set.
     let (action, rest): (&str, &[String]) =
@@ -9368,7 +9392,8 @@ pub fn logs_warning_form(
 /// src/compats/<name>/), in English, with the current count and
 /// stable/beta status. Telethon (client surface) and Pixelazer
 /// (library surface) are internal layers, not module compats, and
-/// are hidden visually. Every emoji is href premium form.
+/// are hidden visually. Every emoji is href premium form from
+/// the Material Expressive pack (sparkle/check/warning).
 fn compats_text() -> String {
     // Display order + names; unknown future compats append as-is.
     const ORDER: &[(&str, &str)] = &[
@@ -9407,13 +9432,16 @@ fn compats_text() -> String {
     let lines: Vec<String> = ordered
         .iter()
         .map(|key| {
+            // Material Expressive pack only (real ids from
+            // materialexpressive via ToSee): check / warning.
+            // Never the ChatGPT green-circle id here.
             if STABLE.contains(key) {
                 format!("{} {} — stable",
-                        tg_href("5280654855843646320", "🟢"),
+                        tg_href("5350552124281368665", "✅"),
                         display(key))
             } else {
                 format!("{} {} — beta",
-                        tg_href("5328311576736833844", "🟠"),
+                        tg_href("5348171325124943057", "🔺"),
                         display(key))
             }
         })
@@ -10513,16 +10541,37 @@ mod tests {
         let href = |id: &str, fb: &str|
             format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
         assert!(out.contains(&format!("{} MCUB — stable",
-            href("5280654855843646320", "🟢"))), "{out}");
+            href("5350552124281368665", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Hikka — stable",
-            href("5280654855843646320", "🟢"))), "{out}");
+            href("5350552124281368665", "✅"))), "{out}");
         assert!(out.contains(&format!("{} TETKO — stable",
-            href("5280654855843646320", "🟢"))), "{out}");
+            href("5350552124281368665", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Ataraxia — beta",
-            href("5328311576736833844", "🟠"))), "{out}");
+            href("5348171325124943057", "🔺"))), "{out}");
         assert!(out.contains("tg://emoji?id=5352775628850505976"), "{out}");
         assert!(!out.contains("🟡"), "{out}");
+        // No ChatGPT green-circle / MCUB orange ids in .compats:
+        // Material Expressive pack only.
+        assert!(!out.contains("5280654855843646320"), "{out}");
+        assert!(!out.contains("5328311576736833844"), "{out}");
+        assert!(!out.contains("🟢"), "{out}");
+        assert!(!out.contains("🟠"), "{out}");
         assert!(SYSTEM_COMMANDS.contains(&"compats"));
+        // MCUB_info has a cfg: all original keys, any spelling.
+        for spelling in ["MCUB_info", "MCUB_Info", "mcub_info"] {
+            let keys: Vec<&str> = module_config_defaults(spelling)
+                .into_iter().map(|(k, _)| k).collect();
+            assert_eq!(keys, ["info_quote_media", "info_invert_media",
+                "info_banner_url", "info_custom_text",
+                "info_start_emoji", "info_rich_files",
+                "info_rich_mode"], "{spelling}");
+            assert!(cfg_module_has_config(spelling), "{spelling}");
+        }
+        // fcfg -m <module> <key> True must not Validation-error.
+        assert_eq!(parse_typed_value("True", Some(&Json::Bool(false))),
+                   Ok(Json::Bool(true)));
+        assert_eq!(parse_typed_value("FALSE", Some(&Json::Bool(true))),
+                   Ok(Json::Bool(false)));
     }
 
     #[test]
@@ -11004,11 +11053,11 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert_eq!(after.lines().count(), 2, "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.21"), "{after}");
+            "Restart successful! Current version: v2.4.22"), "{after}");
         assert!(!after.contains("Restarting"), "{after}");
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.21"), "{bare}");
+            "Restart successful! Current version: v2.4.22"), "{bare}");
         // Already-latest exact format, verbatim: plain header
         // (no version), no version after "Already...", the tag
         // alone carries the hidden release link.

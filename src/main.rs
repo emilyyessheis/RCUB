@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.21";
+const VERSION: &str = "2.4.22";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -549,7 +549,7 @@ const PREMIUM_EMOJI: &[(&str, &str)] = &[
     ("🐱", "6010053926064232198"),
     ("🔜", "5893368370530621889"),
     ("🟠", "5328311576736833844"),
-    ("🟢", "5280654855843646320"),
+    ("🔺", "5348171325124943057"),
     ("💫", "5352775628850505976"),
     ("🫨", "5249119354825487565"),
     ("😖", "5370843963559254781"),
@@ -5001,7 +5001,7 @@ async fn async_main() -> R<()> {
                         } else {
                             let items = load_errs.iter()
                                 .map(|e| format!("{} <code>{}</code>",
-                                    tg("5280654855843646320", "🟢"),
+                                    tg("5352826511328061481", "✖️"),
                                     esc(e.split(": ").next().unwrap_or(e))))
                                 .collect::<Vec<_>>().join("\n");
                             format!("{checklist}\n<blockquote expandable>{items}</blockquote>")
@@ -5017,7 +5017,7 @@ async fn async_main() -> R<()> {
                     } else {
                         let items = load_errs.iter()
                             .map(|e| format!("{} <code>{}</code>",
-                                tg("5280654855843646320", "🟢"),
+                                tg("5352826511328061481", "✖️"),
                                 esc(e.split(": ").next().unwrap_or(e))))
                             .collect::<Vec<_>>().join("\n");
                         if lang == "ru" {
@@ -18929,7 +18929,12 @@ fn fcfg_inline_articles(
     if parts.len() < 3 {
         return usage();
     }
-    let module_mode = parts.len() >= 4 && parts[1].eq_ignore_ascii_case("module");
+    // -m/--module are the fcfg command aliases; the inline form
+    // must accept them too, not treat "-m" as the action/key.
+    let module_mode = parts.len() >= 4
+        && (parts[1].eq_ignore_ascii_case("module")
+            || parts[1].eq_ignore_ascii_case("-m")
+            || parts[1].eq_ignore_ascii_case("--module"));
     if module_mode && parts.len() < 5 {
         return usage();
     }
