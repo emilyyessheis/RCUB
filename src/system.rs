@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.13";
+pub const VERSION: &str = "2.4.14";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2500,7 +2500,7 @@ fn man_line(e: &ManEntry, prefix: &str, rich: bool, lang: &str) -> String {
                 tr2(lang, "Нет команд", "No commands")
             );
         }
-        return format!("{marker} {name} {eye}: {inline_text}");
+        return format!("{marker} {name}{eye}: {inline_text}");
     }
     let shown: Vec<String> = e
         .commands
@@ -2528,7 +2528,7 @@ fn man_line(e: &ManEntry, prefix: &str, rich: bool, lang: &str) -> String {
     } else {
         format!(" {inline_text}")
     };
-    format!("{marker} {name} {eye}: {}{more}{inline_part}", shown.join(", "))
+    format!("{marker} {name}{eye}: {}{more}{inline_part}", shown.join(", "))
 }
 
 fn man_list(prefix: &str, lang: &str, page: usize, show_hidden: bool, rich: bool) -> String {
@@ -2569,12 +2569,10 @@ fn man_list(prefix: &str, lang: &str, page: usize, show_hidden: bool, rich: bool
             }
             return out;
         }
-        // user_modules_page string carries a literal <code> inside the
-        // disabled button text in the original (escaped on render).
         let header = if ru(lang) {
-            format!("Пользовательские модули (Страница {} |&lt;code&gt; {}&lt;/code&gt;)", page + 1, usr.len())
+            format!("Пользовательские модули (Страница {} | {})", page + 1, usr.len())
         } else {
-            format!("User modules (Page {} | Count&lt;code&gt; {}&lt;/code&gt;)", page + 1, usr.len())
+            format!("User modules (Page {} | Count {})", page + 1, usr.len())
         };
         let mut out = format!(
             "<p>{crystal} <tg-button type=\"disabled\">{header}</tg-button> </p>\n<details><summary>User</summary>"
@@ -2662,7 +2660,11 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
         let description = pick(
             live.as_ref().map(|m| m.description.clone()), get("description"));
         (
-            if version.is_empty() { "?.?.?".into() } else { version },
+            if version.is_empty() {
+                "?.?.?".into()
+            } else {
+                version.trim_start_matches('v').to_string()
+            },
             if author.is_empty() {
                 tr2(lang, "Неизвестно", "Unknown").to_string()
             } else { author },
@@ -2679,7 +2681,7 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
             esc(&version)
         )
     } else {
-        format!("{crystal} <b>{}</b> <code>v{}</code>\n", esc(&entry.name), esc(&version))
+        format!("{crystal} <b>{}</b> <code>v{}</code>\n", esc(&entry.name), esc(version.trim_start_matches('v')))
     };
     let desc = if description.is_empty() { tr2(lang, "Нет описания", "No description").to_string() } else { description };
     out += &format!(
@@ -3868,6 +3870,25 @@ fn cfg_type_emoji(key: &str, value: &Json, sensitive: bool) -> &'static str {
     }
 }
 
+/// Whole-string `<tg-emoji emoji-id="N">fallback</tg-emoji>` value
+/// (man/start emoji defaults) -> (id, fallback).
+fn parse_tg_emoji_value(raw: &str) -> Option<(String, String)> {
+    let raw = raw.trim();
+    let rest = raw.strip_prefix("<tg-emoji")?;
+    let id_start = rest.find("emoji-id=\"")? + "emoji-id=\"".len();
+    let id_end = rest[id_start..].find('"')? + id_start;
+    let id = &rest[id_start..id_end];
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let gt = rest.find('>')?;
+    let fallback = rest[gt + 1..].strip_suffix("</tg-emoji>")?.trim();
+    if fallback.is_empty() || fallback.contains('<') {
+        return None;
+    }
+    Some((id.to_string(), fallback.to_string()))
+}
+
 fn cfg_value_text(cfg: &Json, key: &str, value: &Json, module: bool) -> String {
     cfg_value_text_reveal(cfg, key, value, module, false)
 }
@@ -3900,7 +3921,17 @@ fn cfg_value_text_reveal(cfg: &Json, key: &str, value: &Json, module: bool, reve
         Json::Arr(_) | Json::Obj(_) => {
             format!("<pre>{}</pre>", esc(&value.stringify_pretty()))
         }
-        _ => format!("<code>{}</code>", esc(&value.display())),
+        _ => {
+            let raw = value.display();
+            // A stored premium-emoji default is a whole tg-emoji
+            // tag; show the emoji itself (href form) + its id
+            // instead of the raw tag text.
+            match parse_tg_emoji_value(&raw) {
+                Some((id, fallback)) => format!(
+                    "{} <code>{id}</code>", tg_href(&id, &fallback)),
+                None => format!("<code>{}</code>", esc(&raw)),
+            }
+        }
     };
     if body.chars().count() > 300 {
         format!("<blockquote expandable>{body}</blockquote>")
@@ -4123,7 +4154,7 @@ fn config_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
             }
         }
         return format!(
-            "{} <b>{}:</b> <code>{}</code>\n{} {} <b>1/1</b> ({} {})\n<blockquote expandable>{}</blockquote>{} <code>{}fcfg {} &lt;key&gt; &lt;value&gt;</code>",
+            "{} <b>{}:</b> <code>{}</code>\n{} {} <b>1/1</b> ({} {})\n<blockquote expandable>{}</blockquote>\n{} <code>{}fcfg {} &lt;key&gt; &lt;value&gt;</code>",
             tg("5359785904535774578", "🧩"),
             tr2(lang, "Модуль", "Module"),
             esc(module),
@@ -4131,7 +4162,9 @@ fn config_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
             tr2(lang, "Страница", "Page"),
             shown.len(),
             tr2(lang, "ключей", "keys"),
-            body,
+            if body.trim().is_empty() {
+                tr2(lang, "нет ключей", "no keys").to_string()
+            } else { body },
             tr2(lang, "Изменить:", "Set:"),
             esc(prefix),
             esc(module)
@@ -6647,6 +6680,12 @@ fn create_backup(
     }
     let dir = backups_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Backups carry config/secrets: private dir + files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let archive = dir.join(format!("rcub-backup-{}.tar.gz", stamp(now_secs())));
     let mut tar_args: Vec<&str> = vec!["-czf", archive.to_str().unwrap_or("backup.tar.gz")];
     tar_args.extend(sources.iter().map(|s| s.as_str()));
@@ -6667,6 +6706,11 @@ fn create_backup(
         }
         None => archive,
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+    }
     let sidecar = PathBuf::from(format!("{}.sha256", file.to_string_lossy()));
     let _ = std::fs::write(
         &sidecar,
@@ -7189,6 +7233,43 @@ fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
     restore_archive(&archive, apply, lang)
 }
 
+/// A tar entry is unsafe to extract when its name escapes the
+/// target dir OR it is a link/device/fifo: a symlink entry followed
+/// by a file under it writes outside the extraction dir even though
+/// every name looks clean (tar slip). `names` is `tar -tzf` output,
+/// `verbose` is `tar -tvzf` output (first char = entry type).
+fn tar_entry_unsafe(names: &str, verbose: &str) -> Option<String> {
+    for entry in names.lines() {
+        let e = entry.trim();
+        if e.starts_with('/') || e.split('/').any(|part| part == "..") {
+            return Some(e.to_string());
+        }
+    }
+    // Decompression quotas: entry count + total unpacked size
+    // from the verbose listing (size is the 3rd field).
+    let mut total: u64 = 0;
+    let mut count: usize = 0;
+    for line in verbose.lines() {
+        count += 1;
+        if count > 20_000 {
+            return Some("too many entries in archive".to_string());
+        }
+        let kind = line.chars().next().unwrap_or('-');
+        if matches!(kind, 'l' | 'h' | 'c' | 'b' | 'p') {
+            return Some(line.trim().to_string());
+        }
+        if let Some(size) = line.split_whitespace().nth(2)
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            total = total.saturating_add(size);
+            if total > 2 * 1024 * 1024 * 1024 {
+                return Some("archive unpacks to more than 2 GiB".to_string());
+            }
+        }
+    }
+    None
+}
+
 fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
     if verify_sidecar(archive) == Some(false) {
         return format!(
@@ -7216,15 +7297,23 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
         }
         Err(e) => return format!("❌ <code>{}</code>", esc(&e)),
     };
-    for entry in entries.lines() {
-        let e = entry.trim();
-        if e.starts_with('/') || e.split('/').any(|part| part == "..") {
-            return format!(
-                "❌ {} <code>{}</code>",
-                tr2(lang, "Опасный путь в архиве:", "Unsafe path in archive:"),
-                esc(e)
-            );
+    let verbose = if is_zip {
+        String::new()
+    } else {
+        match run_capture("tar", &["-tvzf", archive.to_str().unwrap_or("")], Duration::from_secs(30)) {
+            Ok((0, out)) => out,
+            // Cannot inspect entry types: fail closed, do not extract.
+            _ => return format!(
+                "❌ {}",
+                tr2(lang, "Не удалось проверить состав архива", "Could not inspect archive entries")),
         }
+    };
+    if let Some(e) = tar_entry_unsafe(&entries, &verbose) {
+        return format!(
+            "❌ {} <code>{}</code>",
+            tr2(lang, "Опасный путь в архиве:", "Unsafe path in archive:"),
+            esc(&trunc(&e, 300))
+        );
     }
     let staging = backups_dir().join(format!("restored-{}", stamp(now_secs())));
     if let Err(e) = std::fs::create_dir_all(&staging) {
@@ -7538,6 +7627,13 @@ impl UpdateFlow {
                 *st = StepState::Failed;
             }
         }
+        // The failed step already shows ❌ in the checklist; most
+        // footers repeat it, which rendered as a double ❌.
+        let dup = format!("{} ", tg_href("5388785832956016892", "❌"));
+        let footer = footer
+            .strip_prefix(&dup)
+            .map(|s| s.to_string())
+            .unwrap_or(footer);
         self.footer = Some(footer);
         let text = self.render();
         emit_update_event(UpdateEvent::Progress(text.clone()));
@@ -7725,7 +7821,7 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
     }
     if !verified && !force {
         return flow.fail("signature", format!(
-            "{} <b>{}</b>\n\n\n<b>{}:</b> <code>{}</code>\n<b>{}:</b> <code>{}</code>\n<code>{}</code>\n{} <code>update force</code>",
+            "{} <b>{}</b>\n\n<b>{}:</b> <code>{}</code>\n<b>{}:</b> <code>{}</code>{}\n{} <code>update force</code>",
             tg_href("5253864872780769235", "❗️"),
             tr2(lang, "Подпись коммита не совпадает, установка этого обновления может навредить хосту.",
                 "The commit signature does not match, installing this update may harm the host."),
@@ -7733,7 +7829,11 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
             esc(&target[..12.min(target.len())]),
             tr2(lang, "Ветка", "Branch"),
             esc(&branch),
-            esc(&verify_note),
+            if verify_note.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n<code>{}</code>", esc(&verify_note))
+            },
             tr2(lang, "Продолжить принудительно:", "Continue anyway:")
         ));
     }
@@ -7796,19 +7896,18 @@ fn apply_update_url(url: &str, expected_sha: &str, lang: &str) -> String {
     apply_update_url_inner(url, expected_sha, lang, false, &mut flow)
 }
 
-fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_release: bool, flow: &mut UpdateFlow) -> String {
+fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, _pinned_release: bool, flow: &mut UpdateFlow) -> String {
     // Binary update replaces the executable: https to a public host
     // AND a pinned sha256 are both mandatory for a config-supplied URL
     // (audit_full/20 #1/#6). The pinned emilyyessheis/RCUB release is
     // the one exception: TLS to GitHub is the trust root and the asset
     // digest is verified whenever the API provides one.
-    if !(pinned_release && expected_sha.trim().is_empty())
-        && (expected_sha.trim().len() != 64
-            || !expected_sha.trim().bytes().all(|b| b.is_ascii_hexdigit()))
+    if expected_sha.trim().len() != 64
+        || !expected_sha.trim().bytes().all(|b| b.is_ascii_hexdigit())
     {
         return flow.fail("verify", format!("{} {}", tg_href("5388785832956016892", "❌"), tr2(lang,
-            "Для update_url обязателен update_sha256 (64 hex) — обновление отменено",
-            "update_url requires update_sha256 (64 hex) — update aborted")));
+            "Для обновления обязателен SHA256 (64 hex) — обновление отменено",
+            "Update requires a SHA256 digest (64 hex) — update aborted")));
     }
     if let Err(e) = crate::fetch::validate_url(url, false) {
         return flow.fail("download",
@@ -7866,9 +7965,10 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_rele
     if url.contains(".tar.gz") || url.ends_with(".tgz") {
         flow.active("unpack");
         let listing = run_capture("tar", &["-tzf", download.to_str().unwrap_or("")], Duration::from_secs(30));
-        match listing {
-            Ok((0, out)) => {
-                if out.lines().any(|e| e.trim().starts_with('/') || e.split('/').any(|p| p == "..")) {
+        let verbose = run_capture("tar", &["-tvzf", download.to_str().unwrap_or("")], Duration::from_secs(30));
+        match (listing, verbose) {
+            (Ok((0, names)), Ok((0, types))) => {
+                if tar_entry_unsafe(&names, &types).is_some() {
                     cleanup(&dir);
                     return flow.fail("unpack", format!("{} {}", tg_href("5388785832956016892", "❌"), tr2(lang, "Опасный путь в архиве обновления", "Unsafe path in update archive")));
                 }
@@ -7879,11 +7979,18 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, pinned_rele
                     format!("{} tar: cannot list update archive", tg_href("5388785832956016892", "❌")));
             }
         }
-        let _ = run_capture(
+        match run_capture(
             "tar",
             &["-xzf", download.to_str().unwrap_or(""), "-C", dir.to_str().unwrap_or("")],
             Duration::from_secs(60),
-        );
+        ) {
+            Ok((0, _)) => {}
+            _ => {
+                cleanup(&dir);
+                return flow.fail("unpack",
+                    format!("{} tar: cannot extract update archive", tg_href("5388785832956016892", "❌")));
+            }
+        }
         fn find_rcub(dir: &Path, depth: usize) -> Option<PathBuf> {
             if depth > 3 {
                 return None;
@@ -7961,18 +8068,11 @@ fn parse_release_json(text: &str) -> Option<ReleaseInfo> {
         .unwrap_or("https://github.com/emilyyessheis/RCUB/releases")
         .to_string();
     let assets = root.get("assets")?.as_arr()?;
-    // Prefer the exact arm64 archive; fall back to any .tar.gz asset.
+    // Exact asset name only: any-.tar.gz fallback widens trust to
+    // whatever else a release happens to carry.
     let pick = assets
         .iter()
-        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(UPDATE_ASSET))
-        .or_else(|| {
-            assets.iter().find(|a| {
-                a.get("name")
-                    .and_then(|v| v.as_str())
-                    .map(|n| n.ends_with(".tar.gz"))
-                    .unwrap_or(false)
-            })
-        })?;
+        .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(UPDATE_ASSET))?;
     let asset_url = pick
         .get("browser_download_url")?
         .as_str()?
@@ -7991,6 +8091,78 @@ fn parse_release_json(text: &str) -> Option<ReleaseInfo> {
     Some(ReleaseInfo { tag, asset_url, digest, html_url })
 }
 
+/// Tag from a github.com/.../releases/tag/<tag> redirect target.
+/// Strict charset: the tag goes back into URLs we fetch, so nothing
+/// with a slash, dot-dot or control char may pass.
+fn release_tag_from_url(url: &str) -> Option<String> {
+    let prefix = format!("https://github.com/{UPDATE_REPO}/releases/tag/");
+    let tag = url.strip_prefix(&prefix)?.trim_end_matches('/');
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        || tag.contains("..")
+    {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Asset digest from the expanded_assets HTML fragment: GitHub
+/// renders `aria-label="Copy to clipboard digest for <asset>"` next
+/// to `value="sha256:<hex>"`. Exact asset name, 64 hex only.
+fn parse_expanded_assets_digest(html: &str, asset: &str) -> String {
+    let marker = format!("digest for {asset}\"");
+    let Some(pos) = html.find(&marker) else {
+        return String::new();
+    };
+    let tail = &html[pos..];
+    let Some(start) = tail.find("sha256:") else {
+        return String::new();
+    };
+    let hex: String = tail[start + 7..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() == 64 {
+        hex.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+/// Fallback when api.github.com answers 403 (unauthenticated rate
+/// limit is 60/hour per IP; a shared VPN exit burns it fast, which
+/// is exactly what the owner hit): learn the tag from the
+/// github.com releases/latest redirect and the asset digest from
+/// expanded_assets. Neither endpoint is rate limited like the API.
+/// Trust root is unchanged: TLS to github.com, asset URL pinned to
+/// this repo, digest verified after download when present.
+fn fetch_latest_release_web() -> Result<ReleaseInfo, String> {
+    let mut opts = crate::fetch::FetchOpts::new(1024 * 1024, 20);
+    opts.user_agent = Some(format!("RCUB/{VERSION}"));
+    let latest = format!("https://github.com/{UPDATE_REPO}/releases/latest");
+    let target = crate::fetch::fetch_redirect(&latest, &opts)?;
+    let tag = release_tag_from_url(&target)
+        .ok_or_else(|| format!("unexpected releases/latest redirect: {}", trunc(&target, 200)))?;
+    let asset_url =
+        format!("https://github.com/{UPDATE_REPO}/releases/download/{tag}/{UPDATE_ASSET}");
+    let expanded =
+        format!("https://github.com/{UPDATE_REPO}/releases/expanded_assets/{tag}");
+    let digest = crate::fetch::fetch_bytes(&expanded, &opts)
+        .map(|bytes| {
+            parse_expanded_assets_digest(&String::from_utf8_lossy(&bytes), UPDATE_ASSET)
+        })
+        .unwrap_or_default();
+    Ok(ReleaseInfo {
+        html_url: format!("https://github.com/{UPDATE_REPO}/releases/tag/{tag}"),
+        tag,
+        asset_url,
+        digest,
+    })
+}
+
 fn fetch_latest_release() -> Result<ReleaseInfo, String> {
     let url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
     let mut opts = crate::fetch::FetchOpts::new(1024 * 1024, 20);
@@ -7999,10 +8171,16 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
     ];
     opts.user_agent = Some(format!("RCUB/{VERSION}"));
-    let bytes = crate::fetch::fetch_bytes(&url, &opts)?;
-    let text = String::from_utf8_lossy(&bytes);
-    parse_release_json(&text)
-        .ok_or_else(|| "GitHub release has no RCUB-arm64.tar.gz asset".to_string())
+    let api_result = crate::fetch::fetch_bytes(&url, &opts).and_then(|bytes| {
+        parse_release_json(&String::from_utf8_lossy(&bytes))
+            .ok_or_else(|| "GitHub release has no RCUB-arm64.tar.gz asset".to_string())
+    });
+    match api_result {
+        Ok(release) => Ok(release),
+        // API down/rate-limited: the web endpoints still answer.
+        Err(api_err) => fetch_latest_release_web()
+            .map_err(|web_err| format!("{api_err}; fallback: {web_err}")),
+    }
 }
 
 fn apply_update_release(force: bool, lang: &str) -> String {
@@ -8015,7 +8193,7 @@ fn apply_update_release(force: bool, lang: &str) -> String {
             return flow.fail("check", format!(
                 "{} {}: <code>{}</code>", tg_href("5388785832956016892", "❌"),
                 tr2(lang, "Не удалось проверить релизы RCUB", "Could not check RCUB releases"),
-                esc(&trunc(&e, 300))
+                esc(&trunc(&e, 500))
             ))
         }
     };
@@ -8064,9 +8242,10 @@ fn check_update_release(lang: &str) -> String {
             });
         }
         Err(e) => lines.push(format!(
-            "⚠️ {}: <code>{}</code>",
+            "{} {}: <code>{}</code>",
+            tg_href("5453943626921666997", "⚠️"),
             tr2(lang, "Не удалось проверить релизы RCUB", "Could not check RCUB releases"),
-            esc(&trunc(&e, 300))
+            esc(&trunc(&e, 500))
         )),
     }
     lines.join("\n")
@@ -8099,7 +8278,11 @@ fn updates_cmd(args: &str, lang: &str) -> String {
         let origin = git(&["remote", "get-url", "origin"], Duration::from_secs(5))
             .map(|(_, out)| out.trim().to_string())
             .unwrap_or_default();
-        if origin.contains("emilyyessheis/RCUB") {
+        if matches!(origin.trim(),
+            "https://github.com/emilyyessheis/RCUB"
+            | "https://github.com/emilyyessheis/RCUB.git"
+            | "git@github.com:emilyyessheis/RCUB.git"
+            | "ssh://git@github.com/emilyyessheis/RCUB.git") {
             let branch = tokens
                 .iter()
                 .find(|t| !matches!(t.as_str(), "force" | "apply" | "git"))
@@ -10259,6 +10442,45 @@ mod tests {
             r#"{"tag_name":"v9.9.9","assets":[{"name":"RCUB-arm64.tar.gz","browser_download_url":"https://github.com/hairpin01/MCUB-fork/releases/download/v9/RCUB-arm64.tar.gz"}]}"#
         )
         .is_none());
+        // Web fallback (api.github.com 403 rate limit): tag comes
+        // from the releases/latest redirect, digest from
+        // expanded_assets. Foreign repo / traversal tags rejected.
+        assert_eq!(
+            release_tag_from_url(
+                "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.14"),
+            Some("v2.4.14".into()));
+        assert_eq!(
+            release_tag_from_url(
+                "https://github.com/hairpin01/MCUB-fork/releases/tag/v9"),
+            None);
+        assert_eq!(
+            release_tag_from_url(
+                "https://github.com/emilyyessheis/RCUB/releases/tag/../evil"),
+            None);
+        let html = concat!(
+            "<clipboard-copy aria-label=\"Copy to clipboard digest for ",
+            "RCUB-github.tar.gz\" value=\"sha256:",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "\"></clipboard-copy>",
+            "<clipboard-copy aria-label=\"Copy to clipboard digest for ",
+            "RCUB-arm64.tar.gz\" value=\"sha256:",
+            "9198d340c6f0d894287cb97ec9502e4d4ca7623384f5374196ef619f8479d867",
+            "\"></clipboard-copy>");
+        assert_eq!(
+            parse_expanded_assets_digest(html, "RCUB-arm64.tar.gz"),
+            "9198d340c6f0d894287cb97ec9502e4d4ca7623384f5374196ef619f8479d867");
+        assert_eq!(parse_expanded_assets_digest(html, "nope.tar.gz"), "");
+        assert_eq!(
+            parse_expanded_assets_digest(
+                "digest for RCUB-arm64.tar.gz\" sha256:abc", "RCUB-arm64.tar.gz"),
+            "");
+        // Tar slip: clean names but a symlink entry is still unsafe.
+        assert!(tar_entry_unsafe("rcub\nrun.sh\n",
+            "-rwxr-xr-x 0/0 100 2026-01-01 00:00 rcub\n").is_none());
+        assert!(tar_entry_unsafe("evil\n",
+            "lrwxrwxrwx 0/0 0 2026-01-01 00:00 evil -> /data/data\n").is_some());
+        assert!(tar_entry_unsafe("../evil\n", "").is_some());
+        assert!(tar_entry_unsafe("/abs\n", "").is_some());
     }
     #[test]
     fn update_flow_checklist_masked_href_and_restart_text() {
@@ -10275,7 +10497,7 @@ mod tests {
         let mut flow = UpdateFlow::new("en",
             &["check", "download", "verify", "unpack", "install", "restart"]);
         flow.active("check");
-        flow.tag = Some("v2.4.13".into());
+        flow.tag = Some("v2.4.14".into());
         flow.done("check");
         flow.active("download");
         flow.done("download");
@@ -10299,7 +10521,7 @@ mod tests {
         assert!(events.last().unwrap().starts_with("RESTART:"));
         // Masked link: name/version is the link text, raw URL hidden.
         assert!(final_text.contains(
-            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.13</a>"),
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.14</a>"),
             "{final_text}");
         assert!(!final_text.contains(">github.com/"), "{final_text}");
         assert!(!final_text.contains("github.com/emilyyessheis/RCUB<"),
@@ -10316,15 +10538,15 @@ mod tests {
         let after = update_restart_success_text(&final_text, "en");
         assert!(after.contains("Checking for updates"), "{after}");
         assert!(after.contains(
-            "Restart successful! Current version: v2.4.13"), "{after}");
+            "Restart successful! Current version: v2.4.14"), "{after}");
         assert!(!after.contains("Restarting in 2 seconds"), "{after}");
         assert!(!after.contains("fully loaded"), "{after}");
         // Empty saved checklist still yields the success line.
         let bare = update_restart_success_text("", "en");
         assert!(bare.contains(
-            "Restart successful! Current version: v2.4.13"), "{bare}");
+            "Restart successful! Current version: v2.4.14"), "{bare}");
         assert!(bare.contains(
-            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.13</a>"),
+            "<a href=\"https://github.com/emilyyessheis/RCUB\">RCUB v2.4.14</a>"),
             "{bare}");
     }
 

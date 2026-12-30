@@ -324,11 +324,58 @@ pub fn truncate_log(log: &str, max_chars: usize) -> String {
         .skip(log.chars().count() - max_chars).collect();
     format!("…\n{}", tail.splitn(2, '\n').nth(1).unwrap_or(&tail))
 }
-/// Truncate rendered HTML text for a Telegram edit, on a char bound.
+/// Truncate rendered HTML text for a Telegram edit. Never cuts
+/// inside a tag or an entity, and closes tags left open by the cut
+/// (a raw `<blockquo…` tail or unclosed `<a>` breaks the edit).
 pub fn truncate_html(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars { return text.to_string(); }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    let budget = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(budget).collect();
+    // Back out of a partial tag / entity at the cut point.
+    if let Some(lt) = out.rfind('<') {
+        if !out[lt..].contains('>') {
+            out.truncate(lt);
+        }
+    }
+    if let Some(amp) = out.rfind('&') {
+        let tail = &out[amp..];
+        if !tail.contains(';')
+            && tail.chars().count() <= 10
+            && tail[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '#')
+        {
+            out.truncate(amp);
+        }
+    }
+    // Close tags still open at the cut, innermost first.
+    let mut stack: Vec<String> = Vec::new();
+    let mut rest = out.as_str();
+    while let Some(lt) = rest.find('<') {
+        let Some(gt) = rest[lt..].find('>') else { break };
+        let inner = rest[lt + 1..lt + gt].trim();
+        rest = &rest[lt + gt + 1..];
+        if inner.starts_with('!') || inner.ends_with('/') {
+            continue;
+        }
+        if let Some(name) = inner.strip_prefix('/') {
+            let name = name.trim().to_ascii_lowercase();
+            if let Some(pos) = stack.iter().rposition(|t| *t == name) {
+                stack.truncate(pos);
+            }
+        } else {
+            let name: String = inner
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !name.is_empty() && !matches!(name.as_str(), "br" | "hr" | "img") {
+                stack.push(name);
+            }
+        }
+    }
     out.push('…');
+    for name in stack.iter().rev() {
+        out.push_str(&format!("</{name}>"));
+    }
     out
 }
 

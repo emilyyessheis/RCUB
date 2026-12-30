@@ -595,6 +595,7 @@ pub fn rich_html_to_plain_html(html: &str) -> String {
             }
             continue;
         }
+        let stack_before = stack.len();
         match name.as_str() {
             "br" => out.push('\n'),
             "hr" => {
@@ -603,7 +604,7 @@ pub fn rich_html_to_plain_html(html: &str) -> String {
             }
             "img" => {
                 if let Some(alt) = attr(&attrs, "alt").filter(|a| !a.is_empty()) {
-                    push_text(&mut out, &escape_html(alt));
+                    push_text(&mut out, alt);
                 }
             }
             "details" => {
@@ -666,20 +667,32 @@ pub fn rich_html_to_plain_html(html: &str) -> String {
                 stack.push((name, Some("</s>")));
             }
             "code" => {
-                out.push_str("<code>");
-                stack.push((name, Some("</code>")));
+                // <pre class=language-..> already emitted <code>;
+                // a nested <code> would double it.
+                if stack.iter().any(|(n, e)| n == "pre"
+                    && e.map(|c| c.contains("</code>")).unwrap_or(false)) {
+                    stack.push((name, None));
+                } else {
+                    out.push_str("<code>");
+                    stack.push((name, Some("</code>")));
+                }
             }
             "pre" => {
                 match attr(&attrs, "class")
                     .filter(|c| c.starts_with("language-"))
                 {
-                    Some(class) => out.push_str(&format!(
-                        "<pre><code class=\"{}\">",
-                        escape_html_attr(class)
-                    )),
-                    None => out.push_str("<pre>"),
+                    Some(class) => {
+                        out.push_str(&format!(
+                            "<pre><code class=\"{}\">",
+                            escape_html_attr(class)
+                        ));
+                        stack.push((name, Some("</code></pre>")));
+                    }
+                    None => {
+                        out.push_str("<pre>");
+                        stack.push((name, Some("</pre>")));
+                    }
                 }
-                stack.push((name, Some("</pre>")));
             }
             "a" => {
                 let href = attr(&attrs, "href").unwrap_or("");
@@ -695,6 +708,11 @@ pub fn rich_html_to_plain_html(html: &str) -> String {
                 } else if link_depth == 0
                     && !href.is_empty()
                     && !href.starts_with("tg://btn/")
+                    && (href.starts_with("https://")
+                        || href.starts_with("http://")
+                        || href.starts_with("tg://")
+                        || href.starts_with("mailto:")
+                        || href.starts_with("tel:"))
                 {
                     out.push_str(&format!(
                         "<a href=\"{}\">",
@@ -741,7 +759,7 @@ pub fn rich_html_to_plain_html(html: &str) -> String {
                 }
             }
         }
-        if self_closing {
+        if self_closing && stack.len() > stack_before {
             if let Some((_, emitted)) = stack.pop() {
                 if let Some(close) = emitted {
                     out.push_str(close);
@@ -2338,6 +2356,10 @@ pub struct FormStore {
     forms: Mutex<HashMap<String, FormSession>>,
     waiters: Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<String>>>>,
     persist_lock: Mutex<()>,
+    // Captured once at construction: reading the env on every
+    // persist let parallel tests (and any env change) redirect a
+    // live store's file mid-flight.
+    persist_path: Option<std::path::PathBuf>,
 }
 
 /// Forms survive a restart: sessions are persisted to
@@ -2356,13 +2378,17 @@ fn forms_file() -> Option<std::path::PathBuf> {
 
 impl FormStore {
     pub fn new() -> FormStore {
-        let store = FormStore::default();
+        Self::with_file(forms_file())
+    }
+
+    fn with_file(path: Option<std::path::PathBuf>) -> FormStore {
+        let store = FormStore { persist_path: path, ..Default::default() };
         store.load_persisted();
         store
     }
 
     fn load_persisted(&self) {
-        let Some(path) = forms_file() else { return };
+        let Some(path) = &self.persist_path else { return };
         let Ok(raw) = std::fs::read_to_string(&path) else { return };
         let list = match serde_json::from_str::<Vec<FormSession>>(&raw) {
             Ok(list) => list,
@@ -2383,7 +2409,7 @@ impl FormStore {
     }
 
     fn persist(&self) {
-        let Some(path) = forms_file() else { return };
+        let Some(path) = &self.persist_path else { return };
         // Serialize writers and snapshot under the same lock, so a
         // stale snapshot can never rename over a newer one; unique
         // tmp per writer so concurrent persists cannot tear JSON.
@@ -2397,9 +2423,17 @@ impl FormStore {
             let tmp = path.with_extension(format!(
                 "json.tmp.{}-{}", std::process::id(),
                 SEQ.fetch_add(1, Ordering::Relaxed)));
-            if std::fs::write(&tmp, raw).is_ok()
-                && std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            if std::fs::write(&tmp, raw).is_ok() {
+                // Form texts/callbacks are owner data: 0600.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                if std::fs::rename(&tmp, path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }
@@ -2848,6 +2882,7 @@ pub struct InlineShared {
     pub inline_handlers: InlineHandlerRegistry,
     pub callbacks: CallbackRegistry,
     admins: Mutex<HashSet<i64>>,
+    owner_id: Mutex<i64>,
     allowed_users: Mutex<HashSet<i64>>,
     strict_callbacks: Mutex<bool>,
     bot_username: Mutex<Option<String>>,
@@ -2864,6 +2899,31 @@ pub struct InlineShared {
     bot_client: Mutex<Option<grammers_client::Client>>,
 }
 
+/// Live admin+sudo ids from config.json (same path rule as main).
+fn live_role_ids() -> HashSet<i64> {
+    let path = std::env::var("RCUB_CONFIG")
+        .unwrap_or_else(|_| "config.json".to_string());
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&raw) else {
+        return HashSet::new();
+    };
+    let mut ids = HashSet::new();
+    for key in ["admins", "sudo"] {
+        if let Some(list) = config.get(key).and_then(|v| v.as_array()) {
+            for item in list {
+                if let Some(id) = item.as_i64()
+                    .or_else(|| item.as_str().and_then(|s| s.parse().ok()))
+                {
+                    ids.insert(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
 impl InlineShared {
     pub fn new() -> InlineShared {
         InlineShared { forms: FormStore::new(), ..Default::default() }
@@ -2872,8 +2932,21 @@ impl InlineShared {
     /// wiring: the userbot owner may fetch any form and press any button.
     pub fn with_owner(owner_id: i64) -> InlineShared {
         let shared = InlineShared::new();
-        shared.add_admin(owner_id);
+        shared.set_owner(owner_id);
         shared
+    }
+    /// Authenticated account id; replaces any stale configured
+    /// owner so a wrong owner_id in config keeps no privilege.
+    pub fn set_owner(&self, owner_id: i64) {
+        if owner_id != 0 {
+            if let Ok(mut slot) = self.owner_id.lock() {
+                *slot = owner_id;
+            }
+            self.add_admin(owner_id);
+        }
+    }
+    pub fn owner_id(&self) -> i64 {
+        self.owner_id.lock().map(|v| *v).unwrap_or(0)
     }
     /// `Arc` ready to hand to `run_inline_bot_shared`/`spawn_bot` and to
     /// keep in command handlers.
@@ -2913,7 +2986,20 @@ impl InlineShared {
         }
     }
     pub fn is_admin(&self, user_id: i64) -> bool {
-        user_id != 0
+        if user_id == 0 {
+            return false;
+        }
+        if user_id == self.owner_id() {
+            return true;
+        }
+        // Roles are read live from config.json: a revoked
+        // admin/sudo loses inline privilege immediately, a newly
+        // added one gains it, no restart either way. The startup
+        // set alone kept revoked users privileged until restart.
+        if live_role_ids().contains(&user_id) {
+            return true;
+        }
+        cfg!(test)
             && self
                 .admins
                 .lock()
@@ -3637,7 +3723,7 @@ impl BotApiClient {
             .kill_on_drop(true)
             .arg("-c")
             .arg(
-                "exec curl -sS --http1.1 --connect-timeout 10 \
+                "exec curl -q -sS --http1.1 --connect-timeout 10 \
                  --max-time \"$1\" -H 'Content-Type: application/json' \
                  --data-binary @- \"$RCUB_INLINE_BOT_URL\"",
             )
@@ -8370,6 +8456,17 @@ mod tests {
         assert_eq!(nested.matches("<blockquote").count(), 1, "{nested}");
         // Unclosed tags are closed, stray '<' escaped.
         assert_eq!(rich_html_to_plain_html("<b>x < y"), "<b>x &lt; y</b>");
+        // Self-closing br must not pop the enclosing <b>.
+        assert_eq!(rich_html_to_plain_html("<b>x<br/>y</b>"), "<b>x\ny</b>");
+        // pre+language emits <code> once and closes both.
+        assert_eq!(
+            rich_html_to_plain_html(
+                "<pre class=\"language-rust\"><code>fn main() {}</code></pre>"),
+            "<pre><code class=\"language-rust\">fn main() {}</code></pre>");
+        // Exotic href schemes drop the link, keep the text.
+        assert_eq!(
+            rich_html_to_plain_html("<a href=\"javascript:alert(1)\">x</a>"),
+            "x");
     }
 
     #[test]
@@ -8471,9 +8568,8 @@ mod tests {
     fn form_store_persists_across_restart() {
         let path = std::env::temp_dir().join(format!(
             "rcub_forms_test_{}.json", std::process::id()));
-        std::env::set_var("RCUB_FORMS_FILE", &path);
         let id = {
-            let store = FormStore::new();
+            let store = FormStore::with_file(Some(path.clone()));
             let kb = InlineKeyboard::new()
                 .row(vec![InlineButton::callback("Cfg", "cfg_menu")]);
             let id = store.create_form(
@@ -8482,13 +8578,12 @@ mod tests {
             id
         };
         // New process: form + callback + edit target restored.
-        let store = FormStore::new();
+        let store = FormStore::with_file(Some(path.clone()));
         let session = store.get(&id).expect("form restored");
         assert_eq!(session.text, "cfg form");
         assert_eq!(store.find_by_callback("cfg_menu").unwrap().id, id);
         assert_eq!(session.edit_target(),
             Some(EditTarget::InlineMessage("inline_after_restart".into())));
-        std::env::remove_var("RCUB_FORMS_FILE");
         let _ = std::fs::remove_file(&path);
     }
 

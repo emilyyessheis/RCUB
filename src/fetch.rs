@@ -425,6 +425,7 @@ pub fn fetch_to_file(url: &str, path: &Path, opts: &FetchOpts) -> Result<(), Str
             .max(1);
         let protos = if opts.allow_http { "=http,https" } else { "=https" };
         let mut args: Vec<String> = vec![
+            "-q".into(),
             "-sS".into(),
             "--proto".into(),
             protos.into(),
@@ -491,14 +492,103 @@ pub fn fetch_to_file(url: &str, path: &Path, opts: &FetchOpts) -> Result<(), Str
                 current = redirect;
             }
             _ => {
-                return Err(format!(
-                    "download failed: HTTP {code} for {}",
-                    validated.host
-                ));
+                // Include a short body snippet: GitHub's 403 says
+                // "API rate limit exceeded" there, which is the whole
+                // diagnosis; a bare code leaves the owner guessing.
+                let body = std::fs::read(path)
+                    .map(|b| String::from_utf8_lossy(&b).to_string())
+                    .unwrap_or_default();
+                let snippet: String = body
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == ' ')
+                    .take(200)
+                    .collect();
+                let snippet = snippet.trim();
+                return Err(if snippet.is_empty() {
+                    format!("download failed: HTTP {code} for {}", validated.host)
+                } else {
+                    format!(
+                        "download failed: HTTP {code} for {}: {snippet}",
+                        validated.host
+                    )
+                });
             }
         }
     }
     Err("too many redirects".into())
+}
+
+/// One HEAD hop: return the redirect target without following it.
+/// Used by the update check to learn the latest release tag from
+/// github.com/.../releases/latest when api.github.com is rate
+/// limited (403 on shared VPN IPs). Same validation/pinning as a
+/// download; the target is NOT trusted here, callers re-validate.
+pub fn fetch_redirect(url: &str, opts: &FetchOpts) -> Result<String, String> {
+    let validated = validate_url(url, opts.allow_http)?;
+    let protos = if opts.allow_http { "=http,https" } else { "=https" };
+    let mut args: Vec<String> = vec![
+        "-q".into(),
+        "-sS".into(),
+        "--head".into(),
+        "--proto".into(),
+        protos.into(),
+        "--proto-redir".into(),
+        protos.into(),
+        "--max-redirs".into(),
+        "0".into(),
+        "--max-time".into(),
+        opts.timeout_secs.max(1).to_string(),
+        "--connect-timeout".into(),
+        opts.timeout_secs.clamp(1, 10).to_string(),
+    ];
+    args.extend(validated.curl_pin_args());
+    if let Some(ua) = &opts.user_agent {
+        args.push("-A".into());
+        args.push(ua.clone());
+    }
+    for (name, value) in &opts.headers {
+        args.push("-H".into());
+        args.push(format!("{name}: {value}"));
+    }
+    args.push("-o".into());
+    args.push("/dev/null".into());
+    args.push("-w".into());
+    args.push("\n%{http_code} %{redirect_url}".into());
+    args.push("--".into());
+    args.push(validated.url.clone());
+    let out = std::process::Command::new("curl")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("spawn curl: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let status_line = stdout.lines().last().unwrap_or("").trim();
+    let (code, redirect) = match status_line.split_once(' ') {
+        Some((c, r)) => (c.parse::<u32>().unwrap_or(0), r.trim().to_string()),
+        None => (status_line.parse::<u32>().unwrap_or(0), String::new()),
+    };
+    if matches!(code, 301 | 302 | 303 | 307 | 308) && !redirect.is_empty() {
+        // Never hand back a downgrade or an exotic scheme.
+        let next = validate_url(&redirect, opts.allow_http)?;
+        if !redirect_allowed(&validated.scheme, &next.scheme, opts.allow_http) {
+            return Err(format!(
+                "redirect {} -> {} is not allowed",
+                validated.scheme, next.scheme
+            ));
+        }
+        return Ok(redirect);
+    }
+    if !out.status.success() && code == 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "download failed: curl exit {:?}: {}",
+            out.status.code(),
+            stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Err(format!(
+        "download failed: HTTP {code} for {} (no redirect)",
+        validated.host
+    ))
 }
 
 fn temp_path() -> PathBuf {

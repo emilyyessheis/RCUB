@@ -92,6 +92,8 @@ fn is_forbidden_config_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     FORBIDDEN_CONFIG_KEYS.contains(&k.as_str())
         || k.contains("password") || k.contains("secret") || k.ends_with("_token")
+        || k.contains("api_key") || k.contains("apikey") || k.ends_with("_key")
+        || k.contains("credential") || k.contains("private")
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -2157,13 +2159,34 @@ fn handle_bot_status(state: &WebState) -> Response {
 }
 
 /// Bot API getMe via curl (no HTTP client crate in the panel).
+fn valid_bot_token(token: &str) -> bool {
+    let Some((id, secret)) = token.split_once(':') else { return false };
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        && secret.len() >= 30
+        && secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 async fn bot_get_me(token: &str) -> Result<Value, String> {
-    let url = format!("https://api.telegram.org/bot{token}/getMe");
-    let out = tokio::process::Command::new("curl")
-        .args(["-fsS", "--max-time", "15", &url])
-        .output()
-        .await
+    if !valid_bot_token(token) {
+        return Err("Invalid bot token".into());
+    }
+    // Token goes through curl's stdin config, never argv (visible
+    // in the process list) and never as a manipulable URL path.
+    let mut child = tokio::process::Command::new("curl")
+        .args(["-q", "-fsS", "--proto", "=https", "--max-time", "15",
+               "--config", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt as _;
+        let cfg = format!("url = \"https://api.telegram.org/bot{token}/getMe\"\n");
+        let _ = stdin.write_all(cfg.as_bytes()).await;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err("Invalid bot token".into());
     }
@@ -2179,7 +2202,7 @@ async fn handle_bot_token(req: &Request, save: bool) -> Response {
     let Some(token) = str_field(&data, &["token", "bot_token"]).map(|s| s.to_string()) else {
         return Response::legacy_error(400, "Token is required");
     };
-    if !token.contains(':') {
+    if !valid_bot_token(&token) {
         return Response::legacy_error(400, "Invalid bot token format");
     }
     let me = match bot_get_me(&token).await {
@@ -3715,6 +3738,7 @@ sys.stdout.write("\n__RCUB_EXEC__" + json.dumps(result))
 "#;
     let started = Instant::now();
     let mut child = match tokio::process::Command::new("python3")
+        .kill_on_drop(true)
         .args(["-c", runner])
         .env("RCUB_WEB_BASE", format!("http://{}{}", state.addr, prefix))
         .env("RCUB_WEB_TOKEN", state.token.clone().unwrap_or_default())
@@ -3833,7 +3857,14 @@ async fn dispatch(req: &Request, state: &Arc<WebState>) -> Response {
     }
     // No token configured must not mean open panel: only public /
     // setup paths answer, everything else needs a token first.
-    if !is_public_path(&req.path, setup_mode)
+    // Setup routes are public ONLY on a genuinely unconfigured
+    // first install. A configured install whose session file went
+    // missing must not let an unauthenticated caller replace the
+    // account/bot while keeping sudo/admin/web settings.
+    let public_setup = setup_mode
+        && !config_is_configured(&config)
+        && !Path::new(&session_path()).exists();
+    if !is_public_path(&req.path, public_setup)
         && (!auth.enabled() || !authorized)
     {
         return unauthorized();

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.13";
+const VERSION: &str = "2.4.14";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1635,11 +1635,11 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
         let (branch, sha) = git_branch_sha()
             .unwrap_or_else(|| ("main".into(), "unknown".into()));
         let sha7: String = sha.chars().take(7).collect();
-        if sha == "unknown" {
-            format!("\n{}<b> Branch {}#{}</b>",
+        if sha == "unknown" || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            format!("\n{}<b> Branch: {}#{}</b>",
                 tg("4906943755644306322", "🌐"), esc(&branch), esc(&sha7))
         } else {
-            format!("\n{}<b> Branch: {}</b><b><a href=\"https://github.com/hairpin01/MCUB-fork/commit/{}\">#{}</a></b>",
+            format!("\n{}<b> Branch: {}</b><b><a href=\"https://github.com/emilyyessheis/RCUB/commit/{}\">#{}</a></b>",
                 tg("4906943755644306322", "🌐"), esc(&branch), esc(&sha), esc(&sha7))
         }
     };
@@ -1670,8 +1670,11 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
             ("branch", branch),
             ("commit_sha", sha.clone()),
             ("build", sha.chars().take(12).collect()),
-            ("commit_url", if sha.is_empty() { String::new() } else {
-                format!("https://github.com/hairpin01/MCUB-fork/commit/{sha}")
+            ("commit_url", if sha.is_empty()
+                || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                String::new()
+            } else {
+                format!("https://github.com/emilyyessheis/RCUB/commit/{sha}")
             }),
             ("mcub_emoji", mcub_wordmark(st.owner_id(), st.ctx.premium())),
             ("user_id", st.owner_id().to_string()),
@@ -1720,9 +1723,15 @@ async fn mcub_cmd(client: &Client, msg: &Message, st: &Arc<State>) {
     let (branch, sha) = git_branch_sha().unwrap_or_else(|| ("main".into(), "unknown".into()));
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let commit_part = if sha.bytes().all(|b| b.is_ascii_hexdigit()) && sha.len() >= 7 {
+        format!("#<a href=\"https://github.com/emilyyessheis/RCUB/commit/{}\">{}</a>",
+            esc(&sha), esc(&sha))
+    } else {
+        format!("#{}", esc(&sha))
+    };
     let text = format!(
-        "<blockquote>{} <code>{VERSION}</code> #<a href=\"https://github.com/hairpin01/MCUB-fork/commit/{}\">{}</a></blockquote>\n<blockquote>{} <strong>grammers</strong>: <code>0.12</code>\n{} <strong>Path to RCUB:</strong> <code>{}</code></blockquote>\n<blockquote>{} Branch <strong>{}</strong>!</blockquote>",
-        mcub_wordmark(st.owner_id(), st.ctx.premium()), esc(&sha), esc(&sha),
+        "<blockquote>{} <code>{VERSION}</code> {}</blockquote>\n<blockquote>{} <strong>grammers</strong>: <code>0.12</code>\n{} <strong>Path to RCUB:</strong> <code>{}</code></blockquote>\n<blockquote>{} Branch <strong>{}</strong>!</blockquote>",
+        mcub_wordmark(st.owner_id(), st.ctx.premium()), commit_part,
         tg("5397575638146110953", "🌎"), tg("5471950641918121951", "☃️"), esc(&exe),
         tg("5449918202718985124", "🌳"), esc(&branch),
     );
@@ -1806,9 +1815,15 @@ fn store_module_source(name: &str, url: Option<&str>) {
     let _ = write_config_value(&cfg);
 }
 fn source_link_text(url: &str) -> String {
-    // Original _get_source_link: URL substituted raw.
-    format!("<blockquote>{} Source link {}</blockquote>",
-        loader::emoji("link"), url)
+    // Masked link; a non-https URL is shown as plain text, never
+    // raw HTML (a query `&` or `<` in it broke the markup).
+    if url.starts_with("https://") {
+        format!("<blockquote>{} <a href=\"{}\">Source link</a></blockquote>",
+            loader::emoji("link"), inline::escape_html_attr(url))
+    } else {
+        format!("<blockquote>{} Source link <code>{}</code></blockquote>",
+            loader::emoji("link"), esc(url))
+    }
 }
 
 /// Core loader/config/man names a user module cannot shadow;
@@ -2085,14 +2100,16 @@ fn build_commands_list(
             let desc = if doc.trim().is_empty() {
                 loader::loader_str(lang, "no_cmd_desc", &[])
             } else {
-                doc.clone()
+                // Doc may carry href premium emoji / safe tags;
+                // anything else (e.g. `<args>`) stays visible text.
+                inline::patch_module_rich_html(&esc(doc), true)
             };
             let mut line = loader::loader_str(lang, "command_line", &[
-                ("prefix", prefix), ("cmd", cmd), ("desc", &desc),
+                ("prefix", &esc(prefix)), ("cmd", &esc(cmd)), ("desc", &desc),
             ]);
             if !aliases.is_empty() {
                 let alias_text = aliases.iter()
-                    .map(|a| format!("<code>{prefix}{a}</code>"))
+                    .map(|a| format!("<code>{}{}</code>", esc(prefix), esc(a)))
                     .collect::<Vec<_>>().join(", ");
                 line += &loader::loader_str(lang, "aliases_text",
                                             &[("alias_text", &alias_text)]);
@@ -2102,13 +2119,14 @@ fn build_commands_list(
         } else {
             // guest / bot / inline: @bot cmd
             let mut line = format!("{} <code>@{} {}</code>",
-                loader::emoji("bot"), bot, cmd);
+                loader::emoji("bot"), esc(bot), esc(cmd));
             if !doc.trim().is_empty() {
-                line += &format!(" - <b>{doc}</b>");
+                line += &format!(" - <b>{}</b>",
+                    inline::patch_module_rich_html(&esc(doc), true));
             }
             if channel != "inline" && !aliases.is_empty() {
                 let alias_text = aliases.iter()
-                    .map(|a| format!("<code>@{bot} {a}</code>"))
+                    .map(|a| format!("<code>@{} {}</code>", esc(bot), esc(a)))
                     .collect::<Vec<_>>().join(", ");
                 line += &loader::loader_str(lang, "aliases_text",
                                             &[("alias_text", &alias_text)]);
@@ -2169,13 +2187,16 @@ fn module_loaded_text(
         }
     }
     let commands_list = build_commands_list(commands, prefix, lang, bot, log);
+    let description = inline::patch_module_rich_html(
+        &esc(&meta.description_for(lang)), true);
+    let author = inline::patch_module_rich_html(&esc(&meta.author), true);
     let mut text = loader::loader_str(lang, "module_loaded", &[
-        ("module_name", &display),
-        ("version", &meta.version),
+        ("module_name", &esc(&display)),
+        ("version", &esc(&meta.version)),
         ("emoji", loader::random_kaomoji()),
-        ("description", &meta.description_for(lang)),
+        ("description", &description),
         ("commands_list", &commands_list),
-        ("author", &meta.author),
+        ("author", &author),
         ("source_link", source_link),
     ]);
     // module_type / module_config blocks (man.py texts via langpack).
@@ -4723,7 +4744,7 @@ async fn async_main() -> R<()> {
                        std::sync::atomic::Ordering::Relaxed);
     *ctx.me_json.lock().await =
         Some(entity_json_peer(&Peer::User(me.clone())));
-    inline_shared.add_admin(me.id().bare_id().unwrap_or(0));
+    inline_shared.set_owner(me.id().bare_id().unwrap_or(0));
     web::set_telegram_client(client.clone());
     println!(" [booting]: Kernel: <core.kernel.standard.Kernel object at {:p}>", &cfg);
     println!(" [booting]: Booting with args: Namespace(no_web=False, proxy_web='', port=8080, host='127.0.0.1', core=None, set_default_core=None, clear_default_core=False, test_backend=False)");
@@ -12251,7 +12272,7 @@ fn installation_guide(platform: &str, lang: &str) -> String {
             (&venv, &tip)
         };
         out += &format!(
-            "\n{first}<b> При установке RCUB внутри <u><code>proot-distro</code></u> или <u><code>WSL</code></u> рекомендуется создать <u>venv</u>:</b>\n<pre>python3 -m venv .venv\nsource .venv/bin/activate</pre>\n{second} TIP: рекомендуем добавить это в конфиг shell (bash):</b>\n<pre><code class=\"language-shell\">echo 'source $HOME/.venv/activate' >> ~/.bashrc</code></pre>\n{elif_} <b>Для Fish:</b><pre><code class='language-shell'>echo 'source $HOME/.venv/activate.fish' >> ~/.config/fish/config.fish</code></pre>"
+            "\n{first}<b> При установке RCUB внутри <u><code>proot-distro</code></u> или <u><code>WSL</code></u> рекомендуется создать <u>venv</u>:</b>\n<pre>python3 -m venv .venv\nsource .venv/bin/activate</pre>\n{second} TIP: рекомендуем добавить это в конфиг shell (bash):\n<pre><code class=\"language-shell\">echo 'source $HOME/.venv/bin/activate' &gt;&gt; ~/.bashrc</code></pre>\n{elif_} <b>Для Fish:</b><pre><code class='language-shell'>echo 'source $HOME/.venv/bin/activate.fish' &gt;&gt; ~/.config/fish/config.fish</code></pre>"
         );
     } else {
         let tip_text = if platform == "inst_arch" {
@@ -12260,7 +12281,7 @@ fn installation_guide(platform: &str, lang: &str) -> String {
             "recommended to add to cfg shell (bash):"
         };
         out += &format!(
-            "\n{venv}<b> When installing RCUB inside <u><code>proot-distro</code></u> or <u><code>WSL</code></u> it is recommended to create a <u>venv</u>:</b>\n<pre><code class=\"language-shell\">python3 -m venv .venv\nsource .venv/bin/activate # Bash\nsource .venv/bin/activate.fish # Fish</code></pre>\n{tip} TIP: {tip_text}</b>\n<pre><code class=\"language-shell\">echo 'source $HOME/.venv/activate' >> ~/.bashrc</code></pre>\n{elif_} <b>Fish:</b><pre><code class=\"language-shell\">echo 'source $HOME/.venv/activate.fish' >> ~/.config/fish/config.fish</code></pre>"
+            "\n{venv}<b> When installing RCUB inside <u><code>proot-distro</code></u> or <u><code>WSL</code></u> it is recommended to create a <u>venv</u>:</b>\n<pre><code class=\"language-shell\">python3 -m venv .venv\nsource .venv/bin/activate # Bash\nsource .venv/bin/activate.fish # Fish</code></pre>\n{tip} TIP: {tip_text}\n<pre><code class=\"language-shell\">echo 'source $HOME/.venv/bin/activate' &gt;&gt; ~/.bashrc</code></pre>\n{elif_} <b>Fish:</b><pre><code class=\"language-shell\">echo 'source $HOME/.venv/bin/activate.fish' &gt;&gt; ~/.config/fish/config.fish</code></pre>"
         );
     }
     out
@@ -13021,7 +13042,7 @@ fn cfg_screen(data: &str, prefix: &str, lang: &str)
             if ru { "модулей" } else { "modules" },
         );
         let filter_row: Vec<(String, String, String)> = [
-            ("all", if ru { "❌ Все" } else { "❌ All" }),
+            ("all", if ru { "🗂 Все" } else { "🗂 All" }),
             ("core", if ru { "🛰 Системные" } else { "🛰 Core" }),
             ("user", if ru { "🎯 Пользовательские" } else { "🎯 User" }),
         ]
@@ -18733,9 +18754,7 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                     &role, &format!("guest:{cmd}"), "", &rules, now_unix())
                 {
                     let invocation = q.query.trim().to_string();
-                    let token = format!("{:x}", now_unix() as u64
-                        ^ (q.from_id as u64).wrapping_mul(0x9e3779b97f4a7c15)
-                        ^ (invocation.len() as u64) << 32);
+                    let token = inline::random_hex(16);
                     {
                         let mut map = st.guest_exec.lock().await;
                         map.retain(|_, (_, _, _, at)|
