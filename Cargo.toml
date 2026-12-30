@@ -1,0 +1,22 @@
+[package]
+name = "rcub"
+version = "2.4.10"
+edition = "2021"
+authors = ["@buthot"]
+description = "RCUB - MCUB-fork (testing) rewritten in Rust, design unchanged"
+license = "MIT"
+
+[dependencies]
+grammers-client = { version = "0.12", features = ["html", "markdown", "proxy"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = "0.12"
+grammers-tl-types = "0.12"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,22 @@
+// author: @buthot
+// RCUB mirror of core/lib/loader/hikka_compat/validators.py (319 lines in original)
+pub struct ValidationError;
+pub struct Validator;
+pub struct Boolean;
+pub struct Integer;
+pub struct Float;
+pub struct String;
+pub struct Choice;
+pub struct MultiChoice;
+pub struct Series;
+pub struct RegExp;
+pub struct Link;
+pub struct Hidden;
+pub struct TelegramID;
+pub struct EntityLike;
+pub struct NoneType;
+pub struct Union;
+pub struct Emoji;
+pub struct RandomLinkList;
+pub struct RandomLink;
+pub struct validators;
