@@ -1585,7 +1585,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.25"
+_VERSION = "2.4.26"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -3438,16 +3438,173 @@ class Database:
             _log("db save failed: %s" % e)
 
     # hikka-style sync API
+    def _legacy_owners(self, owner):
+        # Elys Database._get_raw: elys.* falls back to the legacy
+        # heroku./hikka./legacy./ftg. owners (and ElysX -> HerokuX/
+        # HikkaX) so migrated installs keep their settings.
+        if isinstance(owner, str) and owner.startswith("elys."):
+            suffix = owner[5:]
+            return [pfx + suffix for pfx in
+                    ("heroku.", "hikka.", "legacy.", "ftg.")]
+        if isinstance(owner, str) and owner.startswith("Elys"):
+            return ["Heroku" + owner[4:], "Hikka" + owner[4:]]
+        return []
+
     def get(self, owner, key=None, default=None):
         if key is None:
-            return _dejsonable(self._data["db"].get(owner, default))
-        bucket = self._data["db"].get(owner) or {}
-        if key in bucket:
-            return _dejsonable(bucket[key])
-        # After restart int keys came back as JSON strings.
-        if str(key) in bucket:
-            return _dejsonable(bucket[str(key)])
+            if owner in self._data["db"]:
+                return _dejsonable(self._data["db"].get(owner, default))
+            for legacy in self._legacy_owners(owner):
+                if legacy in self._data["db"]:
+                    return _dejsonable(self._data["db"][legacy])
+            return default
+        for candidate in [owner] + self._legacy_owners(owner):
+            bucket = self._data["db"].get(candidate) or {}
+            if key in bucket:
+                return _dejsonable(bucket[key])
+            # After restart int keys came back as JSON strings.
+            if str(key) in bucket:
+                return _dejsonable(bucket[str(key)])
         return default
+
+    def update(self, *args, **kwargs):
+        """Elys dict-style update({owner: {...}}) plus the sidecar
+        forms update(owner, {k: v}) / update(owner, key, value)."""
+        if args and isinstance(args[0], str):
+            owner = args[0]
+            if len(args) >= 3:
+                return self.set(owner, args[1], args[2])
+            mapping = dict(args[1]) if len(args) > 1 else {}
+            mapping.update(kwargs)
+            for key, value in mapping.items():
+                self.set(owner, key, value)
+            return True
+        items = dict(*args, **kwargs)
+        for owner, value in items.items():
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    self.set(owner, key, item)
+            else:
+                self.set(owner, value)
+        return True
+
+    async def init(self, *args, **kwargs):
+        """Elys Database.init: no redis/file re-read in RCUB (the
+        sidecar db is already loaded); report content-channel state
+        without creating anything at import/init time."""
+        return bool(self.get("elys.forums", "channel_id", None)
+                    or self.get("heroku.forums", "channel_id", None))
+
+    def _content_channel_id(self):
+        for owner in ("elys.forums", "heroku.forums", "hikka.forums",
+                      "ataraxia.forums"):
+            cid = self.get(owner, "channel_id", None)
+            if cid:
+                return cid
+        return None
+
+    async def ensure_content_channel(self, *args, **kwargs):
+        """Existing content channel entity, creating the forum via
+        utils.asset_channel when none is recorded (Elys semantics).
+        Returns the entity, or None when no client is available."""
+        client = globals().get("_CLIENT")
+        cid = self._content_channel_id()
+        if cid:
+            if client is None:
+                return cid
+            try:
+                return await client.get_entity(cid)
+            except Exception:
+                pass
+        asset_channel = globals().get("_asset_channel")
+        if client is None or asset_channel is None:
+            return None
+        peer, _created = await asset_channel(
+            client, kwargs.get("title") or "elys-userbot",
+            kwargs.get("description")
+            or "Content related to Elys will be here",
+            silent=True, invite_bot=True, forum=True,
+            hide_general=True)
+        peer_id = getattr(peer, "id", None) or peer
+        if peer_id:
+            self.set("elys.forums", "channel_id", int(peer_id))
+            if not self.get("elys.forums", "forums_cache", None):
+                self.set("elys.forums", "forums_cache",
+                         {"elys-userbot": {}})
+        return peer
+
+    async def _assets_topic_id(self, channel_id):
+        cache = self.get("elys.forums", "forums_cache", {}) or {}
+        if isinstance(cache, dict):
+            for topics in cache.values():
+                if isinstance(topics, dict) and topics.get("Assets"):
+                    return topics["Assets"]
+        topic_fn = globals().get("_asset_forum_topic")
+        client = globals().get("_CLIENT")
+        if topic_fn is None or client is None:
+            return None
+        try:
+            topic = await topic_fn(
+                client, self, channel_id, "Assets",
+                description="Assets stored by modules")
+        except Exception as e:
+            _log("database assets topic failed: %s" % e)
+            return None
+        topic_id = getattr(topic, "id", None)
+        if topic_id:
+            cache = cache if isinstance(cache, dict) else {}
+            cache.setdefault("elys-userbot", {})["Assets"] = topic_id
+            self.set("elys.forums", "forums_cache", cache)
+        return topic_id
+
+    async def store_asset(self, message, *args, **kwargs):
+        """Forward/copy a message (or file) into the Assets topic of
+        the content channel; returns the stored message id."""
+        client = globals().get("_CLIENT")
+        if client is None:
+            raise RuntimeError("store_asset: no client in sidecar")
+        channel = await self.ensure_content_channel()
+        channel_id = getattr(channel, "id", None) or channel \
+            or self._content_channel_id()
+        if not channel_id:
+            raise RuntimeError(
+                "store_asset: no content channel available")
+        topic_id = await self._assets_topic_id(channel_id)
+        event_cls = globals().get("Event")
+        if event_cls is not None and isinstance(message, event_cls):
+            sent = await client.send_message(
+                channel_id, message, reply_to=topic_id)
+        elif isinstance(message, str) and not os.path.exists(message) \
+                and not message.startswith(("http://", "https://")):
+            sent = await client.send_message(
+                channel_id, message, reply_to=topic_id)
+        else:
+            sent = await client.send_message(
+                channel_id, file=message, force_document=True,
+                reply_to=topic_id)
+        return getattr(sent, "id", None) or sent
+
+    async def fetch_asset(self, asset_id, *args, **kwargs):
+        """Message previously stored by store_asset, or None."""
+        client = globals().get("_CLIENT")
+        if client is None:
+            raise RuntimeError("fetch_asset: no client in sidecar")
+        channel_id = self._content_channel_id()
+        if not channel_id:
+            channel = await self.ensure_content_channel()
+            channel_id = getattr(channel, "id", None) or channel
+        if not channel_id:
+            return None
+        topic_id = await self._assets_topic_id(channel_id)
+        try:
+            asset = await client.get_messages(
+                channel_id, reply_to=topic_id, ids=[asset_id])
+        except TypeError:
+            asset = await client.get_messages(
+                channel_id, ids=[asset_id])
+        if isinstance(asset, (list, tuple)):
+            return asset[0] if asset else None
+        return asset
 
     def set(self, owner, key, value=None):
         # Keep native objects in memory (int dict keys, bytes,
@@ -8003,7 +8160,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.25"})
+        url, headers={"User-Agent": "RCUB/2.4.26"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -9711,29 +9868,149 @@ class _InlineProxy:
     inline bot (form_id/ttl/allow_user/media in output.form)."""
 
     def __init__(self):
-        self.bot_username = os.environ.get(
+        self._bot_username = os.environ.get(
             "RCUB_INLINE_BOT_USERNAME") or ""
-        self.init_complete = bool(self.bot_username)
         # Elys InlineManager state modules touch directly.
         self._units = {}
         self._custom_map = {}
         self._me = None
 
     @property
+    def bot_username(self):
+        # Env wins, else kernel config inline_bot_username (Rust
+        # writes it there; env-only left inline.bot None on
+        # configured installs).
+        if self._bot_username:
+            return self._bot_username
+        try:
+            return str(_DB._kernel_config().get(
+                "inline_bot_username") or "")
+        except Exception:
+            return ""
+
+    @bot_username.setter
+    def bot_username(self, value):
+        self._bot_username = str(value or "")
+
+    @property
+    def init_complete(self):
+        return bool(self.bot_username)
+
+    @init_complete.setter
+    def init_complete(self, value):
+        self._init_complete = bool(value)
+
+    @property
     def bot(self):
-        if not self.bot_username:
-            return None
+        # Always a facade object (username may be "" until Rust
+        # learns it); modules/eval check `bot is not None`.
+
+        async def _copy_message(chat_id, from_chat_id=None,
+                                message_id=None, **kwargs):
+            # No copy RPC kind: forward without author via
+            # forward_messages (drop_author) is the closest real
+            # operation; caption override is not supported there.
+            if kwargs.get("caption"):
+                raise NotImplementedError(
+                    "bot.copy_message caption override is not "
+                    "supported by RCUB RPC")
+            return await _CLIENT.forward_messages(
+                chat_id, message_id, from_peer=from_chat_id,
+                drop_author=True)
+
+        async def _answer_callback_query(callback_query_id=None,
+                                         text=None, show_alert=False,
+                                         **kwargs):
+            collector = _CURRENT.get()
+            if collector is None:
+                raise NotImplementedError(
+                    "bot.answer_callback_query outside a callback "
+                    "handler has no RCUB RPC route")
+            collector.add("callback_answer", text or "",
+                          kwargs.get("chat_id"), alert=bool(show_alert))
+            return True
+
+        async def _answer_inline_query(inline_query_id=None,
+                                       results=None, **kwargs):
+            collector = _CURRENT.get()
+            if collector is None:
+                raise NotImplementedError(
+                    "bot.answer_inline_query outside an inline "
+                    "handler has no RCUB RPC route")
+            for result in results or []:
+                title = getattr(result, "title", None) or (
+                    result.get("title") if isinstance(result, dict)
+                    else "")
+                text = getattr(result, "text", None) or (
+                    result.get("text") if isinstance(result, dict)
+                    else title)
+                collector.add(
+                    "inline", _text_of(text), kwargs.get("chat_id"),
+                    getattr(result, "buttons", None)
+                    or (result.get("buttons")
+                        if isinstance(result, dict) else None),
+                    form={"article": {"title": str(title or ""),
+                                      "text": _text_of(text)}})
+            return True
+
+        async def _answer_guest_query(guest_query_id=None,
+                                      result=None, **kwargs):
+            raise NotImplementedError(
+                "bot.answer_guest_query raw Bot API route is not "
+                "available in RCUB; use inline.answer_guest(...)")
+
+        async def _get_file(file_id=None, **kwargs):
+            raise NotImplementedError(
+                "bot.get_file is not available in RCUB RPC; use "
+                "client.download_media on the message")
+
+        async def _download_file(file_path=None, destination=None,
+                                 **kwargs):
+            raise NotImplementedError(
+                "bot.download_file is not available in RCUB RPC; "
+                "use client.download_media on the message")
+
+        async def _invoke(request=None, *args, **kwargs):
+            if request is None:
+                raise NotImplementedError(
+                    "bot.invoke needs a raw TL request")
+            return await _CLIENT(request, *args, **kwargs)
+
         return types.SimpleNamespace(
             username=self.bot_username, id=self.bot_id,
             send_message=_CLIENT.send_message,
             edit_message=_CLIENT.edit_message,
+            edit_message_text=_CLIENT.edit_message,
             send_rich_message=_CLIENT.send_rich_message,
             edit_rich_message=_CLIENT.edit_rich_message,
             get_rich_message=_CLIENT.get_rich_message,
             send_file=_CLIENT.send_file,
             send_document=_CLIENT.send_file,
             send_photo=_CLIENT.send_file,
+            send_video=_CLIENT.send_file,
+            send_animation=_CLIENT.send_file,
+            send_audio=_CLIENT.send_file,
+            send_voice=_CLIENT.send_file,
+            send_sticker=_CLIENT.send_file,
+            send_media_group=_CLIENT.send_album,
+            forward_message=_CLIENT.forward_messages,
+            forward_messages=_CLIENT.forward_messages,
+            copy_message=_copy_message,
+            copy_messages=_copy_message,
+            pin_chat_message=_CLIENT.pin_message,
+            pin_message=_CLIENT.pin_message,
+            unpin_chat_message=_CLIENT.unpin_message,
+            unpin_all_chat_messages=_CLIENT.unpin_all_messages,
+            answer_callback_query=_answer_callback_query,
+            answer_inline_query=_answer_inline_query,
+            answer_guest_query=_answer_guest_query,
+            get_file=_get_file,
+            download_file=_download_file,
+            download=_download_file,
+            invoke=_invoke,
+            delete_message=_CLIENT.delete_messages,
             delete_messages=_CLIENT.delete_messages,
+            get_chat=_CLIENT.get_entity,
             get_me=_CLIENT.get_me)
 
     async def __call__(self, event=None, query="", *args, **kwargs):
@@ -10084,6 +10361,14 @@ class _InlineProxy:
             "silent": bool(kwargs.get("silent")),
             "location": _jsonable(kwargs.get("location")),
             "mime_type": kwargs.get("mime_type"),
+            "guest": bool(kwargs.get("guest")),
+            "guest_query_id": kwargs.get("guest_query_id"),
+            "title": kwargs.get("title"),
+            "description": kwargs.get("description"),
+            "show_caption_above_media": bool(
+                kwargs.get("show_caption_above_media")),
+            "disable_web_page_preview": kwargs.get(
+                "disable_web_page_preview"),
         }
         spec = {k: kwargs[k] for k in (
             "parse_mode", "formatting_entities", "entities",
@@ -10544,8 +10829,23 @@ class _InlineProxy:
     process_buttons = generate_markup
 
     async def answer_guest(self, message, text=None, **kwargs):
-        return await self.form(text or "", message=message,
-                               reply_markup=kwargs.get("reply_markup"))
+        """Ataraxia answer_guest: forward photo/gif/video/title/
+        description/ttl/security kwargs into form (which already
+        renders media + ttl + allow rules), guest defaults open
+        unless force_me/always_allow."""
+        media = [kwargs.get(k) for k in ("photo", "gif", "video")]
+        if sum(1 for item in media if item is not None) > 1:
+            return False
+        if text is None and not any(media):
+            return False
+        if "disable_security" not in kwargs:
+            kwargs["disable_security"] = not (
+                kwargs.get("force_me") or kwargs.get("always_allow"))
+        kwargs.setdefault("guest", True)
+        guest_query_id = getattr(message, "guest_query_id", None)
+        if guest_query_id:
+            kwargs.setdefault("guest_query_id", guest_query_id)
+        return await self.form(text or "", message=message, **kwargs)
 
     async def article(self, *args, **kwargs):
         """inline.article(title, text/description, buttons=) ->
@@ -10825,6 +11125,16 @@ _RAW_FIELDS = {
     ("account", "UpdateNotifySettingsRequest"): ("peer", "settings"),
     ("account", "ResetNotifySettingsRequest"): (),
     ("account", "GetNotifySettingsRequest"): ("peer",),
+    ("account", "GetAuthorizationsRequest"): (),
+    ("account", "ResetAuthorizationRequest"): ("hash",),
+    ("channels", "DeleteParticipantHistoryRequest"): ("channel",
+                                                      "participant"),
+    ("channels", "ReportSpamRequest"): ("channel", "participant", "id"),
+    ("messages", "EditChatDefaultBannedRightsRequest"): (
+        "peer", "banned_rights"),
+    ("messages", "ReadMentionsRequest"): ("peer", "top_msg_id"),
+    ("messages", "ReadReactionsRequest"): ("peer", "top_msg_id"),
+    ("messages", "ReportSpamRequest"): ("peer",),
     ("bots", "CheckUsernameRequest"): ("username", "additional"),
     ("channels", "CheckUsernameRequest"): ("channel", "username"),
     ("channels", "UpdateUsernameRequest"): ("channel", "username"),
@@ -11756,6 +12066,25 @@ class _ClientProxy(_ClientType):
         return _STATE.owner_id or 0
 
     @property
+    def dispatcher(self):
+        # elys/ataraxia modules reach security via
+        # client.dispatcher.security; it must be the SAME manager
+        # object allmodules.security exposes, not a fresh checker
+        # whose rules/sgroups would diverge.
+        ns = getattr(_STATE, "dispatcher_ns", None)
+        if ns is None:
+            ns = types.SimpleNamespace()
+            _STATE.dispatcher_ns = ns
+        ns.security = _shared_security()
+        ns.loader = globals().get("_ALLMODULES")
+        ns.client = self
+        return ns
+
+    @property
+    def loader(self):
+        return globals().get("_ALLMODULES")
+
+    @property
     def parse_mode(self):
         return _STATE.client_parse_mode
 
@@ -12655,7 +12984,15 @@ class _AllModules:
 
     @property
     def security(self):
-        return SecurityChecker(_CLIENT, _DB)
+        return _shared_security()
+
+    @property
+    def translator(self):
+        return globals().get("_translator")
+
+    @property
+    def dispatcher(self):
+        return _CLIENT.dispatcher
 
     @property
     def libraries(self):
@@ -12723,6 +13060,407 @@ class _AllModules:
         if instance is None:
             return False
         return await _unload_instance(instance)
+
+    # --- Modules management API (elys/ataraxia loader.Modules) ---
+    def _instance_names(self, instance):
+        return {getattr(instance, "name", ""), type(instance).__name__,
+                getattr(instance, "_rcub_stem", "")} - {""}
+
+    def get_classname(self, name):
+        for instance in reversed(self.modules):
+            if name in (getattr(instance, "name", None),
+                        type(instance).__module__,
+                        type(instance).__name__):
+                return type(instance).__module__
+        return name
+
+    def source_path(self, name):
+        instance = self.lookup(str(name or ""))
+        stem = getattr(instance, "_rcub_stem", None) or str(name or "")
+        return pathlib.Path(_MODULES_DIR) / (stem + ".py")
+
+    def installed_modules(self):
+        urls = {}
+        try:
+            urls = _DB.get("LoaderMod", "loaded_modules", {}) or {}
+        except Exception:
+            urls = {}
+        result = []
+        try:
+            names = sorted(os.listdir(_MODULES_DIR))
+        except Exception:
+            names = []
+        for filename in names:
+            if filename.lower().endswith(".py") \
+                    and not filename.startswith((".", "_")):
+                stem = filename[:-3]
+                result.append((pathlib.Path(_MODULES_DIR) / filename,
+                               urls.get(stem, "<file>")
+                               if isinstance(urls, dict) else "<file>"))
+        return result
+
+    def find_alias(self, alias, include_legacy=False):
+        if not alias:
+            return None
+        key = _normalize_command_name(str(alias).split()[0])
+        target = _STATE.aliases.get(key)
+        if target:
+            return target
+        for name, entry in _STATE.commands.items():
+            meta = entry.get("meta") or {}
+            aliases = meta.get("alias") or meta.get("aliases") or []
+            if isinstance(aliases, str):
+                aliases = [aliases]
+            if key in [_normalize_command_name(a) for a in aliases]:
+                return name
+        return None
+
+    def add_alias(self, alias, cmd, args=None):
+        cmd_clean = _normalize_command_name(str(cmd or "").split()[0]) \
+            if str(cmd or "").strip() else ""
+        if cmd_clean not in _STATE.commands:
+            real = self.find_alias(cmd_clean)
+            if real and real in _STATE.commands:
+                cmd_clean = real
+            else:
+                return False
+        key = _normalize_command_name(str(alias or ""))
+        if not key or key in _STATE.commands:
+            return False
+        _STATE.aliases[key] = ("%s %s" % (cmd_clean, str(args).strip())
+                               if args and str(args).strip()
+                               else cmd_clean)
+        return True
+
+    def add_aliases(self, aliases):
+        for alias, cmd in dict(aliases or {}).items():
+            parts = str(cmd).split(maxsplit=1)
+            self.add_alias(alias, parts[0],
+                           parts[1] if len(parts) > 1 else None)
+
+    def remove_alias(self, alias):
+        key = _normalize_command_name(str(alias or ""))
+        return _STATE.aliases.pop(key, None) is not None
+
+    def dispatch(self, command):
+        """(resolved_command_with_args, handler) or (command, None),
+        upstream Modules.dispatch shape."""
+        text = str(command or "").strip()
+        if not text:
+            return text, None
+        head, _, rest = text.partition(" ")
+        key = _normalize_command_name(head)
+        for candidate in (key, _STATE.aliases.get(key),
+                          self.find_alias(key)):
+            if not candidate:
+                continue
+            parts = str(candidate).split(maxsplit=1)
+            name = _normalize_command_name(parts[0])
+            entry = _STATE.commands.get(name)
+            if entry is not None:
+                extra = parts[1] if len(parts) > 1 else ""
+                resolved = name + ((" " + extra) if extra else "") \
+                    + ((" " + rest) if rest else "")
+                return resolved, entry["handler"]
+        return text, None
+
+    async def check_security(self, message=None, func=None, *args,
+                             **kwargs):
+        return await self.security.check(message, func, *args, **kwargs)
+
+    # Honest facade: RCUB has no secure-boot gate; upstream
+    # Modules.secure_boot is a bool flag, and it is False here.
+    secure_boot = False
+
+    # register_*/unregister_* over the live registries. Instance
+    # scan mirrors loader registration: is_command/is_watcher/
+    # is_inline_handler/is_callback_handler/is_raw_handler marks.
+    def register_commands(self, instance):
+        count = 0
+        module_name = getattr(instance, "name", None) \
+            or type(instance).__name__
+        for attr_name in dir(instance):
+            if attr_name.startswith("_"):
+                continue
+            try:
+                handler = getattr(instance, attr_name)
+            except Exception:
+                continue
+            if not callable(handler) or not (
+                    getattr(handler, "__hikka_command__", False)
+                    or getattr(handler, "is_command", False)
+                    or attr_name.endswith("cmd")):
+                continue
+            pattern = getattr(handler, "__explicit_name__", None) \
+                or _command_name_from_attr(attr_name)
+            if _normalize_command_name(pattern) in _STATE.commands:
+                continue
+            meta = dict(getattr(handler, "__command_kwargs__", {})
+                        or {})
+            if _register_command(
+                    pattern, handler, module_name, meta,
+                    getattr(handler, "security", 0) or 0,
+                    stem=getattr(instance, "_rcub_stem", None)):
+                count += 1
+        return count
+
+    def unregister_commands(self, instance):
+        names = self._instance_names(instance)
+        removed = [cmd for cmd, entry in _STATE.commands.items()
+                   if entry.get("module") in names]
+        for cmd in removed:
+            _STATE.commands.pop(cmd, None)
+        for alias, target in list(_STATE.aliases.items()):
+            if str(target).split()[0] in removed:
+                _STATE.aliases.pop(alias, None)
+        return len(removed)
+
+    def register_watchers(self, instance):
+        count = 0
+        module_name = getattr(instance, "name", None) \
+            or type(instance).__name__
+        existing = {id(w.get("handler")) for w in _STATE.watchers}
+        for attr_name in dir(instance):
+            try:
+                handler = getattr(instance, attr_name)
+            except Exception:
+                continue
+            if callable(handler) and id(handler) not in existing and (
+                    getattr(handler, "__hikka_watcher__", False)
+                    or getattr(handler, "is_watcher", False)):
+                _register_watcher(
+                    handler,
+                    getattr(handler, "__watcher_kwargs__", {}) or {},
+                    module_name, attr_name)
+                count += 1
+        return count
+
+    def unregister_watchers(self, instance):
+        names = self._instance_names(instance)
+        before = len(_STATE.watchers)
+        _STATE.watchers = [w for w in _STATE.watchers
+                           if w.get("module") not in names]
+        return before - len(_STATE.watchers)
+
+    def register_inline_stuff(self, instance):
+        count = 0
+        module_name = getattr(instance, "name", None) \
+            or type(instance).__name__
+        for attr_name in dir(instance):
+            try:
+                handler = getattr(instance, attr_name)
+            except Exception:
+                continue
+            if not callable(handler):
+                continue
+            if getattr(handler, "__hikka_inline_handler__", False) \
+                    or getattr(handler, "is_inline_handler", False):
+                pattern = getattr(handler, "__explicit_name__", None) \
+                    or attr_name.removesuffix("_inline_handler")
+                _STATE.inline_handlers[str(pattern).lower()] = {
+                    "handler": handler, "module": module_name,
+                    "name": attr_name, "security": None}
+                count += 1
+            if getattr(handler, "__hikka_callback_handler__", False) \
+                    or getattr(handler, "is_callback_handler", False):
+                if not any(e.get("handler") is handler
+                           for e in _STATE.callback_handlers):
+                    _STATE.callback_handlers.append({
+                        "handler": handler, "module": module_name,
+                        "name": attr_name})
+                    count += 1
+        return count
+
+    def unregister_inline_stuff(self, instance):
+        names = self._instance_names(instance)
+        removed = [p for p, e in _STATE.inline_handlers.items()
+                   if e.get("module") in names]
+        for pattern in removed:
+            _STATE.inline_handlers.pop(pattern, None)
+        before = len(_STATE.callback_handlers)
+        _STATE.callback_handlers = [
+            e for e in _STATE.callback_handlers
+            if e.get("module") not in names]
+        return len(removed) + before - len(_STATE.callback_handlers)
+
+    def register_raw_handlers(self, instance):
+        count = 0
+        module_name = getattr(instance, "name", None) \
+            or type(instance).__name__
+        register_event = globals().get("_register_event_handler")
+        for attr_name in dir(instance):
+            try:
+                handler = getattr(instance, attr_name)
+            except Exception:
+                continue
+            if callable(handler) and (
+                    getattr(handler, "is_raw_handler", False)
+                    or getattr(handler, "__raw_handler__", False)):
+                if register_event is not None:
+                    register_event(
+                        handler, "raw",
+                        {"types": getattr(handler, "updates", ())},
+                        module_name, attr_name)
+                    count += 1
+        return count
+
+    def unregister_raw_handlers(self, instance):
+        names = self._instance_names(instance)
+        before = len(_STATE.event_handlers)
+        _STATE.event_handlers = [
+            e for e in _STATE.event_handlers
+            if not (e.get("module") in names
+                    and e.get("event_type") == "raw")]
+        return before - len(_STATE.event_handlers)
+
+    def register_bot_update_handlers(self, instance):
+        count = 0
+        module_name = getattr(instance, "name", None) \
+            or type(instance).__name__
+        for attr_name in dir(instance):
+            try:
+                handler = getattr(instance, attr_name)
+            except Exception:
+                continue
+            if callable(handler) and getattr(
+                    handler, "is_bot_update_handler", False) and not any(
+                    e.get("handler") is handler
+                    for e in _STATE.bot_update_handlers):
+                _STATE.bot_update_handlers.append({
+                    "handler": handler, "module": module_name,
+                    "name": attr_name,
+                    "types": list(getattr(
+                        handler, "bot_update_types", []) or [])})
+                count += 1
+        return count
+
+    def unregister_bot_update_handlers(self, instance):
+        names = self._instance_names(instance)
+        before = len(_STATE.bot_update_handlers)
+        _STATE.bot_update_handlers = [
+            e for e in _STATE.bot_update_handlers
+            if e.get("module") not in names]
+        return before - len(_STATE.bot_update_handlers)
+
+    def register_module(self, instance, *args, **kwargs):
+        if instance not in _STATE.instances:
+            _STATE.instances.append(instance)
+        return (self.register_commands(instance)
+                + self.register_watchers(instance)
+                + self.register_inline_stuff(instance)
+                + self.register_raw_handlers(instance)
+                + self.register_bot_update_handlers(instance))
+
+    def unregister_module(self, instance, *args, **kwargs):
+        if isinstance(instance, str):
+            instance = self.lookup(instance)
+        if instance is None:
+            return False
+        self.unregister_commands(instance)
+        self.unregister_watchers(instance)
+        self.unregister_inline_stuff(instance)
+        self.unregister_raw_handlers(instance)
+        self.unregister_bot_update_handlers(instance)
+        if instance in _STATE.instances:
+            _STATE.instances.remove(instance)
+        return True
+
+    async def register_all(self, no_external=False, *args, **kwargs):
+        for instance in list(_STATE.instances):
+            self.register_module(instance)
+        return list(_STATE.instances)
+
+    unregister_all = unregister_module
+
+    def send_config_one(self, mod, skip_hook=False):
+        instance = self.lookup(mod) if isinstance(mod, str) else mod
+        if instance is None:
+            return False
+        bind = getattr(instance, "_bind_config", None)
+        if callable(bind):
+            try:
+                bind()
+            except Exception as e:
+                _log("send_config_one %s failed: %s"
+                     % (getattr(instance, "name", mod), e))
+                return False
+        if not skip_hook:
+            hook = globals().get("_subclass_method")
+            config_complete = hook(instance, "config_complete") \
+                if hook else None
+            if config_complete is not None:
+                try:
+                    result = config_complete()
+                    if inspect.isawaitable(result):
+                        asyncio.ensure_future(result)
+                except Exception as e:
+                    _log("config_complete %s failed: %s"
+                         % (getattr(instance, "name", mod), e))
+                    return False
+        return True
+
+    def send_config(self, skip_hook=False):
+        return all([self.send_config_one(mod, skip_hook)
+                    for mod in self.modules])
+
+    async def send_ready_one(self, mod, no_self_unload=False,
+                             from_dlmod=False, **kwargs):
+        instance = self.lookup(mod) if isinstance(mod, str) else mod
+        if instance is None:
+            return False
+        hook = globals().get("_subclass_method")
+        try:
+            if from_dlmod and hook:
+                on_dlmod = hook(instance, "on_dlmod")
+                if on_dlmod is not None:
+                    await _maybe_await(_call_with_arity(
+                        on_dlmod, _CLIENT, _DB))
+            self.send_config_one(instance)
+            if hook:
+                client_ready = hook(instance, "client_ready")
+                if client_ready is not None:
+                    await _maybe_await(_call_with_arity(
+                        client_ready, _CLIENT, _DB))
+        except Exception as e:
+            if no_self_unload:
+                raise
+            _log("send_ready_one %s failed:\n%s"
+                 % (getattr(instance, "name", mod),
+                    traceback.format_exc()))
+            return False
+        return True
+
+    async def send_ready(self):
+        results = await asyncio.gather(
+            *[self.send_ready_one(mod) for mod in self.modules],
+            return_exceptions=True)
+        return all(r is True for r in results)
+
+    async def reload_translations(self):
+        translator = self.translator
+        if translator is not None:
+            try:
+                await _maybe_await(translator.init())
+            except Exception as e:
+                _log("reload_translations init failed: %s" % e)
+                return False
+        for instance in self.modules:
+            hook = globals().get("_subclass_method")
+            config_complete = hook(instance, "config_complete") \
+                if hook else None
+            if config_complete is None:
+                continue
+            try:
+                try:
+                    result = config_complete(
+                        reload_dynamic_translate=True)
+                except TypeError:
+                    result = config_complete()
+                await _maybe_await(result)
+            except Exception as e:
+                _log("reload_translations %s failed: %s"
+                     % (getattr(instance, "name", "?"), e))
+        return True
 
 
 _ALLMODULES = _AllModules()
@@ -14597,6 +15335,9 @@ class SecurityChecker:
         self._owner = owner_id
         self._sudo = None
         self._support = None
+        self._sgroups = {}
+        self._default_value = None
+        self._any_admin = None
 
     @property
     def owner(self):
@@ -14654,6 +15395,277 @@ class SecurityChecker:
                 if result:
                     break
         return result
+
+    # --- SecurityManager rules API (elys/ataraxia security.py) ---
+    def _db_or_default(self):
+        return self.db if self.db is not None else _DB
+
+    def _rules(self, kind):
+        """Persisted tsec rules as a mutable PointerList when the
+        db supports it (mutations save), else a plain list copy."""
+        db = self._db_or_default()
+        try:
+            value = db.pointer("elys.security", kind, [])
+            if isinstance(value, list):
+                return value
+        except Exception:
+            pass
+        try:
+            raw = db.get("elys.security", kind, []) or []
+        except Exception:
+            raw = []
+        return list(raw) if isinstance(raw, list) else []
+
+    def _save_rules(self, kind, rules):
+        try:
+            self._db_or_default().set(
+                "elys.security", kind, [dict(r) for r in rules
+                                        if isinstance(r, dict)])
+        except Exception:
+            pass
+
+    @property
+    def tsec_user(self):
+        return self._rules("tsec_user")
+
+    @tsec_user.setter
+    def tsec_user(self, value):
+        self._save_rules("tsec_user", list(value or []))
+
+    _tsec_user = tsec_user
+
+    @property
+    def tsec_chat(self):
+        return self._rules("tsec_chat")
+
+    @tsec_chat.setter
+    def tsec_chat(self, value):
+        self._save_rules("tsec_chat", list(value or []))
+
+    _tsec_chat = tsec_chat
+
+    @property
+    def default(self):
+        if self._default_value is not None:
+            return self._default_value
+        try:
+            value = self._db_or_default().get(
+                "elys.security", "default", None)
+        except Exception:
+            value = None
+        return value if isinstance(value, int) else DEFAULT_PERMISSIONS
+
+    @default.setter
+    def default(self, value):
+        self._default_value = value
+        try:
+            self._db_or_default().set("elys.security", "default", value)
+        except Exception:
+            pass
+
+    _default = default
+
+    @property
+    def any_admin(self):
+        if self._any_admin is not None:
+            return self._any_admin
+        try:
+            return bool(self._db_or_default().get(
+                "elys.security", "any_admin", False))
+        except Exception:
+            return False
+
+    @any_admin.setter
+    def any_admin(self, value):
+        self._any_admin = bool(value)
+
+    def apply_sgroups(self, sgroups):
+        """Apply security groups {name: SecurityGroup} (upstream)."""
+        self._sgroups = dict(sgroups or {})
+        return self._sgroups
+
+    @property
+    def sgroups(self):
+        if self._sgroups:
+            return dict(self._sgroups)
+        return {g.name: g for g in self.groups if g.name}
+
+    def _reload_rights(self, force=False):
+        """Drop expired tsec rules; owner is implicit in RCUB."""
+        now = time.time()
+        for kind in ("tsec_user", "tsec_chat"):
+            rules = self._rules(kind)
+            kept = [r for r in rules if not (
+                isinstance(r, dict) and r.get("expires")
+                and r["expires"] < now)]
+            if len(kept) != len(rules):
+                self._save_rules(kind, kept)
+        return True
+
+    def add_rule(self, target_type, target, rule, duration=0):
+        """Add targeted rule: target_type user|chat, rule like
+        "command/ping" / "module/Mod" / "inline/x", duration secs
+        (0 = forever). Target may be entity or raw id."""
+        if target_type not in ("user", "chat"):
+            raise ValueError("Invalid target_type: %s" % target_type)
+        rule = str(rule or "")
+        if not any(rule.startswith(t) for t in
+                   ("command", "module", "inline")):
+            raise ValueError("Invalid rule: %s" % rule)
+        duration = int(duration or 0)
+        if duration < 0:
+            raise ValueError("Invalid duration: %s" % duration)
+        target_id = getattr(target, "id", None)
+        if target_id is None:
+            try:
+                target_id = int(target)
+            except (TypeError, ValueError):
+                target_id = _chat_id_from_ref(target)
+        kind = "tsec_chat" if target_type == "chat" else "tsec_user"
+        rules = self._rules(kind)
+        rule_type, _, rule_name = rule.partition("/")
+        entry = {
+            "target": int(target_id) if target_id else 0,
+            "rule_type": rule_type,
+            "rule": rule_name,
+            "expires": int(time.time() + duration) if duration else 0,
+            "entity_name": str(
+                getattr(target, "first_name", None)
+                or getattr(target, "title", None)
+                or getattr(target, "username", None) or ""),
+            "entity_url": "tg://user?id=%s" % target_id
+            if target_type == "user" and target_id else "",
+        }
+        rules.append(entry)
+        self._save_rules(kind, rules)
+        return entry
+
+    def remove_rules(self, target_type, target_id):
+        if target_type not in ("user", "chat"):
+            return False
+        kind = "tsec_chat" if target_type == "chat" else "tsec_user"
+        rules = self._rules(kind)
+        kept = [r for r in rules if not (
+            isinstance(r, dict)
+            and int(r.get("target") or 0) == int(target_id))]
+        if len(kept) == len(rules):
+            return False
+        self._save_rules(kind, kept)
+        return True
+
+    def remove_rule(self, target_type, target_id, rule_cont):
+        if target_type not in ("user", "chat"):
+            return False
+        kind = "tsec_chat" if target_type == "chat" else "tsec_user"
+        rules = self._rules(kind)
+        kept = [r for r in rules if not (
+            isinstance(r, dict)
+            and int(r.get("target") or 0) == int(target_id)
+            and r.get("rule") == rule_cont)]
+        if len(kept) == len(rules):
+            return False
+        self._save_rules(kind, kept)
+        return True
+
+    def _rule_matches(self, rule, command, module_name=None):
+        if not isinstance(rule, dict):
+            return False
+        if rule.get("expires") and rule["expires"] < time.time():
+            return False
+        rtype, rname = rule.get("rule_type"), rule.get("rule")
+        if rtype in ("command", "inline"):
+            return rname == command
+        if rtype == "module":
+            if module_name:
+                return rname == module_name
+            entry = _STATE.commands.get(str(command or "").lower())
+            if entry is not None:
+                handler = entry.get("handler")
+                qual = getattr(handler, "__qualname__", "") or ""
+                return rname in (entry.get("module"),
+                                 qual.split(".")[0])
+            return False
+        return False
+
+    def check_tsec(self, user_id, command, chat_id=None,
+                   module_name=None):
+        """True when a security group or tsec rule grants `command`
+        to user_id (upstream check_tsec)."""
+        try:
+            user_id = abs(int(user_id))
+        except (TypeError, ValueError):
+            return False
+        command = str(command or "")
+        for group in list(self._sgroups.values()) or self.groups:
+            users = _security_ids(getattr(group, "users", None))
+            if user_id not in users:
+                continue
+            for permission in getattr(group, "permissions", None) or []:
+                if isinstance(permission, dict):
+                    if self._rule_matches(permission, command,
+                                          module_name):
+                        return True
+                elif str(permission) in (command,
+                                         "command/" + command):
+                    return True
+        for rule in self.tsec_user:
+            if isinstance(rule, dict) and abs(
+                    int(rule.get("target") or 0)) == user_id \
+                    and self._rule_matches(rule, command, module_name):
+                return True
+        if chat_id:
+            for rule in self.tsec_chat:
+                if isinstance(rule, dict) and int(
+                        rule.get("target") or 0) == int(chat_id) \
+                        and self._rule_matches(rule, command,
+                                               module_name):
+                    return True
+        return False
+
+    _check_tsec_inline = check_tsec
+
+    async def check_user(self, func, user_id, chat_id=None,
+                         **kwargs):
+        """Ataraxia check_user: may user_id run func (callable or
+        mask) with no message? Owner/sudo/support, tsec/group
+        rules, EVERYONE and PM/GROUP_MEMBER by chat shape; admin
+        flags fail closed without participant data."""
+        try:
+            user_id = abs(int(user_id))
+        except (TypeError, ValueError):
+            return False
+        if self.owner and user_id == abs(int(self.owner)):
+            return True
+        if user_id in self.sudo or user_id in self.support:
+            return True
+        command = kwargs.get("command") or getattr(
+            func, "__explicit_name__", None) or getattr(
+            func, "__name__", None)
+        if command:
+            name = _normalize_command_name(
+                str(command).removesuffix("cmd").rstrip("_")
+                if str(command).endswith("cmd") else str(command))
+            module_name = None
+            owner = getattr(func, "__self__", None)
+            if owner is not None:
+                module_name = type(owner).__name__
+            if self.check_tsec(user_id, name, chat_id=chat_id,
+                               module_name=module_name):
+                return True
+        flags = func if isinstance(func, int) else getattr(
+            func, "security", None)
+        if flags is None:
+            flags = self.default
+        if flags & EVERYONE:
+            return True
+        if chat_id is None:
+            return False
+        chat_id = int(chat_id)
+        if flags & PM and chat_id == user_id:
+            return True
+        if flags & GROUP_MEMBER and chat_id < 0:
+            return True
+        return False
 
     def clear_cache(self):
         self._sudo = None
@@ -14782,6 +15794,15 @@ class SecurityChecker:
         return False
 
     __call__ = check
+
+
+def _shared_security():
+    """One SecurityManager for dispatcher/allmodules/modules."""
+    manager = getattr(_STATE, "security_manager", None)
+    if manager is None:
+        manager = SecurityChecker(_CLIENT, _DB)
+        _STATE.security_manager = manager
+    return manager
 
 
 # hikka loader decorators
@@ -16047,6 +17068,377 @@ def _utils_ram_mb():
 
 
 
+# --- real utils helpers (were identity/zero fakes) ---
+_CENSOR_PATTERNS = (
+    re.compile(r"\b\d{5,}:[A-Za-z0-9_-]{30,}\b"),
+    re.compile(r"(?<![\w])\+?\d[\d\s()\-]{8,}\d(?![\w])"),
+    re.compile(r"\b[A-Fa-f0-9]{32,}\b"),
+)
+
+
+def _utils_censor(obj, to_censor=None, replace_with=None):
+    """Upstream censor(obj, ["phone"]) recursive attr redaction;
+    plain strings get phone/token/secret patterns redacted."""
+    if replace_with is None:
+        replace_with = "redacted_{count}_chars"
+    if isinstance(obj, str):
+        text = obj
+        for pattern in _CENSOR_PATTERNS:
+            text = pattern.sub(
+                lambda m: replace_with.format(count=len(m.group(0))),
+                text)
+        return text
+    if to_censor is None:
+        to_censor = ["phone"]
+    seen = set()
+
+    def walk(value):
+        if id(value) in seen:
+            return value
+        seen.add(id(value))
+        if isinstance(value, dict):
+            for key in list(value):
+                if key in to_censor and value[key] is not None:
+                    value[key] = replace_with.format(
+                        count=len(str(value[key])))
+                else:
+                    value[key] = walk(value[key])
+            return value
+        if isinstance(value, (list, tuple)):
+            return type(value)(walk(item) for item in value)
+        if hasattr(value, "__dict__"):
+            for key, item in list(vars(value).items()):
+                try:
+                    if key in to_censor and item is not None:
+                        setattr(value, key, replace_with.format(
+                            count=len(str(item))))
+                    elif not key.startswith("_"):
+                        setattr(value, key, walk(item))
+                except Exception:
+                    pass
+        return value
+
+    return walk(obj)
+
+
+def _utils_relocate_entities(entities, offset, text=None):
+    result = []
+    length = len(text) if text is not None else 0
+    for ent in list(entities or []):
+        try:
+            ent.offset += offset
+            if ent.offset < 0:
+                ent.length += ent.offset
+                ent.offset = 0
+            if text is not None and ent.offset + ent.length > length:
+                ent.length = length - ent.offset
+            if ent.length > 0:
+                result.append(ent)
+        except Exception:
+            result.append(ent)
+    return result
+
+
+def _utils_find_caller(stack=None):
+    if stack is None:
+        try:
+            stack = inspect.stack()
+        except Exception:
+            return None
+    bases = tuple(cls for cls in (globals().get("HikkaModule"),
+                                  globals().get("ModuleBase"),
+                                  globals().get("_BaseModule")) if cls)
+    for frame_info in stack:
+        frame = getattr(frame_info, "frame", None)
+        if frame is None:
+            continue
+        for cls in list(frame.f_globals.values()):
+            if inspect.isclass(cls) and bases and \
+                    issubclass(cls, bases) and cls not in bases:
+                func = getattr(cls, frame_info.function, None)
+                if func is not None:
+                    return func
+    return None
+
+
+def _proc_meminfo():
+    info = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                parts = rest.split()
+                if parts:
+                    info[key.strip()] = int(parts[0]) * 1024
+    except Exception:
+        pass
+    return info
+
+
+def _utils_swap_usage():
+    info = _proc_meminfo()
+    total, free = info.get("SwapTotal", 0), info.get("SwapFree", 0)
+    used = max(0, total - free)
+    return {"total": total, "used": used, "free": free,
+            "percent": round(used * 100 / total, 1) if total else 0.0}
+
+
+def _utils_cpu_usage():
+    try:
+        return "%s%%" % round(min(
+            100.0, os.getloadavg()[0] * 100 / (os.cpu_count() or 1)), 1)
+    except Exception:
+        return "0%"
+
+
+def _utils_disk_usage(path="."):
+    try:
+        import shutil
+        usage = shutil.disk_usage(path or ".")
+        return {"total": usage.total, "used": usage.used,
+                "free": usage.free,
+                "percent": round(usage.used * 100 / usage.total, 1)
+                if usage.total else 0.0}
+    except Exception:
+        return {"total": 0, "used": 0, "free": 0, "percent": 0.0}
+
+
+def _utils_ip_address():
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            return sock.getsockname()[0]
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return ""
+
+
+def _utils_network_interfaces():
+    import socket
+    result = {}
+    try:
+        for _idx, name in socket.if_nameindex():
+            result[name] = ""
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            result.setdefault(socket.gethostname(), info[4][0])
+    except Exception:
+        pass
+    ip = _utils_ip_address()
+    if ip and ip not in result.values():
+        result["default"] = ip
+    return result
+
+
+def _git_dir():
+    for base in (os.path.dirname(os.path.abspath(_DB_PATH)),
+                 os.getcwd(),
+                 os.path.dirname(os.path.abspath(_MODULES_DIR))):
+        candidate = os.path.join(base, ".git")
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def _git_head():
+    git_dir = _git_dir()
+    if not git_dir:
+        return ""
+    try:
+        with open(os.path.join(git_dir, "HEAD"), encoding="utf-8") as f:
+            head = f.read().strip()
+        if not head.startswith("ref:"):
+            return head
+        ref = head[4:].strip()
+        ref_path = os.path.join(git_dir, ref)
+        if os.path.isfile(ref_path):
+            with open(ref_path, encoding="utf-8") as f:
+                return f.read().strip()
+        packed = os.path.join(git_dir, "packed-refs")
+        if os.path.isfile(packed):
+            with open(packed, encoding="utf-8") as f:
+                for line in f:
+                    if line.strip().endswith(ref):
+                        return line.split()[0]
+    except Exception:
+        pass
+    return ""
+
+
+def _utils_git_hash():
+    return _git_head() or False
+
+
+def _utils_git_info():
+    hash_ = _git_head()
+    return (hash_, "https://github.com/emilyyessheis/RCUB/commit/"
+            + hash_ if hash_ else "")
+
+
+def _utils_commit_url():
+    hash_ = _git_head()
+    return ('<a href="https://github.com/emilyyessheis/RCUB/commit/%s">'
+            "#%s</a>" % (hash_, hash_[:7])) if hash_ else "Unknown"
+
+
+def _utils_git_status():
+    # No subprocess git in sidecar; honest unknown, not fake Clean.
+    return "Unknown" if _git_dir() else "Not a Git repo"
+
+
+def _utils_last_commit_message():
+    git_dir = _git_dir()
+    if git_dir:
+        try:
+            with open(os.path.join(git_dir, "COMMIT_EDITMSG"),
+                      encoding="utf-8", errors="replace") as f:
+                return f.read().strip() or "Unknown"
+        except Exception:
+            pass
+    return "Unknown"
+
+
+async def _utils_is_up_to_date():
+    """Ataraxia async; RCUB updates via releases, no remote check."""
+    return True
+
+
+async def _utils_get_message_link(message, chat=None):
+    if getattr(message, "is_private", False):
+        return ("tg://openmessage?user_id=%s&message_id=%s"
+                % (getattr(message, "chat_id", 0),
+                   getattr(message, "id", 0)))
+    if chat is None:
+        chat = getattr(message, "chat", None)
+    if chat is None and hasattr(message, "get_chat"):
+        try:
+            chat = await message.get_chat()
+        except Exception:
+            chat = None
+    reply_to = getattr(message, "reply_to", None)
+    topic = ("?topic=%s" % reply_to.reply_to_msg_id
+             if getattr(reply_to, "forum_topic", False)
+             and getattr(reply_to, "reply_to_msg_id", None) else "")
+    username = getattr(chat, "username", None)
+    if username:
+        return "https://t.me/%s/%s%s" % (
+            username, getattr(message, "id", 0), topic)
+    chat_id = getattr(chat, "id", None) or getattr(
+        message, "chat_id", 0)
+    bare = str(abs(int(chat_id or 0)))
+    if bare.startswith("100"):
+        bare = bare[3:]
+    return "https://t.me/c/%s/%s%s" % (
+        bare, getattr(message, "id", 0), topic)
+
+
+def _utils_run_async(*args, **kwargs):
+    """Upstream run_async(loop, coro) blocks; legacy
+    run_async(func, *a) schedules coroutine funcs."""
+    if args and isinstance(args[0], asyncio.AbstractEventLoop):
+        return asyncio.run_coroutine_threadsafe(
+            args[1], args[0]).result()
+    if args and inspect.isawaitable(args[0]):
+        return asyncio.ensure_future(args[0])
+    func = args[0]
+    if inspect.iscoroutinefunction(func):
+        return asyncio.ensure_future(func(*args[1:], **kwargs))
+    return func(*args[1:], **kwargs)
+
+
+async def _utils_get_placeholder(key, data=None, **kwargs):
+    func = _PLACEHOLDERS.get(key)
+    if isinstance(func, dict):
+        func = func.get("callback")
+    if func is None:
+        return kwargs.get("default", "")
+    try:
+        value = func(data) if callable(func) else func
+    except TypeError:
+        value = func() if callable(func) else func
+    value = await _maybe_await(value)
+    return "" if value is None else str(value)
+
+
+async def _utils_get_placeholders_async(data=None, custom_message=None,
+                                        *args, **kwargs):
+    if isinstance(data, str) and custom_message is None:
+        data, custom_message = {}, None
+    result = dict(data or {})
+    for name in list(_PLACEHOLDERS):
+        if custom_message is None or \
+                ("{%s}" % name) in str(custom_message):
+            result[name] = await _utils_get_placeholder(name, result)
+    return result
+
+
+def _utils_config_placeholders(*args, **kwargs):
+    return "\n".join("{%s}" % n for n in _PLACEHOLDERS) or None
+
+
+def _utils_module_placeholders(module_name=None, *args, **kwargs):
+    return [n for n in _PLACEHOLDERS if module_name is None
+            or str(n).startswith(str(module_name))]
+
+
+def _utils_help_placeholders(module_name=None, *args, **kwargs):
+    return ["{%s}" % n
+            for n in _utils_module_placeholders(module_name)]
+
+
+async def _utils_wait_for_content_channel(db=None, delay=10, **kwargs):
+    db = db if db is not None else _DB
+    for owner in ("elys.forums", "heroku.forums", "hikka.forums",
+                  "ataraxia.forums"):
+        try:
+            cid = db.get(owner, "channel_id", None)
+        except Exception:
+            cid = None
+        if cid:
+            return cid
+    ensure = getattr(db, "ensure_content_channel", None)
+    if ensure is not None:
+        channel = await ensure()
+        cid = getattr(channel, "id", None) or channel
+        if cid:
+            return cid
+    while True:
+        await asyncio.sleep(delay or 10)
+        cid = db.get("elys.forums", "channel_id", None)
+        if cid:
+            return cid
+
+
+async def _utils_set_avatar(client=None, peer=None, avatar=None,
+                            **kwargs):
+    if avatar is None:
+        avatar = kwargs.get("photo") or kwargs.get("file")
+    if peer is None:
+        peer, avatar, client = client, peer, _CLIENT
+    client = client if client is not None else _CLIENT
+    data = None
+    if isinstance(avatar, (bytes, bytearray)):
+        data = bytes(avatar)
+    elif isinstance(avatar, str) and avatar.startswith(
+            ("http://", "https://")):
+        import urllib.request
+        data = await _run_sync(
+            lambda: urllib.request.urlopen(avatar, timeout=30).read())
+    elif isinstance(avatar, (str, os.PathLike)) and os.path.isfile(
+            str(avatar)):
+        with open(str(avatar), "rb") as f:
+            data = f.read()
+    if not data or peer is None:
+        return False
+    uploaded = await client.upload_file(data, file_name="photo.png")
+    await client(_raw_stub(
+        "channels", "EditPhotoRequest", channel=peer, photo=uploaded))
+    return True
+
+
+
 _UTILS_ATTRS = {
     "answer": _utils_answer,
     "answer_file": _utils_answer_file,
@@ -16082,20 +17474,16 @@ _UTILS_ATTRS = {
     "get_topic": _utils_get_topic,
     "get_topic_id": _utils_get_topic_id,
     "mime_type": _utils_mime_type,
-    "get_message_link": lambda m, chat=None:
-        "tg://openmessage?user_id=%s&message_id=%s" % (
-            getattr(m, "chat_id", 0), getattr(m, "id", 0)),
+    "get_message_link": _utils_get_message_link,
     "has_media": lambda m: bool(getattr(m, "media", None)),
     "extract_urls": lambda t: re.findall(
         r"https?://[^\s<>\"']+", str(t or "")),
-    "censor": lambda t, *a, **k: str(t or ""),
+    "censor": _utils_censor,
     "is_serializable": lambda v: _jsonable(v) is not None,
     "smart_split": _smart_split,
     "array_sum": lambda arrays: [item for arr in arrays for item in arr],
     "run_sync": _run_sync,
-    "run_async": lambda func, *a, **k: asyncio.ensure_future(
-        func(*a, **k)) if inspect.iscoroutinefunction(func)
-        else func(*a, **k),
+    "run_async": _utils_run_async,
     "rand": lambda size: "".join(
         random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
         for _ in range(size)),
@@ -16115,7 +17503,7 @@ _UTILS_ATTRS = {
         "socket").gethostbyname(str(domain)),
     "is_port_open": lambda host, port, timeout=2: _is_port_open(
         host, port, timeout),
-    "get_network_interfaces": lambda: {},
+    "get_network_interfaces": _utils_network_interfaces,
     "get_version_raw": lambda: _VERSION,
     "get_base_dir": lambda: os.path.dirname(
         os.path.abspath(_DB_PATH)),
@@ -16123,37 +17511,37 @@ _UTILS_ATTRS = {
         os.path.abspath(_DB_PATH)),
     "register_placeholder": _register_placeholder,
     "unregister_placeholders": _utils_unregister_placeholders,
-    "get_placeholder": lambda key, default="": _PLACEHOLDERS.get(
-        key, default),
-    "get_placeholders": _utils_get_placeholders,
-    "config_placeholders": _utils_get_placeholders,
-    "module_placeholders": _utils_get_placeholders,
-    "help_placeholders": _utils_get_placeholders,
-    "debug_placeholders": _utils_get_placeholders,
+    "get_placeholder": _utils_get_placeholder,
+    "get_placeholders": _utils_get_placeholders_async,
+    "config_placeholders": _utils_config_placeholders,
+    "module_placeholders": _utils_module_placeholders,
+    "help_placeholders": _utils_help_placeholders,
+    "debug_placeholders": lambda *a, **k: dict(_PLACEHOLDERS),
     "is_async_enabled": lambda: True,
     "get_loading_placeholder": lambda *a, **k: "\u23f3",
     "uptime": _utils_uptime,
     "formatted_uptime": _utils_formatted_uptime,
     "get_ram_usage": _utils_ram_mb,
     "get_ram_usage_system": _utils_ram_mb,
-    "get_swap_usage": lambda: 0.0,
-    "get_cpu_usage": lambda: "0%",
-    "get_disk_usage": lambda path=".": 0.0,
-    "get_ip_address": lambda: "",
+    "get_swap_usage": _utils_swap_usage,
+    "get_cpu_usage": _utils_cpu_usage,
+    "get_disk_usage": _utils_disk_usage,
+    "get_ip_address": _utils_ip_address,
     "get_platform_name": lambda: "RCUB",
     "get_named_platform": lambda: "RCUB",
     "get_platform_emoji": lambda: "",
     "get_named_platform_emoji": lambda: "",
-    "get_git_info": lambda: {},
-    "get_git_hash": lambda: False,
-    "get_commit_url": lambda: "",
-    "get_git_status": lambda: "",
-    "get_last_commit_message": lambda: "",
+    "get_git_info": _utils_git_info,
+    "get_git_hash": _utils_git_hash,
+    "get_commit_url": _utils_commit_url,
+    "get_git_status": _utils_git_status,
+    "get_last_commit_message": _utils_last_commit_message,
     "get_commit_count": lambda: 0,
-    "is_up_to_date": lambda: True,
-    "relocate_entities": lambda entities, offset, text=None:
-        entities,
-    "find_caller": lambda: None,
+    "is_up_to_date": _utils_is_up_to_date,
+    "relocate_entities": _utils_relocate_entities,
+    "find_caller": _utils_find_caller,
+    "wait_for_content_channel": _utils_wait_for_content_channel,
+    "set_avatar": _utils_set_avatar,
     "dnd": _utils_dnd,
     "asset_channel": _asset_channel,
     "asset_forum_topic": _asset_forum_topic,
@@ -16191,7 +17579,8 @@ _UTILS_SUBMODULES = {
                "get_target", "get_user", "get_chat_id",
                "get_entity_id", "escape_html", "escape_non_html",
                "escape_quotes", "relocate_entities", "find_caller",
-               "dnd", "ascii_face"),
+               "dnd", "ascii_face", "wait_for_content_channel",
+               "set_avatar"),
     "git": ("get_git_info", "get_git_hash", "get_commit_url",
             "get_git_status", "get_last_commit_message",
             "get_commit_count", "is_up_to_date"),
@@ -16521,17 +17910,16 @@ class _StubModule(types.ModuleType):
 
 
 class _HonestModule(types.ModuleType):
-    """Registered-but-unimplemented MCUB API (audit P0-1): importing
-    the module works, touching any public name raises ImportError
-    naming the missing API instead of returning a truthy stub."""
+    """Known-but-unimplemented API: importing the module works,
+    touching any public name raises ImportError naming the missing
+    API instead of returning a truthy invented stub class."""
 
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
         raise ImportError(
-            "%s.%s is not implemented in RCUB (MCUB compat: no stub "
-            "fallback; see audit_full/07-mcub-compat.md P0-1)"
-            % (self.__name__, name))
+            "%s.%s is not implemented in RCUB compat (no stub "
+            "fallback)" % (self.__name__, name))
 
 
 def _make_module(name, package=False, stub=False, honest=False, **attrs):
@@ -16575,6 +17963,17 @@ class _StubLoader:
         pass
 
 
+class _HonestLoader:
+    def create_module(self, spec):
+        module = _HonestModule(spec.name)
+        module.__path__ = []
+        module.__file__ = "<rcub_sidecar honest %s>" % spec.name
+        return module
+
+    def exec_module(self, module):
+        pass
+
+
 class _StubFinder:
     """Creates stub submodules for fake-package imports such as
     `from telethon.tl.functions.account import CheckUsernameRequest`
@@ -16589,8 +17988,14 @@ class _StubFinder:
     # package whose attributes invent classes (audit 11 P2).
     _ATARAXIA_KNOWN = frozenset(
         "loader utils security validators types inline geek "
-        "translations main version libraries inline.screens "
-        "inline.types inline.manager".split())
+        "translations main version libraries database log pointers "
+        "client dispatcher inline.bot inline.botapi inline.convert "
+        "inline.errors inline.events inline.form inline.guest "
+        "inline.list inline.utils inline.core inline.screens "
+        "inline.types inline.manager utils.args utils.ataraxia "
+        "utils.entity utils.git utils.messages utils.network "
+        "utils.other utils.output utils.placeholders "
+        "utils.platform".split())
 
     # Known elys tree (ZavozDevs/Elys elys/ + inline/ + utils/);
     # anything else under elys./rcub_modules. is an honest
@@ -16614,7 +18019,24 @@ class _StubFinder:
     # honest ImportError, not an invented stub package.
     _PIXELAZER_KNOWN = frozenset(
         "loader utils security validators types inline geek "
-        "translations main version libraries inline.types".split())
+        "translations main version libraries log strings compat "
+        "database pointers client _internal _local_storage "
+        "tl_cache web inline.types inline.core inline.utils "
+        "inline.form inline.gallery inline.list inline.events "
+        "inline.query_gallery inline.bot_pm "
+        "inline.token_obtainment utils.args utils.entity utils.git "
+        "utils.messages utils.network utils.other "
+        "utils.placeholders utils.platform utils.rich".split())
+
+    # Known elys tree parts RCUB does NOT implement: honest
+    # ImportError on attribute access, never invented classes.
+    # (If a compat registers a real module first, sys.modules
+    # wins and this finder is never consulted for it.)
+    _ELYS_HONEST = frozenset(
+        "tl_cache configurator dispatcher qr _internal _types "
+        "_local_storage secure mcub_compat langpacks "
+        "inline.bot_pm inline.tl inline.screens inline.manager "
+        "inline.token_obtainment".split())
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname in sys.modules:
@@ -16630,7 +18052,11 @@ class _StubFinder:
             return None
         for top in ("elys.", "rcub_modules."):
             if fullname.startswith(top):
-                if fullname[len(top):] in self._ELYS_KNOWN:
+                rest = fullname[len(top):]
+                if rest in self._ELYS_HONEST:
+                    return importlib.util.spec_from_loader(
+                        fullname, _HonestLoader(), is_package=True)
+                if rest in self._ELYS_KNOWN:
                     return importlib.util.spec_from_loader(
                         fullname, _StubLoader(), is_package=True)
                 return None
@@ -17932,12 +19358,66 @@ SUPPORTED_LANGUAGES = {
     "de": "\U0001F1E9\U0001F1EA Deutsch",
     "ja": "\U0001F1EF\U0001F1F5 \u65e5\u672c\u8a9e",
 }
-LANGUAGE_ALIASES = {"ua": "uk", "rus": "ru", "eng": "en"}
+LANGUAGE_ALIASES = {"ua": "uk", "jp": "ja"}
+LANGUAGE_COMPAT_ALIASES = {"uk": ("ua",), "ja": ("jp",)}
+MEME_LANGUAGES = {
+    "leet": "\U0001F3F4\u200D\u2620\uFE0F 1337",
+    "uwu": "\U0001F3F4\u200D\u2620\uFE0F UwU",
+    "tiktok": "\U0001F3F4\u200D\u2620\uFE0F TikTokKid",
+    "neofit": "\U0001F3F4\u200D\u2620\uFE0F Neofit",
+    "lust": "\U0001FAE0 \u041F\u043E\u0445\u043E\u0442\u044C",
+}
+# Extra RCUB input aliases kept out of LANGUAGE_ALIASES (upstream
+# dict is exactly ua/jp) but still normalized on input.
+_LANGUAGE_INPUT_ALIASES = {"rus": "ru", "eng": "en"}
 
 
 def _normalize_language(code):
-    code = str(code or "").lower().replace("_", "-").split("-")[0]
-    return LANGUAGE_ALIASES.get(code, code)
+    code = str(code or "").strip().lower().replace("_", "-") \
+        .split("-")[0]
+    return LANGUAGE_ALIASES.get(
+        code, _LANGUAGE_INPUT_ALIASES.get(code, code))
+
+
+def _normalize_language_token(code):
+    text = str(code or "")
+    return text if _utils_check_url(text) else _normalize_language(text)
+
+
+def _iter_language_codes(language=None):
+    if language is None:
+        return list(SUPPORTED_LANGUAGES)
+    if _utils_check_url(str(language)):
+        return [str(language)]
+    code = _normalize_language(language)
+    return [code] + list(LANGUAGE_COMPAT_ALIASES.get(code, ()))
+
+
+def _get_language_pack_path(language):
+    roots = [os.path.join(os.path.dirname(
+                 os.path.abspath(_MODULES_DIR)), "core", "langpacks"),
+             os.path.join(os.path.dirname(os.path.abspath(_DB_PATH)),
+                          "core", "langpacks"),
+             os.path.join(os.getcwd(), "core", "langpacks"),
+             os.path.join(os.getcwd(), "langpacks")]
+    for code in _iter_language_codes(language):
+        for root in roots:
+            for suffix in (".json", ".yml", ".yaml"):
+                candidate = pathlib.Path(root) / (code + suffix)
+                if candidate.exists():
+                    return candidate
+    return None
+
+
+def _translations_fmt(text, kwargs=None, **kw):
+    """Upstream fmt(text, {key: value}): {key} replacement only
+    (no str.format positional/index tricks), emoji tags stripped."""
+    values = dict(kwargs or {})
+    values.update(kw)
+    result = str(text or "")
+    for key, value in values.items():
+        result = result.replace("{%s}" % key, str(value))
+    return re.sub(r"</?emoji(?:\s[^>]*)?>", "", result)
 
 
 class Translator:
@@ -17983,12 +19463,104 @@ def _translations_attrs():
         "BaseTranslator": Translator, "translator": _translator,
         "SUPPORTED_LANGUAGES": SUPPORTED_LANGUAGES,
         "LANGUAGE_ALIASES": LANGUAGE_ALIASES,
+        "LANGUAGE_COMPAT_ALIASES": LANGUAGE_COMPAT_ALIASES,
+        "MEME_LANGUAGES": MEME_LANGUAGES,
         "normalize_language": _normalize_language,
-        "normalize_language_token": _normalize_language,
-        "iter_language_codes": lambda: list(SUPPORTED_LANGUAGES),
-        "fmt": lambda text, *a, **k: str(text).format(*a, **k)
-        if a or k else str(text),
+        "normalize_language_token": _normalize_language_token,
+        "iter_language_codes": _iter_language_codes,
+        "get_language_pack_path": _get_language_pack_path,
+        "fmt": _translations_fmt,
     }
+
+
+_LATIN_MOCK_WORDS = ["Amor", "Astra", "Caelum", "Cogito", "Cresco",
+                     "Fides", "Gloria", "Honor", "Lumen", "Magnus",
+                     "Memoria", "Natura", "Novus", "Omnis", "Pax",
+                     "Ratio", "Sapientia", "Sol", "Spes", "Stella",
+                     "Terra", "Veritas", "Victoria", "Vita", "Vox"]
+
+
+class _SuperList(list):
+    """elys.main.SuperList: attr access fans out to items."""
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        async def fanout(*args, **kwargs):
+            results = []
+            for item in self:
+                value = getattr(item, name)(*args, **kwargs)
+                results.append(await _maybe_await(value))
+            return results
+
+        return fanout
+
+
+class _InteractiveAuthRequired(Exception):
+    pass
+
+
+_FRAMEWORK_VERSIONS = {"elys": (0, 1, 1), "ataraxia": "Rise"}
+
+
+def _caller_framework():
+    """Framework of the user module on the stack / being loaded."""
+    current = getattr(_STATE, "current_framework", None)
+    if current:
+        return current
+    by_stem = getattr(_STATE, "framework_by_stem", {}) or {}
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            name = frame.f_globals.get("__name__", "")
+            if isinstance(name, str) and name.startswith(
+                    "rcub_modules.loaded."):
+                stem = name.rsplit(".", 1)[-1]
+                if stem in by_stem:
+                    return by_stem[stem]
+                fw = frame.f_globals.get("_rcub_framework")
+                if fw:
+                    return fw
+            frame = frame.f_back
+    finally:
+        del frame
+    stem = getattr(_STATE, "current_module", None)
+    return by_stem.get(stem)
+
+
+class _FrameworkIdentityModule(types.ModuleType):
+    """rcub_modules.version/main: relative imports must report the
+    importing module's framework identity (elys (0,1,1), ataraxia
+    "Rise"), not silently RCUB's version."""
+
+    def __getattribute__(self, name):
+        if name in ("__version__", "version"):
+            framework = _caller_framework()
+            if framework in _FRAMEWORK_VERSIONS:
+                return _FRAMEWORK_VERSIONS[framework]
+        if name == "branch":
+            framework = _caller_framework()
+            if framework == "ataraxia":
+                return "main"
+        if name in ("commit", "commit_full"):
+            if _caller_framework() == "ataraxia":
+                return "unknown"
+        return super().__getattribute__(name)
+
+
+def _wrap_framework_identity(name):
+    module = sys.modules.get(name)
+    if module is None or isinstance(module, _FrameworkIdentityModule):
+        return module
+    wrapped = _FrameworkIdentityModule(name)
+    wrapped.__dict__.update(module.__dict__)
+    sys.modules[name] = wrapped
+    parent_name, _, child = name.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    if parent is not None:
+        setattr(parent, child, wrapped)
+    return wrapped
 
 
 def _main_attrs(top):
@@ -18001,6 +19573,12 @@ def _main_attrs(top):
         api_token=types.SimpleNamespace(ID=0, HASH=""),
         save_client_session=lambda *a, **k: True)
     base = os.path.dirname(os.path.abspath(_DB_PATH))
+    version = {"elys": (0, 1, 1), "ataraxia": "Rise"}.get(
+        top, _VERSION_TUPLE)
+    elys_ns.clients = [_CLIENT]
+    elys_ns.sessions = []
+    elys_ns.arguments = types.SimpleNamespace(
+        phone=None, qr_login=False, no_git=True)
 
     def get_config_key(key):
         if key in _SENSITIVE_CONFIG_KEYS:
@@ -18019,12 +19597,40 @@ def _main_attrs(top):
         return True
 
     return {
-        "elys": elys_ns, "__version__": _VERSION_TUPLE,
-        "BASE_PATH": base, "SESSIONS_DIR": base,
-        "LATIN_MOCK": {}, "get_config_key": get_config_key,
+        "elys": elys_ns, "ataraxia": elys_ns,
+        "__version__": version,
+        "BASE_DIR": base,
+        "BASE_PATH": pathlib.Path(base),
+        "CONFIG_PATH": pathlib.Path(base) / "config.json",
+        "SESSIONS_DIR": os.path.join(base, "sessions"),
+        "LATIN_MOCK": ["Amor", "Arbor", "Astra", "Aurum", "Bellum",
+                       "Caelum", "Calor", "Candor", "Carpe", "Certo",
+                       "Civis", "Clemens", "Coetus", "Cogito",
+                       "Consilium", "Cresco", "Cura", "Cursus",
+                       "Decus", "Deus", "Dies", "Dominus", "Donum",
+                       "Fides", "Finis", "Flamma", "Fortis", "Gloria",
+                       "Gratia", "Honor", "Ignis", "Imperium", "Labor",
+                       "Legio", "Liberi", "Lumen", "Lux", "Magister",
+                       "Magnus", "Manus", "Memoria", "Mens", "Mors",
+                       "Natura", "Nobilis", "Nomen", "Novus", "Nox",
+                       "Oculus", "Omnis", "Opus", "Orbis", "Ordo",
+                       "Pax", "Persona", "Pietas", "Populus",
+                       "Potentia", "Primus", "Ratio", "Regnum",
+                       "Sanguis", "Sapientia", "Sermo", "Signum",
+                       "Sol", "Spes", "Spiritus", "Stella", "Terra",
+                       "Tigris", "Tristis", "Unitas", "Universus",
+                       "Valor", "Veritas", "Verus", "Via", "Victoria",
+                       "Vita", "Vox", "Vultus", "Zephyrus"],
+        "clients": [_CLIENT], "sessions": [],
+        "arguments": elys_ns.arguments,
+        "SuperList": _SuperList,
+        "InteractiveAuthRequired": _InteractiveAuthRequired,
+        "parse_arguments": lambda *a, **k: elys_ns.arguments,
+        "get_config_key": get_config_key,
         "save_config_key": save_config_key,
         "get_app_name": lambda: "RCUB",
-        "generate_app_name": lambda: "RCUB",
+        "generate_app_name": lambda: " ".join(
+            random.choices(_LATIN_MOCK_WORDS, k=3)),
     }
 
 
@@ -18233,10 +19839,12 @@ def _register_top_package(top, shared):
         top + ".translations", **_translations_attrs())
     shared[top + ".main"] = _make_module(
         top + ".main", **_main_attrs(top))
+    _fw_version = _FRAMEWORK_VERSIONS.get(top, _VERSION_TUPLE)
     shared[top + ".version"] = _make_module(
-        top + ".version", __version__=_VERSION_TUPLE,
-        version=_VERSION_TUPLE, branch="main",
-        get_branch=lambda: "main")
+        top + ".version", __version__=_fw_version,
+        version=_fw_version, branch="main",
+        commit="unknown", commit_full="unknown",
+        NO_GIT=True, get_branch=lambda: "main")
     shared[top + ".loader"].security = shared[top + ".security"]
     shared[top + ".loader"].utils = shared[top + ".utils"]
     shared[top + ".loader"].types = shared[top + ".types"]
@@ -18280,12 +19888,129 @@ def _load_compat(name, shared):
     globals()["register_%s_compat" % name](shared)
 
 
+_COMPAT_LOAD_ERRORS = {}
+_SHARED_INLINE_BOT = _InlineProxy.__dict__["bot"]
+_SHARED_ANSWER_GUEST = _InlineProxy.__dict__["answer_guest"]
+_SHARED_UTILS_KEYS = (
+    "censor", "relocate_entities", "find_caller", "get_message_link",
+    "is_up_to_date", "run_async", "get_placeholder",
+    "get_placeholders", "config_placeholders", "module_placeholders",
+    "help_placeholders", "debug_placeholders",
+    "wait_for_content_channel", "set_avatar", "get_cpu_usage",
+    "get_swap_usage", "get_disk_usage", "get_ip_address",
+    "get_network_interfaces", "get_git_info", "get_git_hash",
+    "get_commit_url", "get_git_status", "get_last_commit_message",
+    "get_commit_count")
+_SHARED_UTILS_ATTRS = {k: _UTILS_ATTRS[k] for k in _SHARED_UTILS_KEYS
+                       if k in _UTILS_ATTRS}
+_SHARED_ALLMODULES_METHODS = {
+    _name: _AllModules.__dict__[_name]
+    for _name in ("add_alias", "add_aliases", "remove_alias",
+                  "find_alias", "dispatch", "get_classname",
+                  "register_commands", "unregister_commands",
+                  "register_watchers", "unregister_watchers",
+                  "register_inline_stuff", "unregister_inline_stuff",
+                  "register_raw_handlers", "unregister_raw_handlers",
+                  "register_bot_update_handlers",
+                  "unregister_bot_update_handlers",
+                  "register_module", "unregister_module",
+                  "send_config_one", "send_config", "send_ready_one",
+                  "send_ready", "check_security",
+                  "reload_translations", "source_path",
+                  "installed_modules")
+    if _name in _AllModules.__dict__}
+
+
 def _install_fake_packages():
     shared = {"_attrs": _compat_attrs()}
     shared["utils_mod"] = _make_module("rcub_utils", **_UTILS_ATTRS)
+    _COMPAT_LOAD_ERRORS.clear()
     for name in ("telethon", "hikka", "heroku", "elys", "pixelazer",
                  "mcub", "ataraxia", "hotaru", "dragon", "tetko"):
-        _load_compat(name, shared)
+        try:
+            _load_compat(name, shared)
+        except Exception as e:
+            # One broken compat must not kill the whole sidecar:
+            # log loudly, remember it, keep loading the rest in
+            # the same fixed order.
+            _COMPAT_LOAD_ERRORS[name] = "%s: %s" % (
+                type(e).__name__, e)
+            _log("compat %s failed to load (continuing without it):"
+                 "\n%s" % (name, traceback.format_exc()))
+    shared["compat_errors"] = dict(_COMPAT_LOAD_ERRORS)
+    # Compat patches (hikka) replace several _AllModules methods
+    # with weaker versions (register_watchers that registers
+    # nothing, dispatch without alias args, check_security on a
+    # fresh checker). Restore the shared implementations on the
+    # base class; per-module proxy subclasses keep their own
+    # restricted overrides.
+    for _name in ("add_alias", "add_aliases", "remove_alias",
+                  "find_alias", "dispatch", "get_classname",
+                  "register_commands", "unregister_commands",
+                  "register_watchers", "unregister_watchers",
+                  "register_inline_stuff", "unregister_inline_stuff",
+                  "register_raw_handlers", "unregister_raw_handlers",
+                  "register_bot_update_handlers",
+                  "unregister_bot_update_handlers",
+                  "register_module", "unregister_module",
+                  "send_config_one", "send_config", "send_ready_one",
+                  "send_ready", "check_security",
+                  "reload_translations", "source_path",
+                  "installed_modules"):
+        if _name in _SHARED_ALLMODULES_METHODS:
+            setattr(_AllModules, _name,
+                    _SHARED_ALLMODULES_METHODS[_name])
+    # Same for utils: compat patches overwrite shared entries
+    # with sync/weak variants (sync get_message_link/is_up_to_date,
+    # wait_for_content_channel that never waits). Restore the
+    # shared upstream-shaped implementations everywhere utils
+    # modules were already registered from the dict.
+    _UTILS_ATTRS.update(_SHARED_UTILS_ATTRS)
+    for _mod_name, _mod in list(sys.modules.items()):
+        if _mod is None:
+            continue
+        if _mod_name == "rcub_utils" or _mod_name.split(".")[0] in (
+                "hikka", "heroku", "elys", "ataraxia", "pixelazer",
+                "rcub_modules") and (".utils" in _mod_name):
+            for _key, _value in _SHARED_UTILS_ATTRS.items():
+                try:
+                    if _key in vars(_mod):
+                        setattr(_mod, _key, _value)
+                except Exception:
+                    pass
+    # Main/translations identity: compat wrappers overwrite
+    # LATIN_MOCK (str), BASE_PATH/CONFIG_PATH (str) and fmt
+    # (str.format) for later tops incl. relative rcub_modules.*.
+    for _top in ("elys", "ataraxia", "rcub_modules"):
+        _main_mod = sys.modules.get(_top + ".main")
+        if _main_mod is not None:
+            _base = os.path.dirname(os.path.abspath(_DB_PATH))
+            _main_mod.BASE_PATH = pathlib.Path(_base)
+            _main_mod.BASE_DIR = _base
+            _main_mod.CONFIG_PATH = pathlib.Path(_base) / "config.json"
+            if not isinstance(getattr(_main_mod, "LATIN_MOCK", None),
+                              list):
+                _main_mod.LATIN_MOCK = list(_LATIN_MOCK_WORDS)
+        _tr_mod = sys.modules.get(_top + ".translations")
+        if _tr_mod is not None:
+            _tr_mod.LANGUAGE_ALIASES = dict(LANGUAGE_ALIASES)
+            _tr_mod.LANGUAGE_COMPAT_ALIASES = dict(
+                LANGUAGE_COMPAT_ALIASES)
+            _tr_mod.MEME_LANGUAGES = dict(MEME_LANGUAGES)
+            _tr_mod.normalize_language = _normalize_language
+            _tr_mod.normalize_language_token = \
+                _normalize_language_token
+            _tr_mod.iter_language_codes = _iter_language_codes
+            _tr_mod.get_language_pack_path = _get_language_pack_path
+            _tr_mod.fmt = _translations_fmt
+    # Inline bot facade: compat patches replace it with
+    # None-when-username-unknown variants; shared facade is
+    # complete and always present.
+    _InlineProxy.bot = _SHARED_INLINE_BOT
+    _InlineProxy._bot = _SHARED_INLINE_BOT
+    _InlineProxy.answer_guest = _SHARED_ANSWER_GUEST
+    _wrap_framework_identity("rcub_modules.version")
+    _wrap_framework_identity("rcub_modules.main")
     # Relative imports (from .. import loader) land on
     # rcub_modules.loader: it must carry every framework's loader
     # attributes (elys Database, ataraxia Screen, InlineManager),
@@ -20639,6 +22364,10 @@ async def _load_all():
         mod_name = "rcub_modules.loaded." + stem
         _STATE.pending_registrations = []
         _STATE.current_module = stem
+        _STATE.current_framework = _detect_framework(path)
+        if not hasattr(_STATE, "framework_by_stem"):
+            _STATE.framework_by_stem = {}
+        _STATE.framework_by_stem[stem] = _STATE.current_framework
         _mod_t0 = time.perf_counter() if _BOOT_TIMING else 0
         packages = dep_packages.get(path) or []
         if packages:
@@ -22554,7 +24283,9 @@ class ElysMod(loader.Module):
         }
         let out = py.dispatch("elys", "", ".elys", 555, 777)
             .await.expect("elys dead");
-        assert!(out.contains("elys:2.4.25:True:"), "got {out}");
+        // Relative ..version for an elys module is elys (0,1,1),
+        // not RCUB's version (2.4.26 compat completeness).
+        assert!(out.contains("elys:0.1.1:True:"), "got {out}");
         assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
         assert!(out.contains(":yo"), "got {out}");
         let outputs = py.dispatch_full(
@@ -25168,14 +26899,21 @@ class NoName(loader.Module):
         // Uploader itself (device bug regression).
         let upl = PathBuf::from(std::env::var("HOME").unwrap_or_default())
             .join("workspace/your_files/Uploader.py");
-        if upl.exists() {
+        let upl_present = upl.exists();
+        if upl_present {
             std::fs::copy(&upl, dir.join("Uploader.py")).unwrap();
         }
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
         assert!(py.load_errors().is_empty(), "{:?}", py.load_errors());
         let commands = py.commands();
-        for expected in ["hello", "al1", "al2", "func", "duck",
-                         "noname", "upl", "uplhosts"] {
+        // Uploader.py is a device file; only expect its commands
+        // when it was actually present to copy.
+        let mut expected = vec!["hello", "al1", "al2", "func",
+                                "duck", "noname"];
+        if upl_present {
+            expected.extend(["upl", "uplhosts"]);
+        }
+        for expected in expected {
             assert!(commands.contains(&expected.to_string()),
                     "missing {expected} in {commands:?}");
         }
@@ -25189,10 +26927,12 @@ class NoName(loader.Module):
             .expect("Complex meta");
         assert_eq!(complex.author, "@devname", "{complex:?}");
         assert!(complex.banner.contains("example.com"), "{complex:?}");
-        let upl_meta = meta.iter().find(|m| m.name == "Uploader")
-            .expect("Uploader meta");
-        assert_eq!(upl_meta.author, "@tsiklan", "{upl_meta:?}");
-        assert_eq!(upl_meta.version, "1.0.2", "{upl_meta:?}");
+        if upl_present {
+            let upl_meta = meta.iter().find(|m| m.name == "Uploader")
+                .expect("Uploader meta");
+            assert_eq!(upl_meta.author, "@tsiklan", "{upl_meta:?}");
+            assert_eq!(upl_meta.version, "1.0.2", "{upl_meta:?}");
+        }
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

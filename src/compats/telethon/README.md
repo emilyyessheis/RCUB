@@ -16,3 +16,19 @@ event object, `User`/`Chat`/`Channel`, `Peer*`, `MessageEntity*`,
 Unknown names in fixed-surface modules (`utils`, `custom`,
 `events`, ...) and unknown attributes on TL objects raise
 `AttributeError` instead of inventing truthy stubs.
+
+2.4.26 audit: import probe over every telethon/herokutl/
+hikkatl/elystl/ataraxiatl name used by the cloned upstream
+module sets found 11 missing fixed-surface names, now added
+in compat.py for every alias top: `utils.get_username/
+get_usernames`, `extensions.BinaryReader` (real
+little-endian reader), `sessions.BinarySession` +
+`sessions.binary` + `SessionDecryptError/
+SessionKeyMissingError`, `tl.alltlobjects` (lazy registry
+mapping), `tl.tlobject.tl_vars`, and `helpers`
+(`generate_random_long` + surrogate/parse-mode helpers).
+Probe now passes with zero missing names. Known limits:
+stub mode has no raw MTProto transport (client invoke is
+sidecar/Rust-owned), BinarySession is an in-memory stand-in
+like MemorySession, and fork-specific TL additions beyond
+the layer-233 registry are not reproduced.

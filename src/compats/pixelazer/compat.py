@@ -31,11 +31,33 @@
 # pixelazer_compat_full_surface.
 
 
+class PixelazerException(Exception):
+    """log.PixelazerException (Heroku-line log surface)."""
+
+    @classmethod
+    def from_exc_info(cls, *args, **kwargs):
+        return cls("PixelazerException")
+
+
 def register_pixelazer_compat(shared):
     _register_top_package("pixelazer", shared)
+    # 2.4.26 audit: complete the Heroku-line tree. Pixelazer
+    # previously lacked log/strings/compat/database/pointers/
+    # client/_internal/_local_storage/tl_cache/web and
+    # inline.{core,utils,form,gallery,list,query_gallery,
+    # events,bot_pm,token_obtainment} that heroku modules (and
+    # pixelazer modules written against the same surface)
+    # import. The hikka compat registers exactly that tree.
+    _hh_register_extra_submodules("pixelazer", shared)
     libraries = _make_module(
         "pixelazer.libraries", package=True,
         import_lib=_import_lib, Library=Library)
     package = sys.modules["pixelazer"]
     package.libraries = libraries
     shared["pixelazer.libraries"] = libraries
+    log_mod = sys.modules.get("pixelazer.log")
+    if log_mod is not None:
+        log_mod.PixelazerException = PixelazerException
+    main_mod = sys.modules.get("pixelazer.main")
+    if main_mod is not None and hasattr(main_mod, "heroku"):
+        main_mod.pixelazer = main_mod.heroku

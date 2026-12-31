@@ -8,15 +8,16 @@
 - Capability Consent: rich-форма с правами из манифеста
   (mt/state/net/files/shell/events), Подтвердить/Отмена.
   Без подтверждения модуль не активируется. Fail-closed.
-- Песочница: AST-проверка импортов по правам, ctx.state (постоянное
+- НЕ песочница: AST-проверка импортов/обходов по правам
+  (эвристика, не изоляция), ctx.state (постоянное
   KV-пространство модуля), ctx.files (изолированная папка),
   ctx.net / ctx.shell только при выданных правах.
 - Ядра-маршрутизаторы событий: Photo (параллельно), Xray
   (последовательно внутри чата), Router (распределение), Compat
   (чужие форматы манифеста). Формат .hkernel с подтверждением,
   15-секундным таймером и проверкой владельца, откат ядра.
-- Бэкапы .hbk: потоковое шифрование паролем владельца, backup now,
-  восстановление ответом на файл.
+- Бэкапы .hbk: собственный формат RCUB (HBKM1), НЕ совместим
+  с апстримными HBK2/HBK3/HBK4 (те честно отклоняются).
 - Панель hdash (rich-форма; Cloudflare Tunnel — если cloudflared есть),
   BotFather: проверка inline-бота и максимум автоматизации, доступной
   из MCUB (Mini App BotFather и Telegram Serverless из MCUB недоступны).
@@ -29,6 +30,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import collections
+import inspect
+import shlex
+import threading
 import base64
 import hashlib
 import hmac
@@ -42,8 +47,9 @@ import sys
 import tempfile
 import time
 import types
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 # aiohttp/tarfile/zipfile are heavy imports paid on every restart
 # although Hotaru only needs them for net/.hmod-unpack commands:
@@ -91,7 +97,113 @@ BLOCKED_IMPORTS = {
     "socket": "net", "urllib": "net", "requests": "net",
     "aiohttp": "net", "shutil": "files", "pathlib": "files",
     "open": "files",
+    # Dynamic-import / code-exec machinery is a capability bypass:
+    # it needs the same consent as a host shell.
+    "importlib": "shell", "ctypes": "shell", "multiprocessing": "shell",
+    "pty": "shell", "runpy": "shell", "pkgutil": "shell",
+    "code": "shell", "codeop": "shell",
 }
+# Bare names that defeat the import check (eval/exec/compile/
+# __import__/globals...) require the shell capability too.
+BLOCKED_NAMES = {
+    "eval": "shell", "exec": "shell", "compile": "shell",
+    "__import__": "shell", "globals": "shell", "vars": "shell",
+}
+# Dunder traversal out of the ctx surface (x.__class__.__subclasses__
+# etc.) likewise.
+BLOCKED_ATTRS = {
+    "__class__", "__subclasses__", "__globals__", "__builtins__",
+    "__import__", "__loader__", "__spec__", "__code__", "__closure__",
+}
+RESERVED_PACKAGE_NAMES = {
+    "hotaru", "hotaru_sdk", "relay", "goygram",
+    "sitecustomize", "usercustomize",
+}
+SDK_PACKAGE_ROOTS = {"src", "assets", "locales", "migrations", "wheels"}
+MAX_PACKAGE_TOTAL = 256 * 1024 * 1024
+MAX_PACKAGE_CODE = 64 * 1024 * 1024
+MAX_PACKAGE_META = 8 * 1024 * 1024
+MAX_PACKAGE_FILE = 64 * 1024 * 1024
+
+
+def _safe_package_path(name: str, sdk: bool = False) -> str:
+    """Upstream bundle.safe_path, adapted: SDK packages may only
+    carry hotaru.toml/hotaru.lock plus src/assets/locales/
+    migrations/wheels; classic bundles get the same traversal /
+    reserved-name rules without the root restriction."""
+    name = str(name).replace("\\", "/").lstrip("/")
+    parts = name.split("/")
+    if (len(name.encode()) > 255 or len(parts) > 24 or not name
+            or any(not part or part in (".", "..")
+                   or part.startswith(".") or ":" in part
+                   or not part.isprintable() for part in parts)):
+        raise ValueError(f"недопустимый путь в пакете: {name!r}")
+    if parts[0].removesuffix(".py") in RESERVED_PACKAGE_NAMES:
+        raise ValueError(f"зарезервированное имя в пакете: {name}")
+    if sdk:
+        if name not in ("hotaru.toml", "hotaru.lock"):
+            if len(parts) < 2 or parts[0] not in SDK_PACKAGE_ROOTS:
+                raise ValueError(f"неизвестный корень пакета: {name}")
+            if parts[0] in ("src", "migrations") \
+                    and not name.endswith(".py"):
+                raise ValueError(f"ожидался .py: {name}")
+            if parts[0] == "wheels" and (len(parts) != 2
+                                         or not name.endswith(".whl")):
+                raise ValueError(f"ожидался wheels/*.whl: {name}")
+            if parts[0] == "locales" and (len(parts) != 2
+                                          or not name.endswith(".json")):
+                raise ValueError(f"ожидался locales/*.json: {name}")
+    return name
+
+
+def _validate_config_value(key, spec, value):
+    """config_schema type validation/coercion. Raises ValueError
+    with a user-facing message; tolerant of unknown spec shapes."""
+    if not isinstance(spec, dict):
+        return value
+    kind = str(spec.get("type") or "").lower()
+    choices = spec.get("choices") or spec.get("options")
+    if choices is not None and value not in choices:
+        raise ValueError(f"{key}: допустимые значения {list(choices)}")
+    try:
+        if kind in ("int", "integer"):
+            if isinstance(value, bool):
+                raise ValueError
+            value = int(value)
+        elif kind in ("float", "number"):
+            value = float(value)
+        elif kind in ("bool", "boolean"):
+            if isinstance(value, str):
+                low = value.strip().lower()
+                if low in ("1", "true", "yes", "on"):
+                    value = True
+                elif low in ("0", "false", "no", "off"):
+                    value = False
+                else:
+                    raise ValueError
+            else:
+                value = bool(value)
+        elif kind in ("str", "string", "text"):
+            value = str(value)
+        elif kind in ("list", "array"):
+            if not isinstance(value, list):
+                raise ValueError
+        elif kind in ("dict", "object"):
+            if not isinstance(value, dict):
+                raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError(f"{key}: ожидался тип {kind or 'по схеме'}")
+    for bound, is_min in (("min", True), ("minimum", True),
+                          ("max", False), ("maximum", False)):
+        limit = spec.get(bound)
+        if isinstance(limit, (int, float)) \
+                and isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            if is_min and value < limit:
+                raise ValueError(f"{key}: минимум {limit}")
+            if not is_min and value > limit:
+                raise ValueError(f"{key}: максимум {limit}")
+    return value
 CONTROL_COMMANDS = {"ld", "hkernel", "hbackup", "hdash", "hotaru", "hmods", "hcatalog", "botfather", "hupdate", "ht"}
 
 
@@ -168,8 +280,14 @@ def build_manifest(raw: Any) -> dict[str, Any]:
     _caps_raw = raw.get("capabilities") or []
     if isinstance(_caps_raw, str):
         _caps_raw = [_caps_raw]
-    caps = [str(c).strip().lower() for c in _caps_raw
-            if str(c).strip().lower() in CAPABILITIES]
+    caps = [str(c).strip().lower() for c in _caps_raw if str(c).strip()]
+    _unknown_caps = sorted(set(caps) - set(CAPABILITIES))
+    if _unknown_caps:
+        raise ValueError(
+            "манифест: неизвестные capabilities "
+            + ", ".join(_unknown_caps)
+            + " (известны: " + ", ".join(sorted(CAPABILITIES)) + ")")
+    caps = sorted(set(caps))
     return {
         "id": mid, "version": version,
         "name": str(raw.get("name") or mid),
@@ -279,21 +397,56 @@ def parse_hotaru_toml(text: str) -> dict[str, Any]:
 
 
 def check_imports(source: str, capabilities: list[str]) -> list[str]:
-    """Fail-closed: импорты по правам. Возвращает список нарушений."""
+    """Fail-closed heuristic: импорты и обходы по правам.
+
+    This is a consent gate, not a sandbox: it catches direct
+    imports, dynamic import machinery (importlib/__import__/
+    runpy), code execution (eval/exec/compile), globals()/vars()
+    and dunder traversal (x.__class__...), plus getattr() with a
+    literal banned attribute. Determined obfuscation (string
+    building, chr() joins) can still evade static analysis; the
+    consent form says so. Returns violation strings."""
     bad = []
     tree = ast.parse(source)
+
+    def need(name, cap):
+        if cap and cap not in capabilities:
+            bad.append(f"{name} требует capability {cap}")
+
     for node in ast.walk(tree):
-        names = []
         if isinstance(node, ast.Import):
-            names = [a.name.split(".")[0] for a in node.names]
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names = [node.module.split(".")[0]]
-        elif isinstance(node, ast.Name) and node.id == "open":
-            names = ["open"]
-        for name in names:
-            need = BLOCKED_IMPORTS.get(name)
-            if need and need not in capabilities:
-                bad.append(f"{name} требует capability {need}")
+            for alias in node.names:
+                need(alias.name.split(".")[0],
+                     BLOCKED_IMPORTS.get(alias.name.split(".")[0]))
+        elif isinstance(node, ast.ImportFrom) and node.module \
+                and not node.level:
+            root = node.module.split(".")[0]
+            need(root, BLOCKED_IMPORTS.get(root))
+            for alias in node.names:
+                need(alias.name, BLOCKED_NAMES.get(alias.name))
+        elif isinstance(node, ast.Name):
+            need(node.id, BLOCKED_NAMES.get(node.id)
+                 or ("files" if node.id == "open" else None))
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BLOCKED_ATTRS:
+                need(node.attr, "shell")
+        elif isinstance(node, ast.Call) and isinstance(
+                node.func, ast.Name) and node.func.id == "getattr" \
+                and len(node.args) >= 2 and isinstance(
+                node.args[1], ast.Constant) \
+                and isinstance(node.args[1].value, str):
+            attr = node.args[1].value
+            if attr in BLOCKED_ATTRS or attr in BLOCKED_NAMES:
+                need(f"getattr(..., {attr!r})", "shell")
+        elif isinstance(node, ast.Constant) \
+                and isinstance(node.value, str) \
+                and node.value in BLOCKED_IMPORTS:
+            # "os" as a bare literal is how __import__("os") and
+            # importlib.import_module("os") start; flag only when
+            # dynamic-import machinery is also present (checked
+            # above via its own name), so plain strings in help
+            # text stay legal. Handled by BLOCKED_NAMES/imports.
+            pass
     return sorted(set(bad))
 
 
@@ -356,8 +509,18 @@ def hbk_encrypt(data: bytes, password: str) -> bytes:
 
 
 def hbk_decrypt(blob: bytes, password: str) -> bytes:
+    if blob[:4] in (b"HBK2", b"HBK3", b"HBK4"):
+        # Upstream backup (NaCl secretstream XChaCha20-Poly1305 +
+        # AES-GCM manifest); RCUB has no libsodium dependency and
+        # its registry/state layout differs, so say so plainly
+        # instead of failing as "wrong password".
+        raise ValueError(
+            "это .hbk апстримного Hotaru (HBK2/HBK3/HBK4): RCUB "
+            "его не восстанавливает, нужен сам Hotaru. Бэкапы "
+            "RCUB имеют формат HBKM1 и обратно тоже не "
+            "совместимы с апстримом")
     if not blob.startswith(b"HBKM1") or len(blob) < 5 + 16 + 16 + 32:
-        raise ValueError("не .hbk бэкап Hotaru")
+        raise ValueError("не .hbk бэкап Hotaru (RCUB)")
     salt, nonce, tag = blob[5:21], blob[21:37], blob[37:69]
     body = blob[69:]
     key = hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1,
@@ -376,33 +539,58 @@ def hbk_decrypt(blob: bytes, password: str) -> bytes:
 
 
 # ---------------------------------------------------------------- SDK shim
+class SDKError(RuntimeError):
+    pass
+
+
+class ArgumentError(SDKError, ValueError):
+    pass
+
+
+class CheckFailed(SDKError, PermissionError):
+    pass
+
+
 class _CogCommand:
     def __init__(self, func, name=None, aliases=()):
         self.func, self.name = func, name or func.__name__
         self.aliases = tuple(aliases)
 
 
+def _tag_sdk(func, kind, name=None, args=(), opts=None):
+    func.__hotaru_sdk__ = (kind, name or func.__name__,
+                           tuple(args), dict(opts or {}))
+    return func
+
+
 def _sdk_command(name=None, aliases=(), **kwargs):
     if callable(name):
         func, name = name, None
         func.__hotaru_command__ = _CogCommand(func, None, aliases)
-        return func
+        return _tag_sdk(func, "command", func.__name__,
+                        opts={"aliases": tuple(aliases), **kwargs})
     aliases = tuple(aliases) + tuple(kwargs.get("alias") or ())
     def deco(func):
         func.__hotaru_command__ = _CogCommand(
             func, name or kwargs.get("name"), aliases)
         func.__hotaru_opts__ = kwargs
-        return func
+        return _tag_sdk(func, "command",
+                        name or kwargs.get("name") or func.__name__,
+                        opts={"aliases": aliases, **kwargs})
     return deco
 
 
 def _sdk_watcher(name=None, **kwargs):
     if callable(name):
         name.__hotaru_watcher__ = name.__name__
-        return name
+        name.__hotaru_listener_event__ = kwargs.get("event", "message")
+        return _tag_sdk(name, "watcher", name.__name__,
+                        args=(kwargs.get("event", "message"),))
     def deco(func):
         func.__hotaru_watcher__ = name or func.__name__
-        return func
+        func.__hotaru_listener_event__ = kwargs.get("event", "message")
+        return _tag_sdk(func, "watcher", name or func.__name__,
+                        args=(kwargs.get("event", "message"),))
     return deco
 
 
@@ -410,11 +598,13 @@ def _sdk_task(interval=60.0, seconds=None, name=None, **kwargs):
     if callable(interval):
         func = interval
         func.__hotaru_task__ = 60.0
-        return func
+        return _tag_sdk(func, "task", func.__name__,
+                        opts={"seconds": 60.0})
+    secs = float(seconds if seconds is not None else interval)
     def deco(func):
-        func.__hotaru_task__ = float(seconds if seconds is not None
-                                     else interval)
-        return func
+        func.__hotaru_task__ = secs
+        return _tag_sdk(func, "task", name or func.__name__,
+                        opts={"seconds": secs})
     return deco
 
 
@@ -422,19 +612,268 @@ def _sdk_listener(event="message", name=None):
     def deco(func):
         func.__hotaru_watcher__ = name or func.__name__
         func.__hotaru_listener_event__ = event
-        return func
+        return _tag_sdk(func, "watcher", name or func.__name__,
+                        args=(event,))
     return deco
 
 
 def _sdk_named(kind):
-    def factory(name=None, **kwargs):
+    """group/subcommand/screen/subscribe/inline/bot_command/
+    guest_command/service/error/before_invoke/after_invoke/
+    callback: real tags the dispatcher collects and routes."""
+    def factory(*args, **kwargs):
+        name = kwargs.pop("name", None)
+        if args and isinstance(args[0], str) and kind != "subscribe":
+            # subcommand("parent") / service("name") /
+            # group("name") / screen("name") positional forms
+            if kind in ("subcommand",):
+                pass  # args[0] is the parent, kept in args
+            elif name is None:
+                name, args = args[0], args[1:]
+        if args and callable(args[0]) and len(args) == 1:
+            func = args[0]
+            setattr(func, "__hotaru_%s__" % kind, func.__name__)
+            return _tag_sdk(func, kind, func.__name__, opts=kwargs)
         def deco(func):
             setattr(func, "__hotaru_%s__" % kind,
                     name or func.__name__)
             func.__hotaru_opts__ = kwargs
-            return func
+            return _tag_sdk(func, kind, name or func.__name__,
+                            args=args, opts=kwargs)
         return deco
     return factory
+
+
+def _rule(kind, value):
+    def deco(func):
+        func.__hotaru_rules__ = [
+            *getattr(func, "__hotaru_rules__", []), (kind, value)]
+        return func
+    return deco
+
+
+def _sdk_cooldown(rate, *, seconds):
+    if rate < 1 or seconds <= 0:
+        raise ValueError("Positive cooldown required")
+    return _rule("cooldown", (int(rate), float(seconds)))
+
+
+def _sdk_concurrency(limit):
+    if limit < 1:
+        raise ValueError("Positive concurrency required")
+    return _rule("concurrency", threading.BoundedSemaphore(int(limit)))
+
+
+def _sdk_check(predicate):
+    return _rule("check", predicate)
+
+
+def _sdk_owner_only():
+    return _rule("check", lambda ctx: ctx.is_owner)
+
+
+def _sdk_private_only():
+    return _rule("check", lambda ctx: (ctx.chat_id or 0) > 0)
+
+
+def _sdk_group_only():
+    return _rule("check", lambda ctx: (ctx.chat_id or 0) < 0)
+
+
+def _sdk_field(*, default=None, **kwargs):
+    return default
+
+
+class SdkConfig:
+    """hotaru_sdk Config: typed fields filled from ctx.config."""
+    def __init__(self, ctx):
+        try:
+            hints = get_type_hints(type(self))
+        except Exception:
+            hints = {}
+        config = ctx.config if ctx is not None else {}
+        for key in hints:
+            setattr(self, key,
+                    config.get(key, getattr(type(self), key, None)))
+
+
+class Extension:
+    def __init__(self, proxy, name):
+        self._proxy, self.name = proxy, name
+
+    async def call(self, method, value=""):
+        return await self._proxy.call(self.name, method, value)
+
+    def __getattr__(self, method):
+        async def _call(value=""):
+            return await self._proxy.call(self.name, method, value)
+        return _call
+
+
+class Extensions:
+    """ctx.extensions / ctx.ext: services provided by other
+    installed modules (@service) plus subscribe peek/ack queues."""
+    def __init__(self, owner, module_id):
+        self._owner, self._module_id = owner, module_id
+
+    def has(self, name):
+        return self._owner._hotaru_service(name) is not None
+
+    def get(self, name):
+        if not self.has(name):
+            raise SDKError(f"Missing service {name}")
+        return Extension(self, name)
+
+    async def call(self, name, method, value=""):
+        found = self._owner._hotaru_service(name)
+        if found is None:
+            raise SDKError(f"Missing service {name}")
+        provider_id, func = found
+        manifest = (self._owner._modules.get(provider_id)
+                    or {}).get("manifest") or {}
+        ctx = ModuleContext(
+            self._owner, provider_id, None,
+            manifest.get("capabilities") or [],
+            manifest.get("lexicon") or {},
+            config=await self._owner._module_config(provider_id))
+        result = func(ctx, method, value) \
+            if len(inspect.signature(func).parameters) >= 3 \
+            else func(ctx, value)
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    async def peek(self, service, event):
+        queue = self._owner._ext_queues.get(
+            (self._module_id, str(event))) or []
+        return queue[0] if queue else None
+
+    async def ack(self, service, event, event_id):
+        queue = self._owner._ext_queues.get(
+            (self._module_id, str(event))) or []
+        self._owner._ext_queues[(self._module_id, str(event))] = [
+            item for item in queue if item.get("id") != event_id]
+
+
+class ArgsTuple(tuple):
+    """ctx.args: upstream tuple of words, but str()/split() keep
+    the raw string so classic modules written against the old
+    string ctx.args keep working."""
+    def __new__(cls, raw=""):
+        words = tuple(str(raw or "").split())
+        obj = super().__new__(cls, words)
+        obj._raw = str(raw or "")
+        return obj
+
+    def __str__(self):
+        return self._raw
+
+    def split(self, *args):
+        return self._raw.split(*args)
+
+    def strip(self, *args):
+        return self._raw.strip(*args)
+
+    def __bool__(self):
+        return bool(self._raw)
+
+
+async def _convert_arg(ctx, text, target):
+    """Upstream hotaru_sdk._convert semantics."""
+    if target in (str, Any, inspect.Parameter.empty):
+        return text
+    origin = get_origin(target)
+    if origin is Union or str(origin) == "types.UnionType" \
+            or origin is not None and type(None) in get_args(target) \
+            and len(get_args(target)) > 1 and origin is Union:
+        for option in get_args(target):
+            if option is type(None):
+                continue
+            try:
+                return await _convert_arg(ctx, text, option)
+            except (ArgumentError, ValueError):
+                continue
+        raise ArgumentError(text)
+    # X | Y union types
+    import types as _types
+    if isinstance(target, _types.UnionType):
+        for option in get_args(target):
+            if option is type(None):
+                continue
+            try:
+                return await _convert_arg(ctx, text, option)
+            except (ArgumentError, ValueError):
+                continue
+        raise ArgumentError(text)
+    if origin is Literal:
+        for option in get_args(target):
+            if str(option) == text:
+                return option
+        raise ArgumentError(f"{text} ∉ {get_args(target)}")
+    if target is timedelta:
+        units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+        parts = re.findall(r"(\d+)([smhdw])", text)
+        if not parts or "".join(n + u for n, u in parts) != text:
+            raise ArgumentError(text)
+        return timedelta(seconds=sum(
+            int(n) * units[u] for n, u in parts))
+    if target is bool:
+        if text.lower() not in ("1", "0", "true", "false",
+                                 "yes", "no", "on", "off"):
+            raise ArgumentError(text)
+        return text.lower() in ("1", "true", "yes", "on")
+    if hasattr(target, "convert"):
+        result = target.convert(ctx, text)
+        return await result if inspect.isawaitable(result) else result
+    return target(text)
+
+
+async def _typed_args(func, ctx, raw_args):
+    """Convert shlex words by annotations (upstream _args).
+    Returns (args, kwargs) for params after ctx, or None when
+    the handler uses the legacy (ctx, invocation) shape."""
+    try:
+        params = list(inspect.signature(func).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    rest = params[1:]
+    if not rest:
+        return [], {}
+    if len(rest) == 1 and rest[0].name in (
+            "invocation", "inv", "event", "message"):
+        return None
+    try:
+        hints = get_type_hints(func)
+    except Exception:
+        hints = {}
+    try:
+        words = shlex.split(raw_args or "")
+    except ValueError as exc:
+        raise ArgumentError(str(exc))
+    args, kwargs = [], {}
+    for param in rest:
+        target = hints.get(param.name, str)
+        if param.kind == param.VAR_POSITIONAL:
+            args.extend([await _convert_arg(ctx, word, target)
+                         for word in words])
+            words.clear()
+            continue
+        if param.kind == param.VAR_KEYWORD:
+            continue
+        if not words:
+            if param.default is not param.empty:
+                continue
+            raise ArgumentError(param.name)
+        if param.kind == param.KEYWORD_ONLY:
+            kwargs[param.name] = await _convert_arg(
+                ctx, " ".join(words), target)
+            words.clear()
+        else:
+            args.append(await _convert_arg(
+                ctx, words.pop(0), target))
+    if words:
+        raise ArgumentError(" ".join(words))
+    return args, kwargs
 
 
 class Cog:
@@ -444,11 +883,12 @@ class Cog:
     def __init__(self, ctx=None):
         self.ctx = ctx
         self._module = None
+        self._app = None
 
     @property
     def module(self):
         if self._module is None:
-            raise RuntimeError("Cog is not added to a Module")
+            raise SDKError("Cog has not been added to a Module")
         return self._module
 
     async def cog_load(self):
@@ -459,19 +899,23 @@ class Cog:
 
 
 class SdkModule:
-    """hotaru_sdk Module: cogs/services, setup/teardown."""
+    """hotaru_sdk Module: cogs/services, setup/teardown.
+    teardown() is the module's own hook; the loader calls
+    cog_unload on cogs (reversed) before it, like upstream."""
 
     def __init__(self):
         self.cogs = {}
         self.services = {}
+        self._locales = {}
 
     async def add_cog(self, cog):
         name = type(cog).__name__
         if name in self.cogs:
-            raise RuntimeError("duplicate cog %s" % name)
+            raise SDKError("duplicate cog %s" % name)
         cog._module = self
-        self.cogs[name] = cog
+        cog._app = self
         await cog.cog_load()
+        self.cogs[name] = cog
 
     def get_cog(self, name):
         return self.cogs.get(name)
@@ -480,24 +924,63 @@ class SdkModule:
         pass
 
     async def teardown(self):
-        for cog in list(self.cogs.values()):
-            await cog.cog_unload()
+        pass
+
+
+class _SdkUi:
+    """hotaru_sdk.ui minimal surface: View/Button containers whose
+    bind() produces RCUB inline buttons when possible."""
+    class Action:
+        def __init__(self, label, style=None, row=0, callback=None):
+            self.label, self.style = label, style
+            self.row, self.callback = row, callback
+
+    @staticmethod
+    def button(*, label, style=None, row=0, callback=None):
+        return _SdkUi.Action(label, style, row, callback)
+
+    class View:
+        def __init__(self, *actions):
+            self.actions = list(actions)
+
+        def add(self, action):
+            self.actions.append(action)
+            return self
+
+        def bind(self, raw=None):
+            return [[{"text": a.label,
+                      "callback": a.callback or a.label}]
+                    for a in self.actions]
+
+    Pagination = View
+    Confirmation = View
+    Toggle = View
+    Progress = View
 
 
 def make_hotaru_sdk_shim() -> types.ModuleType:
     mod = types.ModuleType("hotaru_sdk")
+    mod.__version__ = "1.0.0"
     mod.Cog = Cog
     mod.Module = SdkModule
+    mod.Config = SdkConfig
+    mod.field = _sdk_field
+    mod.Extension = Extension
+    mod.Extensions = Extensions
     mod.command = _sdk_command
     mod.watcher = _sdk_watcher
     mod.listener = _sdk_listener
     mod.task = _sdk_task
     mod.schedule = _sdk_task
+    mod.cooldown = _sdk_cooldown
+    mod.concurrency = _sdk_concurrency
+    mod.check = _sdk_check
+    mod.owner_only = _sdk_owner_only
+    mod.private_only = _sdk_private_only
+    mod.group_only = _sdk_group_only
     for kind in ("group", "subcommand", "screen", "subscribe",
-                 "inline", "bot_command", "guest_command", "service", "error",
-                 "before_invoke", "after_invoke", "cooldown",
-                 "concurrency", "check", "owner_only", "private_only",
-                 "group_only", "field"):
+                 "inline", "bot_command", "guest_command", "service",
+                 "error", "before_invoke", "after_invoke"):
         setattr(mod, kind, _sdk_named(kind))
     mod.Context = ModuleContext
     mod.ModuleContext = ModuleContext
@@ -506,9 +989,10 @@ def make_hotaru_sdk_shim() -> types.ModuleType:
     mod.loop = _sdk_task
     mod.inline_handler = _sdk_named("inline")
     mod.callback_handler = _sdk_named("callback")
-    mod.SDKError = RuntimeError
-    mod.ArgumentError = ValueError
-    mod.CheckFailed = PermissionError
+    mod.SDKError = SDKError
+    mod.ArgumentError = ArgumentError
+    mod.CheckFailed = CheckFailed
+    mod.ui = _SdkUi
     return mod
 
 
@@ -564,11 +1048,15 @@ class StateNamespace:
     """Upstream ctx.state is synchronous KV; async get/set kept
     for Hotaru-era modules."""
 
-    def __init__(self, owner: "Hotaru", module_id: str):
+    def __init__(self, owner: "Hotaru", module_id: str,
+                 capabilities=("state",)):
         self._owner, self._id = owner, module_id
+        self._caps = tuple(capabilities or ())
         self._cache = None
 
     def _ensure(self):
+        if "state" not in self._caps:
+            raise PermissionError("нужна capability state")
         if self._cache is None:
             self._cache = dict(
                 getattr(self._owner, "_state_cache", {}).get(self._id)
@@ -874,7 +1362,7 @@ class _Files:
     def __init__(self, ctx):
         self._ctx = ctx
     def _path(self, name):
-        base = self._ctx.files_dir
+        base = self._ctx.files_dir  # raises without files cap
         target = (base / str(name)).resolve()
         if base.resolve() not in target.parents and target != base.resolve():
             raise PermissionError("path outside module files")
@@ -1065,23 +1553,61 @@ class _Net:
 
 
 class _Shell:
+    """ctx.shell: host shell (NOT a jail — consent says so), but
+    with a clean environment (no inherited RCUB secrets/session
+    vars) and cwd confined to the module workspace."""
     def __init__(self, ctx):
         self._ctx = ctx
+
+    def _workspace(self):
+        path = self._ctx.module_dir / "workspace"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     async def run_full(self, cmd, timeout=60, cwd=None, env=None):
         if "shell" not in self._ctx.capabilities:
             raise PermissionError("нужна capability shell")
-        full_env = {**os.environ, **(env or {})} if env else None
+        workspace = self._workspace()
+        if cwd:
+            target = Path(str(cwd))
+            if not target.is_absolute():
+                target = workspace / target
+            target = target.resolve()
+            if workspace.resolve() not in target.parents \
+                    and target != workspace.resolve():
+                raise PermissionError(
+                    "shell cwd вне workspace модуля")
+            cwd = str(target)
+        else:
+            cwd = str(workspace)
+        tmp = workspace / ".tmp"
+        tmp.mkdir(parents=True, exist_ok=True)
+        clean_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(workspace),
+            "TMPDIR": str(tmp),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "TERM": "dumb",
+            "HOTARU_MODULE_ID": self._ctx.module_id,
+        }
+        for key, value in (env or {}).items():
+            # Module-supplied vars are its own, but they may not
+            # re-point HOME/TMPDIR out of the workspace.
+            if str(key) not in ("HOME", "TMPDIR"):
+                clean_env[str(key)] = str(value)
+        timeout = min(float(timeout or 60), 300.0)
         if isinstance(cmd, (list, tuple)):
             proc = await asyncio.create_subprocess_exec(
                 *[str(c) for c in cmd], stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, cwd=cwd, env=full_env)
+                stderr=asyncio.subprocess.PIPE, cwd=cwd, env=clean_env)
         else:
             proc = await asyncio.create_subprocess_shell(
                 str(cmd), stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, cwd=cwd, env=full_env)
+                stderr=asyncio.subprocess.PIPE, cwd=cwd, env=clean_env)
         try:
             out, err = await asyncio.wait_for(
-                proc.communicate(), timeout=float(timeout or 60))
+                proc.communicate(), timeout=timeout)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
@@ -1091,6 +1617,7 @@ class _Shell:
         return {"returncode": proc.returncode, "stdout": stdout[:8000],
                 "stderr": stderr[:8000],
                 "output": (stdout + stderr)[:8000]}
+
     async def run(self, cmd, timeout=60, **kw):
         return (await self.run_full(cmd, timeout=timeout, **kw))["output"]
     __call__ = run
@@ -1176,17 +1703,17 @@ class ModuleContext:
                       "mentioned", "grouped_id", "via_bot_id"):
             setattr(self, field, getattr(event, field, None))
         self._lexicon = lexicon or {}
-        self.state = StateNamespace(owner, module_id)
+        self.state = StateNamespace(owner, module_id, capabilities)
         self.html = HtmlHelper()
-        self.tg = _TgGateway(owner, self.capabilities)
+        self.tg = _TgGateway(self)
         self.attachment = attachment
         self.reply_attachment = reply_attachment
         self.attachments = [a for a in (attachment, reply_attachment)
                             if a is not None]
         self._reply_message = reply_message
-        self.args = args or ""
-        self.raw_args = self.args
-        self.argv = self.args.split()
+        self.raw_args = args or ""
+        self.args = ArgsTuple(self.raw_args)
+        self.argv = list(self.args)
         self.command = command_name
         self.prefix = owner._p() if hasattr(owner, "_p") else "."
         self.chat_id = getattr(event, "chat_id", None) or None
@@ -1197,9 +1724,14 @@ class ModuleContext:
         self.owner_id = self.me_id
         self.is_owner = self.outgoing or (
             self.me_id is not None and self.sender_id == self.me_id)
-        self.lang = "ru"
-        self.client = getattr(owner, "client", None)
-        self.kernel = getattr(owner, "kernel", None)
+        self.language = self._detect_language(owner, lexicon)
+        self.lang = self.language
+        # Neutralized: modules get ctx.tg / ctx.cap, never the
+        # raw client/kernel (full account + loader access).
+        self.client = None
+        self.kernel = None
+        self.extensions = Extensions(owner, module_id)
+        self.ext = self.extensions
         self._config = config or {}
         self.files = _Files(self)
         self.net = _Net(self)
@@ -1219,12 +1751,73 @@ class ModuleContext:
         return (f"<Hotaru ctx {self.module_id} cmd={self.command!r} "
                 f"chat={self.chat_id} msg={self.message_id}>")
 
+    @staticmethod
+    def _detect_language(owner, lexicon):
+        for getter in (
+                lambda: owner.config.get("language"),
+                lambda: owner.kernel.config.get("language"),
+                lambda: owner.kernel.config.get("lang"),
+                lambda: os.environ.get("RCUB_LANGUAGE")):
+            try:
+                value = getter()
+            except Exception:
+                value = None
+            if value:
+                return str(value).lower()[:8]
+        return "ru"
+
+    @property
+    def module_dir(self) -> Path:
+        return self._owner._home() / "modules" / self.module_id
+
+    @property
+    def root(self) -> Path:
+        return self.module_dir
+
+    @property
+    def workspace(self) -> Path:
+        path = self.module_dir / "workspace"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def asset(self, name: str) -> Path:
+        """Upstream ctx.asset(): file under package assets/,
+        path-checked, must exist."""
+        base = (self.module_dir / "assets").resolve()
+        path = (base / str(name)).resolve()
+        if base not in path.parents or not path.is_file():
+            raise FileNotFoundError(name)
+        return path
+
+    def _confine_dest(self, dest, name="file.bin") -> Path:
+        """Download destination confined to the module folder:
+        relative paths land in files/, absolute paths must
+        already be inside the module dir."""
+        base = self.module_dir.resolve()
+        path = Path(str(dest))
+        if not path.is_absolute():
+            path = base / "files" / path
+        path = path.resolve()
+        if path.is_dir() or str(dest).endswith(("/", "\\")):
+            path = path / Path(str(name or "file.bin")).name
+        if base not in path.parents:
+            raise PermissionError(
+                "destination вне папки модуля: %s" % dest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
     def t(self, key: str, default: str | None = None, **params) -> str:
-        for lang in (self.lang, "ru", "en"):
+        for lang in dict.fromkeys((self.language, "en", "ru")):
             flat = self._lexicon.get(lang) or {}
             if not isinstance(flat, dict):
                 continue
             text = flat.get(key)
+            if not isinstance(text, str) and "." in key:
+                node = flat
+                for part in key.split("."):
+                    node = node.get(part) if isinstance(
+                        node, dict) else None
+                text = node if isinstance(node, str) else None
             if not isinstance(text, str):
                 for cmd in (flat.get("commands") or {}).values():
                     if isinstance(cmd, dict) and key in cmd:
@@ -1250,6 +1843,11 @@ class ModuleContext:
         return _Awaitable(self._config.get(key, default))
 
     async def config_set(self, key: str, value):
+        schema = ((self._owner._modules.get(self.module_id)
+                   or {}).get("manifest") or {}).get(
+                       "config_schema") or {}
+        if key in schema:
+            value = _validate_config_value(key, schema[key], value)
         self._config[key] = value
         await self._owner._module_config_save(self.module_id, self._config)
         return value
@@ -1315,6 +1913,13 @@ class ModuleContext:
             raise RuntimeError("ctx без чата: task/publish")
         if output == "reply" and self.message_id:
             kwargs.setdefault("reply_to", self.message_id)
+        if isinstance(file, (str, os.PathLike)) \
+                and Path(str(file)).is_file():
+            resolved = Path(str(file)).resolve()
+            if self.module_dir.resolve() not in resolved.parents:
+                raise PermissionError(
+                    "send_file: локальный файл вне папки модуля")
+            file = str(resolved)
         return await self._owner.client.send_file(
             chat_id, file, caption=caption, **kwargs)
 
@@ -1365,10 +1970,7 @@ class ModuleContext:
         if hasattr(dest, "write"):
             dest.write(data)
             return dest
-        path = Path(str(dest))
-        if path.is_dir() or str(dest).endswith(("/", "\\")):
-            path = path / (name or "file.bin")
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path = self._confine_dest(dest, name or "file.bin")
         path.write_bytes(data)
         return str(path)
 
@@ -1376,9 +1978,17 @@ class ModuleContext:
 
     async def cap(self, name: str, payload: dict | None = None, **kwargs):
         """Единый capability-вызов Hotaru: ctx.cap("net"|"shell"|
-        "fetch"|"files"|"state"|"assets"|"logs", {...})."""
+        "fetch"|"files"|"state"|"assets"|"logs"|"events"|
+        "inline"|"modules"|"forum"|"mt", {...}). Every capability
+        except logs must be declared in the manifest."""
         payload = {**(payload or {}), **kwargs}
         name = str(name).lower()
+        if name == "tg":
+            name = "mt"
+        if name not in CAPABILITIES:
+            raise ValueError(f"неизвестная capability {name}")
+        if name != "logs" and name not in self.capabilities:
+            raise PermissionError(f"нужна capability {name}")
         if name == "net":
             return await self.net.fetch(
                 payload.pop("url"), method=payload.pop("method", "GET"),
@@ -1389,37 +1999,56 @@ class ModuleContext:
                 timeout=payload.pop("timeout", 60),
                 cwd=payload.pop("cwd", None),
                 env=payload.pop("env", None))
-        if name in ("fetch", "mt", "tg"):
-            if name != "fetch" and "mt" not in self.capabilities:
-                raise PermissionError("нужна capability mt")
+        if name in ("fetch", "mt"):
+            if name == "mt" and payload.get("op") not in (
+                    None, "message", "messages", "me", "self",
+                    "entity", "chat", "user", "reply"):
+                raise RuntimeError(
+                    "raw MTProto (cap mt, op=%s) в RCUB недоступен: "
+                    "loader не имеет канала произвольных MTProto-"
+                    "вызовов; доступны fetch-операции message/"
+                    "messages/me/entity и ctx.tg.*"
+                    % payload.get("op"))
             return await self._cap_fetch(payload)
         if name == "files":
             op = payload.pop("op", "list")
             func = getattr(self.files, op, None)
-            if func is None:
+            if func is None or op.startswith("_"):
                 raise ValueError(f"files op {op} не поддерживается")
             result = func(**payload)
-            return await result if asyncio.iscoroutine(result) else result
+            return await result if inspect.isawaitable(result) else result
         if name == "state":
             op = payload.pop("op", "get")
             if op == "get":
                 return self.state.get_sync(payload.get("key"),
                                            payload.get("default"))
             if op == "set":
-                self.state.set_sync(payload.get("key"), payload.get("value"))
+                self.state.set_sync(payload.get("key"),
+                                    payload.get("value"))
                 return payload.get("value")
             if op == "delete":
                 self.state.delete_sync(payload.get("key"))
                 return None
+            if op == "keys":
+                return self.state.keys()
+            if op == "all":
+                return self.state.all()
             raise ValueError(f"state op {op} не поддерживается")
         if name == "assets":
             op = payload.pop("op", "download")
             if op in ("download", "download_file"):
-                return await self.download_file(payload, **payload) \
-                    if False else await self.download_file(
-                        {"chat_id": payload.get("chat_id", self.chat_id),
-                         "id": payload.get("id")},
-                        destination=payload.get("destination"))
+                return await self.download_file(
+                    {"chat_id": payload.get("chat_id", self.chat_id),
+                     "id": payload.get("id")},
+                    destination=payload.get("destination"))
+            if op in ("read", "path", "list"):
+                base = self.module_dir / "assets"
+                if op == "list":
+                    return [str(x.relative_to(base))
+                            for x in base.rglob("*") if x.is_file()] \
+                        if base.is_dir() else []
+                path = self.asset(payload.get("name") or "")
+                return path.read_bytes() if op == "read" else str(path)
             raise ValueError(f"assets op {op} не поддерживается")
         if name == "logs":
             self.log(payload.get("message", ""))
@@ -1427,7 +2056,148 @@ class ModuleContext:
         if name == "events":
             return await self.publish(payload.get("event", ""),
                                       payload.get("data"))
+        if name == "inline":
+            return await self._cap_inline(payload)
+        if name == "modules":
+            return await self._cap_modules(payload)
+        if name == "forum":
+            return await self._cap_forum(payload)
         raise ValueError(f"capability {name} не поддерживается в RCUB")
+
+    async def _cap_inline(self, payload: dict):
+        """cap inline ops query/send/form (upstream relay shape),
+        mapped onto the RCUB inline bot where a channel exists."""
+        op = str(payload.get("op") or "")
+        extra = payload.get("kwargs") or {}
+        client = self._owner.client
+        if op == "query":
+            func = getattr(client, "inline_query", None)
+            if func is None:
+                raise RuntimeError(
+                    "inline query: у клиента RCUB нет inline_query "
+                    "канала для модулей")
+            result = func(payload.get("bot") or payload.get("peer"),
+                          payload.get("text") or "", **extra)
+            return await result if inspect.isawaitable(result) else result
+        if op == "send":
+            peer = payload.get("peer") or self.chat_id
+            return await client.send_message(
+                peer, str(payload.get("text") or ""), **extra)
+        if op == "form":
+            if self.event is None:
+                raise RuntimeError("inline form: нет сообщения-контекста")
+            text = str(payload.get("text") or "")
+            buttons = payload.get("buttons")
+            return await self._owner._deliver(
+                self.event, text, reply=False, buttons=buttons,
+                **extra)
+        raise ValueError(f"inline op {op} не поддерживается")
+
+    async def _cap_modules(self, payload: dict):
+        """cap modules ops list/info/hashes/unload/reload/reset.
+        load goes through owner consent, never silently."""
+        op = str(payload.get("op") or "")
+        owner = self._owner
+        if op == "list":
+            return [owner._module_brief(mid)
+                    for mid in sorted(owner._modules)]
+        if op == "info":
+            target = str(payload.get("module_id") or "")
+            if target not in owner._modules:
+                raise ValueError(f"нет модуля {target}")
+            return owner._module_brief(target)
+        if op == "hashes":
+            out = {}
+            for mid in owner._modules:
+                brief = owner._module_brief(mid)
+                if brief["digest"]:
+                    out[mid] = brief["digest"]
+            return out
+        if op == "load":
+            raise PermissionError(
+                "modules load требует Capability Consent владельца: "
+                "установка только через .im ответом на файл/URL")
+        target = str(payload.get("module_id") or self.module_id)
+        if target not in owner._modules:
+            raise ValueError(f"нет модуля {target}")
+        if op == "unload":
+            await owner._unload_module_code(target)
+            owner._modules[target]["enabled"] = False
+            await owner._save_registry()
+            return {"module_id": target, "action": "unloaded"}
+        if op == "reload":
+            await owner._unload_module_code(target)
+            owner._modules[target]["enabled"] = True
+            await owner._save_registry()
+            owner._start_tasks(target)
+            return {"module_id": target, "action": "reloaded"}
+        if op == "reset":
+            await owner._state_save(target, {})
+            cache = getattr(owner, "_state_cache", None)
+            if cache is not None:
+                cache[target] = {}
+            return {"module_id": target, "action": "reset"}
+        raise ValueError(f"modules op {op} не поддерживается")
+
+    async def _cap_forum(self, payload: dict):
+        """cap forum: topic fetch/send via client channels that
+        exist in RCUB; management ops fail honestly when the
+        client proxy has no forum method."""
+        op = str(payload.get("op") or "")
+        client = self._owner.client
+        chat_id = payload.get("chat_id") or payload.get("peer") \
+            or self.chat_id
+        if op in ("get_topics", "topics", "group"):
+            func = getattr(client, "get_forum_topics", None) \
+                or getattr(client, "get_topics", None)
+            if func is None:
+                raise RuntimeError(
+                    "forum get_topics: у клиента RCUB нет канала "
+                    "списка тем форума")
+            result = func(chat_id,
+                          limit=int(payload.get("limit") or 100))
+            return await result if inspect.isawaitable(result) else result
+        if op == "topic_id_of":
+            msg = await client.get_messages(
+                chat_id, ids=int(payload.get("message_id") or 0))
+            reply = getattr(msg, "reply_to", None)
+            return getattr(reply, "reply_to_top_id", None) \
+                or getattr(msg, "reply_to_top_id", None)
+        if op == "send":
+            return await client.send_message(
+                chat_id, str(payload.get("text") or ""),
+                reply_to=int(payload.get("topic_id") or 0) or None)
+        if op == "send_file":
+            path = self._confine_dest(payload.get("path") or "",
+                                      "file.bin") \
+                if payload.get("path") else None
+            return await client.send_file(
+                chat_id, str(path),
+                caption=str(payload.get("caption") or ""),
+                reply_to=int(payload.get("topic_id") or 0) or None)
+        if op == "edit":
+            return await client.edit_message(
+                chat_id, int(payload.get("message_id") or 0),
+                str(payload.get("text") or ""))
+        if op in ("delete", "delete_messages"):
+            ids = payload.get("message_ids") or [
+                payload.get("message_id")]
+            return await client.delete_messages(
+                chat_id, [int(i) for i in ids if i])
+        if op in ("create_topic", "ensure_topic", "edit_topic",
+                  "delete_topic", "ensure_group"):
+            func = getattr(client, op, None) or getattr(
+                client, "create_forum_topic", None) \
+                if op in ("create_topic", "ensure_topic") else None
+            if func is None:
+                raise RuntimeError(
+                    f"forum {op}: у клиента RCUB нет канала "
+                    "управления темами форума")
+            result = func(chat_id, **{
+                k: v for k, v in payload.items()
+                if k not in ("op", "chat_id", "peer")})
+            return await result if inspect.isawaitable(result) else result
+        raise ValueError(f"forum op {op} не поддерживается")
 
     async def _cap_fetch(self, payload: dict):
         op = str(payload.get("op") or "message")
@@ -1461,6 +2231,9 @@ class ModuleContext:
                     "username": getattr(ent, "username", None),
                     "title": getattr(ent, "title", None),
                     "first_name": getattr(ent, "first_name", None)}
+        if op == "reply":
+            msg = await self._reply_msg()
+            return _message_dict(msg)
         raise ValueError(f"fetch op {op} не поддерживается")
 
     def log(self, *args, level: str = "info", **kwargs):
@@ -1481,33 +2254,59 @@ class ModuleContext:
 
 
 class _TgGateway:
-    def __init__(self, owner: "Hotaru", capabilities):
-        self._owner, self._caps = owner, tuple(capabilities or ())
+    """ctx.tg: every method requires the mt capability;
+    download destinations are confined to the module folder;
+    raw MTProto call() is honestly unavailable (no channel in
+    the loader for arbitrary MTProto functions)."""
+    def __init__(self, ctx):
+        self._ctx = ctx
+        self._owner = ctx._owner
+        self._caps = ctx.capabilities
+
+    def _require(self):
+        if "mt" not in self._caps:
+            raise PermissionError("нужна capability mt")
 
     async def send_message(self, chat_id: int, text: str, **kwargs):
-        return await self._owner.client.send_message(chat_id, text, **kwargs)
+        self._require()
+        return await self._owner.client.send_message(
+            chat_id, text, **kwargs)
 
     async def get_entity(self, peer):
+        self._require()
         return await self._owner.client.get_entity(peer)
 
     async def get_messages(self, peer, **kwargs):
+        self._require()
         return await self._owner.client.get_messages(peer, **kwargs)
 
     async def get_me(self):
+        self._require()
         return await self._owner.client.get_me()
 
     async def edit_message(self, peer, message_id, text, **kwargs):
+        self._require()
         return await self._owner.client.edit_message(
             peer, message_id, text, **kwargs)
 
     async def delete_messages(self, peer, message_ids, **kwargs):
+        self._require()
         return await self._owner.client.delete_messages(
             peer, message_ids, **kwargs)
 
     async def send_file(self, peer, file, **kwargs):
+        self._require()
+        if isinstance(file, (str, os.PathLike)) \
+                and Path(str(file)).is_file():
+            resolved = Path(str(file)).resolve()
+            if self._ctx.module_dir.resolve() not in resolved.parents:
+                raise PermissionError(
+                    "tg.send_file: локальный файл вне папки модуля")
+            file = str(resolved)
         return await self._owner.client.send_file(peer, file, **kwargs)
 
     async def download_file(self, ref=None, destination=None, **kwargs):
+        self._require()
         if isinstance(ref, Attachment):
             msg = ref.message
         elif isinstance(ref, dict):
@@ -1526,26 +2325,28 @@ class _TgGateway:
         if hasattr(destination, "write"):
             destination.write(data)
             return destination
-        path = Path(str(destination))
-        if path.is_dir():
-            _name = getattr(getattr(msg, "file", None), "name", None) \
-                or "file.bin"
-            path = path / _name
-        path.parent.mkdir(parents=True, exist_ok=True)
+        name = getattr(getattr(msg, "file", None), "name", None) \
+            or "file.bin"
+        path = self._ctx._confine_dest(destination, name)
         path.write_bytes(data)
         return str(path)
 
     download_media = download_file
 
     async def call(self, method: str, kwargs: dict | None = None):
-        if "mt" not in self._caps:
-            raise PermissionError("нужна capability mt")
-        lowered = method.lower()
-        if lowered.startswith(("auth.", "phone.")) or "secret" in lowered:
+        self._require()
+        lowered = str(method).lower()
+        if lowered.startswith(("auth.", "phone.", "payments.",
+                               "wallet.")) or "secret" in lowered:
             raise PermissionError("метод запрещён политикой Hotaru")
         raise RuntimeError(
-            "raw MTProto из MCUB-модуля недоступен, используй ctx.reply/"
-            "ctx.tg.send_message")
+            "raw MTProto ctx.tg.call(%s) в RCUB недоступен: у "
+            "loader нет канала произвольных MTProto-функций "
+            "(upstream cap mt идёт через relay с blocklist). "
+            "Доступны ctx.tg.send_message/edit_message/"
+            "delete_messages/get_messages/get_entity/get_me/"
+            "send_file/download_file и ctx.cap('fetch', ...)"
+            % method)
 
 
 class Hotaru(ModuleBase):
@@ -1581,6 +2382,10 @@ class Hotaru(ModuleBase):
         self._seen: dict[tuple[Any, Any], float] = {}
         self._kernel_backup: str | None = None
         self._task_jobs: dict[str, list[asyncio.Task]] = {}
+        self._ext_queues: dict[tuple[str, str], list] = {}
+        self._cooldowns: dict[tuple, collections.deque] = {}
+        self._lifecycle: dict[str, list] = {}
+        self._migrated: set[str] = set()
 
     async def on_load(self) -> None:
         await super().on_load()
@@ -1629,6 +2434,44 @@ class Hotaru(ModuleBase):
         path = Path.home() / "HotaruMCUB"  # legacy data dir, keep registry
         path.mkdir(parents=True, exist_ok=True)
         return path
+
+    def _module_brief(self, module_id: str) -> dict:
+        entry = self._modules.get(module_id) or {}
+        manifest = entry.get("manifest") or {}
+        digest = ""
+        module_dir = self._home() / "modules" / module_id
+        if module_dir.is_dir():
+            hasher = hashlib.sha256()
+            for path in sorted(module_dir.rglob("*")):
+                if path.is_file() and "files" not in path.parts \
+                        and "workspace" not in path.parts:
+                    hasher.update(str(
+                        path.relative_to(module_dir)).encode())
+                    hasher.update(path.read_bytes())
+            digest = hasher.hexdigest()
+        return {"module_id": module_id,
+                "name": manifest.get("name"),
+                "version": manifest.get("version"),
+                "enabled": bool(entry.get("enabled")),
+                "capabilities": list(
+                    manifest.get("capabilities") or []),
+                "commands": list(manifest.get("commands") or []),
+                "digest": digest}
+
+    def _hotaru_service(self, name: str):
+        """(provider_id, func) for @service handlers, or None."""
+        for module_id, entry in self._modules.items():
+            if not entry.get("enabled"):
+                continue
+            try:
+                handlers = self._load_module_code(module_id)
+            except Exception:
+                continue
+            func = (handlers.get("__services__") or {}).get(
+                str(name))
+            if func is not None:
+                return module_id, func
+        return None
 
     async def _deliver(self, event: Any, text: str, reply: bool, **kwargs):
         if event is None:
@@ -1749,24 +2592,44 @@ class Hotaru(ModuleBase):
                              json.dumps(data, ensure_ascii=False))
 
     # ------------------------------------------------------------ install
-    def _unpack_bundle(self, data: bytes) -> tuple[dict, dict[str, str]]:
-        """SDK-пакет TAR.ZST/TAR.GZ/ZIP -> (манифест, {путь: исходник})."""
+    def _unpack_bundle(self, data: bytes):
+        """SDK-пакет TAR.ZST/TAR.GZ/ZIP -> (манифест, исходники,
+        все файлы пакета {путь: bytes}).
+
+        Whole package is preserved: assets/, locales/,
+        migrations/, wheels/, hotaru.toml/hotaru.lock are kept,
+        not just .py. Paths go through _safe_package_path
+        (upstream bundle rules for SDK packages), symlinks and
+        reserved names are rejected, code/meta/total limits
+        enforced."""
         files: dict[str, bytes] = {}
+
+        def _add(name, blob):
+            if name.endswith("/"):
+                return
+            files[name] = blob
+            if len(files) > MAX_FILES:
+                raise ValueError("слишком много файлов в пакете")
+            if len(blob) > MAX_PACKAGE_FILE:
+                raise ValueError("файл в пакете слишком большой: "
+                                 + name)
+            if sum(len(v) for v in files.values()) \
+                    > MAX_PACKAGE_TOTAL:
+                raise ValueError("пакет слишком большой в распаковке")
+
         if data[:4] == b"PK\x03\x04":
             import zipfile
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                names = zf.namelist()
-                if len(names) > MAX_FILES:
-                    raise ValueError("слишком много файлов в пакете")
-                for name in names:
-                    if name.endswith("/") or ".." in name.split("/"):
+                for info in zf.infolist():
+                    if info.is_dir():
                         continue
-                    info = zf.getinfo(name)
-                    if info.file_size > 64 * 1024 * 1024:
-                        raise ValueError("файл в пакете слишком большой")
-                    files[name] = zf.read(name)
-                    if sum(len(v) for v in files.values()) > 256 * 1024 * 1024:
-                        raise ValueError("пакет слишком большой в распаковке")
+                    # unix symlink entries carry S_IFLNK in the
+                    # high external_attr bits
+                    if (info.external_attr >> 16) & 0o170000 \
+                            == 0o120000:
+                        raise ValueError(
+                            "symlink в пакете: " + info.filename)
+                    _add(info.filename, zf.read(info.filename))
         else:
             raw = data
             if data[:4] == b"\x28\xb5\x2f\xfd":  # zstd magic
@@ -1774,54 +2637,122 @@ class Hotaru(ModuleBase):
                     import zstandard
                 except Exception:
                     raise ValueError(
-                        "TAR.ZST: нужен пакет zstandard в Termux "
-                        "(pip install zstandard), либо переупакуй в .tar.gz/.zip")
+                        "TAR.ZST: нужен пакет zstandard "
+                        "(pip install zstandard), либо переупакуй "
+                        "в .tar.gz/.zip")
                 raw = zstandard.ZstdDecompressor().decompress(
-                    data, max_output_size=256 * 1024 * 1024)
+                    data, max_output_size=MAX_PACKAGE_TOTAL)
             import tarfile
             with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
-                members = tf.getmembers()
-                if len(members) > MAX_FILES:
-                    raise ValueError("слишком много файлов в пакете")
-                for member in members:
-                    if not member.isfile() or ".." in member.name.split("/"):
+                for member in tf.getmembers():
+                    if member.issym() or member.islnk():
+                        raise ValueError(
+                            "link в пакете: " + member.name)
+                    if not member.isfile():
                         continue
-                    if member.size > 64 * 1024 * 1024:
-                        raise ValueError("файл в пакете слишком большой")
                     extracted = tf.extractfile(member)
                     if extracted:
-                        files[member.name] = extracted.read()
-                        if sum(len(v) for v in files.values()) > 256 * 1024 * 1024:
-                            raise ValueError("пакет слишком большой в распаковке")
+                        _add(member.name, extracted.read())
+        # strip a single wrapping top folder (repo tarballs)
+        tops = {name.split("/")[0] for name in files}
+        if len(tops) == 1 and not any(
+                name.rsplit("/", 1)[-1] in (
+                    "hotaru.toml", "manifest.json", "hotaru.json")
+                and "/" not in name for name in files):
+            top = next(iter(tops)) + "/"
+            if any(name.startswith(top) and name[len(top):]
+                   .rsplit("/", 1)[-1] in (
+                       "hotaru.toml", "manifest.json")
+                   for name in files):
+                files = {name[len(top):]: blob
+                         for name, blob in files.items()
+                         if name.startswith(top)}
         manifest = None
+        sdk_package = any(name.rsplit("/", 1)[-1] == "hotaru.toml"
+                          for name in files)
         for name, blob in files.items():
             base = name.rsplit("/", 1)[-1]
             if base == "hotaru.toml":
-                manifest = parse_hotaru_toml(blob.decode("utf-8", "replace"))
-            elif base in ("manifest.json", "hotaru.json"):
+                manifest = parse_hotaru_toml(
+                    blob.decode("utf-8", "replace"))
+            elif base in ("manifest.json", "hotaru.json") \
+                    and manifest is None:
                 manifest = build_manifest(json.loads(blob.decode()))
         if manifest is None:
             raise ValueError("в пакете нет hotaru.toml/manifest.json")
+        seen = set()
+        code_size = meta_size = 0
+        clean: dict[str, bytes] = {}
+        for name, blob in files.items():
+            safe = _safe_package_path(name, sdk=sdk_package)
+            if safe.casefold() in seen:
+                raise ValueError("дубль пути в пакете: " + safe)
+            seen.add(safe.casefold())
+            if safe.startswith(("src/", "migrations/")) \
+                    or safe.endswith(".py"):
+                code_size += len(blob)
+            elif not safe.startswith(("assets/", "wheels/")):
+                meta_size += len(blob)
+            clean[safe] = blob
+        if code_size > MAX_PACKAGE_CODE:
+            raise ValueError("код пакета больше лимита 64 МиБ")
+        if meta_size > MAX_PACKAGE_META:
+            raise ValueError("метаданные пакета больше лимита 8 МиБ")
         sources = {n: b.decode("utf-8", "replace")
-                   for n, b in files.items() if n.endswith(".py")}
+                   for n, b in clean.items() if n.endswith(".py")
+                   and not n.startswith("migrations/")}
         if not sources:
             raise ValueError("в пакете нет .py файлов")
-        return manifest, sources
+        return manifest, sources, clean
 
     def _install_requires(self, manifest: dict) -> None:
         """Manifest requires -> pip via the sidecar installer.
 
-        The installer filters framework names (hotaru/hikka/...:
-        provided by RCUB compat, never pip) and invalid specs.
-        Standalone (no sidecar hook) it is a no-op.
-        """
+        Bundled wheels/ in the package are preferred: a
+        requirement satisfied by a bundled wheel is NOT pip
+        installed (wheels are put on sys.path at load instead).
+        Reserved names (hotaru/hotaru_sdk/relay/goygram/...)
+        are refused. Anything actually pip-installed goes into
+        the shared sidecar environment — recorded on the
+        manifest entry and warned about in the consent form;
+        there is no per-module venv in RCUB."""
         requires = [str(r) for r in manifest.get("requires") or []]
+        if not requires:
+            return
+        module_dir = self._home() / "modules" / manifest["id"]
+        wheel_names = {
+            re.split(r"[-_]", path.name)[0].lower().replace("_", "-")
+            for path in (module_dir / "wheels").glob("*.whl")} \
+            if (module_dir / "wheels").is_dir() else set()
+        todo = []
+        for req in requires:
+            name = re.split(r"[<>=!~\[; ]", req)[0].strip().lower() \
+                .replace("_", "-")
+            if name.replace("-", "_") in RESERVED_PACKAGE_NAMES:
+                self.log.warning(
+                    "Hotaru %s: reserved dependency refused: %s",
+                    manifest["id"], req)
+                continue
+            if name in wheel_names:
+                continue
+            todo.append(req)
+        if not todo:
+            return
         installer = globals().get("_rcub_install_packages")
-        if requires and callable(installer):
+        if callable(installer):
             try:
-                installer(requires)
-            except Exception:
-                pass
+                installer(todo)
+                entry = self._modules.get(manifest["id"])
+                if entry is not None:
+                    entry["pip_installed"] = sorted(set(
+                        entry.get("pip_installed") or []) | set(todo))
+                self.log.warning(
+                    "Hotaru %s: pip-installed into shared sidecar: "
+                    "%s", manifest["id"], ", ".join(todo))
+            except Exception as exc:
+                self.log.warning(
+                    "Hotaru %s: pip install failed: %s",
+                    manifest["id"], exc)
 
     def _consent_form(self, token: str, manifest: dict,
                       violations: list[str]) -> str:
@@ -1854,11 +2785,25 @@ class Hotaru(ModuleBase):
                            for r in manifest.get("requires") or [])
                if manifest.get("requires") else "")
             + "</p>"
-            f"<table bordered compact><tr><th>Право</th><th>Что даёт</th></tr>"
+            + f"<table bordered compact><tr><th>Право</th><th>Что даёт</th></tr>"
             f"{caps}</table>{warn}"
             f"<blockquote>⚠️ .hmod — обычный Python-код с твоими правами, "
-            f"как .py модуль. Capability — информирование, не изоляция.</blockquote>"
-            f"<tg-button-row align=\"left\">{confirm}{cancel}</tg-button-row>")
+            f"как .py модуль. Песочницы (namespace/seccomp, как в "
+            f"апстримном Hotaru) в RCUB НЕТ: capability — "
+            f"информирование и проверка известных обходов, не "
+            f"изоляция; обфусцированный код может обойти "
+            f"AST-проверку.</blockquote>"
+            + ("<blockquote>⚠️ shell: команды выполняются на хосте "
+               "с твоими правами, без jail и без запрета сети; "
+               "ограничены только cwd (workspace модуля) и "
+               "окружение (секреты RCUB не наследуются).</"
+               "blockquote>"
+               if "shell" in manifest["capabilities"] else "")
+            + ("<blockquote>⚠️ pip-зависимости встанут в общий "
+               "sidecar RCUB, не в изолированное окружение "
+               "модуля.</blockquote>"
+               if manifest.get("requires") else "")
+            + f"<tg-button-row align=\"left\">{confirm}{cancel}</tg-button-row>")
 
     async def _stage_install(self, event: Any, data: bytes,
                              file_name: str) -> None:
@@ -1882,8 +2827,10 @@ class Hotaru(ModuleBase):
                 source = data.decode("utf-8")
                 manifest = parse_classic_manifest(source)
                 sources = {"main.py": source}
+                package_files = {"main.py": data}
             else:
-                manifest, sources = self._unpack_bundle(data)
+                manifest, sources, package_files = \
+                    self._unpack_bundle(data)
         except Exception as exc:
             await self.edit(event, f"❌ Манифест: {html.escape(str(exc)[:500])}",
                             as_html=True)
@@ -1896,7 +2843,8 @@ class Hotaru(ModuleBase):
             violations.append("подпись пакета не совпадает (signature)")
         token = secrets.token_hex(8)
         self._pending[token] = {
-            "manifest": manifest, "sources": sources, "signature": sig_state,
+            "manifest": manifest, "sources": sources,
+            "files": package_files, "signature": sig_state,
             "violations": sorted(set(violations)),
             "created": time.time(),
         }
@@ -1917,20 +2865,29 @@ class Hotaru(ModuleBase):
         manifest = pending["manifest"]
         module_dir = self._home() / "modules" / manifest["id"]
         module_dir.mkdir(parents=True, exist_ok=True)
-        for name, source in pending["sources"].items():
-            rel = Path(name)
-            if rel.is_absolute() or ".." in rel.parts:
+        for name, blob in (pending.get("files") or {}).items():
+            try:
+                safe = _safe_package_path(
+                    name, sdk=any(
+                        n.rsplit("/", 1)[-1] == "hotaru.toml"
+                        for n in pending.get("files") or {}))
+            except ValueError:
                 continue
-            target = module_dir / rel
+            target = module_dir / safe
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(source, encoding="utf-8")
+            target.write_bytes(blob)
         await asyncio.to_thread(self._install_requires, manifest)
         self._modules[manifest["id"]] = {
             "manifest": manifest, "enabled": True,
             "installed": int(time.time()),
         }
         await self._save_registry()
-        await self._apply_migrations(manifest)
+        try:
+            await self._apply_migrations(manifest)
+        except Exception as exc:
+            self.log.warning("Hotaru migrations %s: %s",
+                             manifest["id"], exc)
+        self._migrated.add(manifest["id"])
         self._start_tasks(manifest["id"])
         _sync = getattr(self, "_rcub_sync_hotaru_module", None)
         if _sync:
@@ -1957,26 +2914,33 @@ class Hotaru(ModuleBase):
         _stamp = tuple(sorted(
             (str(q.relative_to(_dir0)), q.stat().st_mtime_ns,
              q.stat().st_size)
-            for q in _dir0.rglob("*.py"))) if _dir0.is_dir() else ()
+            for q in _dir0.rglob("*.py")
+            if "files" not in q.parts
+            and "workspace" not in q.parts
+            and "migrations" not in q.parts)) if _dir0.is_dir() else ()
         if _cache.get(module_id, (None,))[0] == _stamp:
             return _cache[module_id][1]
         manifest = entry["manifest"]
         if not entry.get("_requires_installed"):
             entry["_requires_installed"] = True
             self._install_requires(manifest)
-        module_dir = self._home() / "modules" / module_id
+        module_dir = _dir0
+        # bundled wheels importable without pip (zipimport)
+        wheels_dir = module_dir / "wheels"
+        if wheels_dir.is_dir():
+            for wheel in sorted(wheels_dir.glob("*.whl")):
+                if str(wheel) not in sys.path:
+                    sys.path.insert(0, str(wheel))
         namespace: dict[str, Any] = {
             "__name__": f"hotaru_{module_id}",
             "__package__": f"hotaru_{module_id}",
             "__file__": str(module_dir / "main.py"),
-            "__path__": [str(module_dir)]}
+            "__path__": [str(module_dir), str(module_dir / "src")]}
         if "hotaru_sdk" not in sys.modules or not hasattr(
                 sys.modules["hotaru_sdk"], "_rcub_hotaru_shim"):
             shim = make_hotaru_sdk_shim()
             shim._rcub_hotaru_shim = True
             sys.modules["hotaru_sdk"] = shim
-            # from hotaru import Cog, command must get SDK, not
-            # the Hikka surface registered by compat.
             _prev = sys.modules.get("hotaru")
             if _prev is not None:
                 for _k in ("utils", "loader", "inline", "Screen",
@@ -1984,89 +2948,163 @@ class Hotaru(ModuleBase):
                     if hasattr(_prev, _k) and not hasattr(shim, _k):
                         setattr(shim, _k, getattr(_prev, _k))
             sys.modules["hotaru"] = shim
+            sys.modules["hotaru_sdk.ui"] = shim.ui
         for path in sorted(module_dir.rglob("*.py")):
+            if "files" in path.parts or "workspace" in path.parts \
+                    or "migrations" in path.parts:
+                continue
             source = path.read_text(encoding="utf-8")
-            violations = check_imports(source, manifest["capabilities"])
+            violations = check_imports(source,
+                                       manifest["capabilities"])
             if violations:
                 raise PermissionError("; ".join(violations))
             exec(compile(source, str(path), "exec"), namespace)
+
         handlers: dict[str, Any] = {}
+        groups: dict[str, Any] = {}
+        subcommands: dict[tuple, Any] = {}
         watchers: dict[str, Any] = {}
         tasks: dict[str, tuple[float, Any]] = {}
         callbacks: dict[str, Any] = {}
         inlines: dict[str, Any] = {}
         screens: dict[str, Any] = {}
-        checks: dict[str, Any] = {}
-        _sdk_module = SdkModule()
-        for _value in list(namespace.values()):
-            if isinstance(_value, type) and issubclass(
-                    _value, SdkModule) and _value is not SdkModule:
+        services: dict[str, Any] = {}
+        subscribes: list[tuple] = []
+        hooks: dict[int, dict[str, Any]] = {}
+        sdk_module = SdkModule()
+        for value in list(namespace.values()):
+            if isinstance(value, type) and issubclass(
+                    value, SdkModule) and value is not SdkModule:
                 try:
-                    _sdk_module = _value()
-                except Exception as _e:
+                    sdk_module = value()
+                except Exception as exc:
                     raise RuntimeError(
                         "Hotaru Module %s init failed: %s"
-                        % (_value.__name__, _e))
+                        % (value.__name__, exc))
+        # package locales for ctx.t()
+        locales = {}
+        locales_dir = module_dir / "locales"
+        if locales_dir.is_dir():
+            for path in sorted(locales_dir.glob("*.json")):
+                try:
+                    locales[path.stem] = json.loads(
+                        path.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        sdk_module._locales = locales
+
+        lifecycle = []
+
+        def _schedule(coro, label):
+            async def _run():
+                try:
+                    await coro
+                except Exception as exc:
+                    self.log.warning(
+                        "Hotaru %s %s failed: %s",
+                        module_id, label, exc)
+                    raise
+            try:
+                task = asyncio.get_running_loop().create_task(_run())
+            except RuntimeError:
+                asyncio.run(_run())
+                return
+            lifecycle.append(task)
+
+        def collect(func, owner_obj=None):
+            tag = getattr(func, "__hotaru_sdk__", None)
+            marker = getattr(func, "__hotaru_command__", None)
+            if marker:
+                handlers[marker.name.lower()] = func
+                for alias in marker.aliases:
+                    handlers[str(alias).lower()] = func
+            if not tag:
+                wname = getattr(func, "__hotaru_watcher__", None)
+                if wname:
+                    watchers[str(wname).lower()] = (
+                        getattr(func, "__hotaru_listener_event__",
+                                "message"), func)
+                interval = getattr(func, "__hotaru_task__", None)
+                if interval:
+                    tasks[func.__name__] = (float(interval), func)
+                return
+            kind, name, args, opts = tag
+            key = str(name).lower()
+            if kind == "command":
+                handlers[key] = func
+                for alias in opts.get("aliases") or ():
+                    handlers[str(alias).lower()] = func
+            elif kind == "group":
+                groups[key] = func
+                handlers[key] = func
+            elif kind == "subcommand":
+                parent = str(args[0]).lower() if args else ""
+                subcommands[(parent, key)] = func
+            elif kind in ("bot_command", "guest_command"):
+                handlers[key] = func
+            elif kind == "watcher":
+                watchers[key] = (args[0] if args else "message",
+                                 func)
+            elif kind == "task":
+                tasks[key] = (float(opts.get("seconds") or 60), func)
+            elif kind == "subscribe":
+                subscribes.append((
+                    str(args[0]) if args else "",
+                    str(args[1]) if len(args) > 1 else key,
+                    float(opts.get("seconds") or 1), func))
+            elif kind == "service":
+                services[str(name)] = func
+                sdk_module.services[str(name)] = func
+            elif kind in ("error", "before_invoke", "after_invoke"):
+                hook_kind = {"before_invoke": "before",
+                             "after_invoke": "after"}.get(kind, kind)
+                hooks.setdefault(id(owner_obj), {})[hook_kind] = func
+            elif kind == "callback":
+                callbacks[key] = func
+            elif kind == "inline":
+                inlines[key] = func
+            elif kind == "screen":
+                screens[key] = func
+
+        cog_instances = []
         for value in list(namespace.values()):
             if isinstance(value, type) and issubclass(value, Cog) \
                     and value is not Cog:
                 try:
                     instance = value()
-                except Exception as _e:
+                except Exception as exc:
                     raise RuntimeError(
                         "Hotaru Cog %s init failed: %s"
-                        % (value.__name__, _e))
-                # cog_load/setup lifecycle (sync collect: run
-                # coroutine to completion if no running loop,
-                # else schedule)
+                        % (value.__name__, exc))
+                cog_instances.append(instance)
+                sdk_module.cogs[type(instance).__name__] = instance
+                instance._module = sdk_module
+                instance._app = sdk_module
+                _schedule(instance.cog_load(),
+                          "cog_load " + type(instance).__name__)
+        for obj in [sdk_module, *cog_instances]:
+            for attr in dir(obj):
+                if attr in ("module", "cogs", "services"):
+                    continue
                 try:
-                    _sdk_module.cogs[type(instance).__name__] = instance
-                    instance._module = _sdk_module
-                    _res = instance.cog_load()
-                    if asyncio.iscoroutine(_res):
-                        try:
-                            asyncio.get_running_loop().create_task(_res)
-                        except RuntimeError:
-                            asyncio.run(_res)
+                    func = getattr(obj, attr)
                 except Exception:
-                    pass
-                for attr in dir(instance):
-                    if attr == "module":
-                        continue
-                    try:
-                        func = getattr(instance, attr)
-                    except Exception:
-                        continue
-                    marker = getattr(func, "__hotaru_command__", None)
-                    wname = getattr(func, "__hotaru_watcher__", None)
-                    if wname:
-                        watchers[str(wname).lower()] = func
-                    interval = getattr(func, "__hotaru_task__", None)
-                    if interval:
-                        tasks[attr] = (float(interval), func)
-                    if marker:
-                        handlers[marker.name.lower()] = func
-                        for alias in marker.aliases:
-                            handlers[str(alias).lower()] = func
-                    for _kind in ("bot_command", "guest_command",
-                                  "subcommand", "group"):
-                        _bname = getattr(func, "__hotaru_%s__" % _kind, None)
-                        if _bname:
-                            handlers[str(_bname).lower()] = func
-                    for _kind, _store in (
-                            ("callback", callbacks),
-                            ("inline", inlines),
-                            ("screen", screens)):
-                        _bname = getattr(func, "__hotaru_%s__" % _kind, None)
-                        if _bname:
-                            _store[str(_bname).lower()] = func
-                    if getattr(func, "__hotaru_owner_only__", None):
-                        checks[attr] = "owner_only"
-                    if getattr(func, "__hotaru_check__", None):
-                        checks[attr] = func
+                    continue
+                if callable(func):
+                    collect(func, obj)
+        # classic namespace-level handlers + __command_meta__
+        for name, func in list(namespace.items()):
+            if not callable(func) or isinstance(func, type):
+                continue
+            collect(func, None)
+            meta = getattr(func, "__command_meta__", None) or getattr(
+                func, "_command_meta", None)
+            if isinstance(meta, dict) and meta.get("name"):
+                handlers.setdefault(str(meta["name"]).lower(), func)
         for value in list(namespace.values()):
-            if isinstance(value, type) and value is not Cog and \
-                    getattr(value, "__module__", None) in (
+            if isinstance(value, type) and value is not Cog \
+                    and not issubclass(value, (Cog, SdkModule)) \
+                    and getattr(value, "__module__", None) in (
                         namespace["__name__"], "__main__", None):
                 try:
                     inst = value()
@@ -2079,41 +3117,22 @@ class Hotaru(ModuleBase):
                         func = getattr(inst, attr, None)
                     except Exception:
                         continue
-                    meta = getattr(func, "__command_meta__", None) or getattr(
-                        func, "_command_meta", None)
+                    meta = getattr(func, "__command_meta__", None) \
+                        or getattr(func, "_command_meta", None)
                     if isinstance(meta, dict) and meta.get("name"):
-                        handlers.setdefault(str(meta["name"]).lower(), func)
-        for _name, _func in list(namespace.items()):
-            if not callable(_func):
-                continue
-            _m = getattr(_func, "__hotaru_command__", None)
-            if _m:
-                handlers.setdefault(_m.name.lower(), _func)
-            _w = getattr(_func, "__hotaru_watcher__", None)
-            if _w:
-                watchers.setdefault(str(_w).lower(), _func)
-            _t = getattr(_func, "__hotaru_task__", None)
-            if _t:
-                tasks.setdefault(_name, (float(_t), _func))
-            for _kind, _store in (("callback", callbacks),
-                                  ("inline", inlines),
-                                  ("screen", screens)):
-                _b = getattr(_func, "__hotaru_%s__" % _kind, None)
-                if _b:
-                    _store.setdefault(str(_b).lower(), _func)
-        # setup() lifecycle
-        try:
-            _res = _sdk_module.setup()
-            if asyncio.iscoroutine(_res):
-                try:
-                    asyncio.get_running_loop().create_task(_res)
-                except RuntimeError:
-                    asyncio.run(_res)
-        except Exception:
-            pass
+                        handlers.setdefault(
+                            str(meta["name"]).lower(), func)
+        _schedule(sdk_module.setup(), "setup")
+        # manifest-declared names resolved from namespace
+        if manifest["commands"] == ["__sdk__"]:
+            manifest["commands"] = sorted(
+                name for name in handlers
+                if not name.startswith("__")) or ["__sdk__"]
         for cmd in manifest["commands"]:
             if cmd not in handlers:
-                for candidate in (f"command_{cmd}", f"command_{cmd.replace('-', '_')}", cmd):
+                for candidate in (f"command_{cmd}",
+                                  f"command_{cmd.replace('-', '_')}",
+                                  cmd):
                     if callable(namespace.get(candidate)):
                         handlers[cmd] = namespace[candidate]
                         break
@@ -2133,12 +3152,15 @@ class Hotaru(ModuleBase):
         for wname in manifest.get("watchers") or []:
             for candidate in (f"watcher_{wname}", wname):
                 if callable(namespace.get(candidate)):
-                    watchers[str(wname).lower()] = namespace[candidate]
+                    watchers.setdefault(
+                        str(wname).lower(),
+                        ("message", namespace[candidate]))
         for tname, interval in (manifest.get("tasks") or {}).items():
             for candidate in (f"task_{tname}", tname):
                 if callable(namespace.get(candidate)):
                     try:
-                        tasks[str(tname)] = (float(interval), namespace[candidate])
+                        tasks[str(tname)] = (
+                            float(interval), namespace[candidate])
                     except Exception:
                         pass
         subscribers = {}
@@ -2146,61 +3168,271 @@ class Hotaru(ModuleBase):
             for candidate in (f"on_{ename}", f"event_{ename}"):
                 if callable(namespace.get(candidate)):
                     subscribers[str(ename)] = namespace[candidate]
+        for _service, event_name, _secs, func in subscribes:
+            subscribers.setdefault(event_name, func)
+        for parent, _child in subcommands:
+            if parent not in groups and parent not in handlers:
+                raise RuntimeError(
+                    f"Hotaru subcommand: unknown parent {parent}")
         handlers["__watchers__"] = watchers
         handlers["__tasks__"] = tasks
         handlers["__subscribers__"] = subscribers
+        handlers["__subscribes__"] = subscribes
         handlers["__callbacks__"] = callbacks
         handlers["__inlines__"] = inlines
         handlers["__screens__"] = screens
-        handlers["__checks__"] = checks
-        handlers["__sdk_module__"] = _sdk_module
+        handlers["__services__"] = services
+        handlers["__groups__"] = groups
+        handlers["__subcommands__"] = subcommands
+        handlers["__hooks__"] = hooks
+        handlers["__locales__"] = locales
+        handlers["__sdk_module__"] = sdk_module
+        handlers["__cogs__"] = cog_instances
+        self._lifecycle[module_id] = lifecycle
         _cache[module_id] = (_stamp, handlers)
         return handlers
+
+    async def _await_lifecycle(self, module_id: str) -> None:
+        """cog_load/setup are awaited before first dispatch;
+        failures surface instead of being swallowed."""
+        tasks = self._lifecycle.pop(module_id, [])
+        for task in tasks:
+            await task
+
+    async def _unload_module_code(self, module_id: str) -> None:
+        """Stop tasks, cog_unload (reversed), teardown, drop
+        cached code. Errors are logged, unload still proceeds."""
+        self._stop_tasks(module_id)
+        cache = getattr(self, "_code_cache", None) or {}
+        cached = cache.pop(module_id, (None, None))[1]
+        self._lifecycle.pop(module_id, None)
+        if not cached:
+            return
+        sdk_module = cached.get("__sdk_module__")
+        for cog in reversed(cached.get("__cogs__") or []):
+            try:
+                result = cog.cog_unload()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                self.log.warning("Hotaru cog_unload %s: %s",
+                                 module_id, exc)
+        if sdk_module is not None:
+            try:
+                result = sdk_module.teardown()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                self.log.warning("Hotaru teardown %s: %s",
+                                 module_id, exc)
+
+    def _merged_lexicon(self, manifest, handlers):
+        lexicon = dict(manifest.get("lexicon") or {})
+        for lang, phrases in (handlers.get("__locales__")
+                              or {}).items():
+            merged = dict(lexicon.get(lang) or {})
+            if isinstance(phrases, dict):
+                merged.update(phrases)
+            lexicon[lang] = merged
+        return lexicon
+
+    async def _make_ctx(self, event, module_id, manifest, handlers,
+                        args="", command_name=""):
+        attachment = reply_att = reply_msg = None
+        if event is not None:
+            attachment, reply_att, reply_msg = \
+                await _resolve_attachments(event)
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            cache = self._state_cache = {}
+        if module_id not in cache:
+            cache[module_id] = await self._state_all(module_id)
+        return ModuleContext(
+            self, module_id, event, manifest["capabilities"],
+            self._merged_lexicon(manifest, handlers),
+            attachment=attachment, args=args,
+            config=await self._module_config(module_id),
+            reply_attachment=reply_att, reply_message=reply_msg,
+            command_name=command_name)
+
+    async def _dispatch_sdk(self, event, module_id, manifest,
+                            handlers, handler, ctx, raw_args,
+                            invocation):
+        """Upstream dispatcher semantics: rules (check/cooldown/
+        concurrency incl. owner/private/group), before/after/
+        error hooks, typed argument conversion."""
+        rules = list(getattr(handler, "__hotaru_rules__", []))
+        hooks = (handlers.get("__hooks__") or {}).get(
+            id(getattr(handler, "__self__", None))) or {}
+        acquired = []
+        try:
+            for rule, value in rules:
+                if rule == "check":
+                    outcome = value(ctx)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
+                    if not outcome:
+                        raise CheckFailed("check")
+                elif rule == "concurrency":
+                    if not value.acquire(False):
+                        raise CheckFailed("concurrency")
+                    acquired.append(value)
+                elif rule == "cooldown":
+                    count, duration = value
+                    bucket = self._cooldowns.setdefault(
+                        (module_id, handler.__qualname__,
+                         ctx.chat_id, ctx.sender_id),
+                        collections.deque())
+                    now = time.monotonic()
+                    while bucket and bucket[0] <= now - duration:
+                        bucket.popleft()
+                    if len(bucket) >= count:
+                        raise CheckFailed("cooldown")
+                    bucket.append(now)
+                    if len(self._cooldowns) > 4096:
+                        self._cooldowns.pop(
+                            next(iter(self._cooldowns)))
+            if "before" in hooks:
+                result = hooks["before"](ctx)
+                if inspect.isawaitable(result):
+                    await result
+            converted = None
+            if getattr(handler, "__hotaru_sdk__", None):
+                try:
+                    converted = await _typed_args(
+                        handler, ctx, raw_args)
+                except (SDKError, ValueError, TypeError,
+                        OverflowError) as exc:
+                    raise ArgumentError(str(exc)) from exc
+            if converted is not None:
+                pos, named = converted
+                result = handler(ctx, *pos, **named)
+            else:
+                try:
+                    params = [
+                        q for q in inspect.signature(handler)
+                        .parameters.values()
+                        if q.kind in (q.POSITIONAL_ONLY,
+                                      q.POSITIONAL_OR_KEYWORD)]
+                    var = any(
+                        q.kind == q.VAR_POSITIONAL
+                        for q in inspect.signature(handler)
+                        .parameters.values())
+                except (TypeError, ValueError):
+                    params, var = [1, 2], False
+                result = handler(ctx, invocation) \
+                    if (var or len(params) >= 2) else handler(ctx)
+            if inspect.isawaitable(result):
+                result = await result
+            if "after" in hooks:
+                hook_result = hooks["after"](ctx)
+                if inspect.isawaitable(hook_result):
+                    await hook_result
+            return result
+        except Exception as exc:
+            if "error" in hooks:
+                result = hooks["error"](ctx, exc)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+            if isinstance(exc, CheckFailed):
+                return None
+            if isinstance(exc, ArgumentError):
+                text = "Проверь аргументы" \
+                    if ctx.language == "ru" else "Check arguments"
+                if event is not None:
+                    await self._deliver(
+                        event, f"{text} · {exc}", reply=False,
+                        parse_mode=None)
+                return None
+            raise
+        finally:
+            for gate in acquired:
+                gate.release()
 
     async def _run_module_command(self, event: Any, module_id: str,
                                   cmd: str, args: list[str]) -> None:
         entry = self._modules[module_id]
         manifest = entry["manifest"]
         handlers = self._load_module_code(module_id)
+        await self._await_lifecycle(module_id)
+        if module_id not in self._migrated:
+            self._migrated.add(module_id)
+            try:
+                await self._apply_migrations(manifest)
+            except Exception as exc:
+                self.log.warning("Hotaru migrations %s: %s",
+                                 module_id, exc)
         handler = handlers.get(cmd)
         if handler is None:
-            await self.edit(event, f"У модуля нет хендлера {cmd}", as_html=True)
+            await self.edit(event, f"У модуля нет хендлера {cmd}",
+                            as_html=True)
             return
-        attachment, reply_att, reply_msg = \
-            await _resolve_attachments(event)
-        config = await self._module_config(module_id)
-        cache = getattr(self, "_state_cache", None)
-        if cache is None:
-            cache = self._state_cache = {}
-        if module_id not in cache:
-            cache[module_id] = await self._state_all(module_id)
         raw_args = getattr(event, "args", None) or " ".join(args)
-        ctx = ModuleContext(self, module_id, event,
-                            manifest["capabilities"], manifest["lexicon"],
-                            attachment=attachment, args=str(raw_args),
-                            config=config, reply_attachment=reply_att,
-                            reply_message=reply_msg, command_name=cmd)
+        raw_args = str(raw_args)
+        # group/subcommand hierarchy: first word selects child
+        if cmd in (handlers.get("__groups__") or {}):
+            try:
+                words = shlex.split(raw_args)
+            except ValueError:
+                words = raw_args.split()
+            if words:
+                child = (handlers.get("__subcommands__")
+                         or {}).get((cmd, words[0].lower()))
+                if child is not None:
+                    handler = child
+                    raw_args = raw_args.split(None, 1)[1] \
+                        if len(raw_args.split(None, 1)) > 1 else ""
+                    args = args[1:]
+        ctx = await self._make_ctx(event, module_id, manifest,
+                                   handlers, args=raw_args,
+                                   command_name=cmd)
         invocation = types.SimpleNamespace(
             name=cmd, command=cmd, args=tuple(args),
-            raw_args=str(raw_args), chat_id=event.chat_id,
+            raw_args=raw_args, chat_id=event.chat_id,
             sender_id=getattr(event, "sender_id", None),
             message_id=getattr(event, "id", None),
-            prefix=self._p(), attachment=attachment,
-            reply_attachment=reply_att, ctx=ctx)
-        import inspect
-        try:
-            params = [q for q in inspect.signature(handler).parameters.values()
-                      if q.kind in (q.POSITIONAL_ONLY, q.POSITIONAL_OR_KEYWORD)]
-            var = any(q.kind == q.VAR_POSITIONAL
-                      for q in inspect.signature(handler).parameters.values())
-        except (TypeError, ValueError):
-            params, var = [1, 2], False
-        result = handler(ctx, invocation) if (var or len(params) >= 2) else handler(ctx)
-        if asyncio.iscoroutine(result):
-            result = await result
+            prefix=self._p(), attachment=ctx.attachment,
+            reply_attachment=ctx.reply_attachment, ctx=ctx,
+            source="command")
+        result = await self._dispatch_sdk(
+            event, module_id, manifest, handlers, handler, ctx,
+            raw_args, invocation)
         if isinstance(result, str) and result:
             await self._deliver(event, result, reply=False)
 
+    async def _route_screen_inline_callback(
+            self, event, module_id, kind, name, payload=None):
+        """Route collected @screen/@inline/@callback handlers.
+        Screen/inline receive (ctx, invocation); callback the
+        same with the callback payload. Returns handler result
+        or None when the module has no such handler."""
+        entry = self._modules.get(module_id)
+        if not entry or not entry.get("enabled"):
+            return None
+        manifest = entry["manifest"]
+        handlers = self._load_module_code(module_id)
+        await self._await_lifecycle(module_id)
+        store = {"screen": "__screens__", "inline": "__inlines__",
+                 "callback": "__callbacks__"}[kind]
+        handler = (handlers.get(store) or {}).get(str(name).lower())
+        if handler is None:
+            return None
+        ctx = await self._make_ctx(event, module_id, manifest,
+                                   handlers, command_name=name)
+        invocation = types.SimpleNamespace(
+            name=name, command=name, args=(), raw_args="",
+            chat_id=getattr(event, "chat_id", None),
+            sender_id=getattr(event, "sender_id", None),
+            message_id=getattr(event, "id", None),
+            prefix=self._p(), ctx=ctx, source=kind,
+            payload=payload, arg=payload)
+        result = await self._dispatch_sdk(
+            event, module_id, manifest, handlers, handler, ctx,
+            "", invocation)
+        if isinstance(result, str) and result and event is not None:
+            await self._deliver(event, result, reply=False)
+        return result
 
     async def _module_config(self, module_id: str) -> dict[str, Any]:
         entry = self._modules.get(module_id) or {}
@@ -2210,7 +3442,15 @@ class Hotaru(ModuleBase):
             defaults[key] = spec.get("default") if isinstance(spec, dict) else spec
         raw = await self._db_get_module("cfg_", module_id)
         saved = json.loads(raw) if raw else {}
-        return {**defaults, **saved}
+        merged = {**defaults, **saved}
+        for key, spec in schema.items():
+            if key in merged:
+                try:
+                    merged[key] = _validate_config_value(
+                        key, spec, merged[key])
+                except ValueError:
+                    merged[key] = defaults.get(key)
+        return merged
 
     async def _module_config_save(self, module_id: str, config: dict) -> None:
         await self.db.db_set(self.name,
@@ -2218,27 +3458,70 @@ class Hotaru(ModuleBase):
                              json.dumps(config, ensure_ascii=False))
 
     async def _apply_migrations(self, manifest: dict) -> None:
+        """Classic manifest migrations (rename/set_default) plus
+        upstream package migrations/*.py upgrade(ctx), tracked
+        in state _sdk_migrations like upstream."""
+        module_id = manifest["id"]
+        state = await self._state_all(module_id)
         migrations = manifest.get("migrations") or {}
-        if not migrations:
+        if migrations:
+            applied = state.get("__migrations__") or []
+            for name, steps in migrations.items():
+                if name in applied:
+                    continue
+                for step in steps if isinstance(steps, list) else []:
+                    if isinstance(step, dict) and "rename" in step:
+                        old, new_key = step["rename"]
+                        if old in state:
+                            state[new_key] = state.pop(old)
+                    elif isinstance(step, dict) \
+                            and "set_default" in step:
+                        key, value = step["set_default"]
+                        state.setdefault(key, value)
+                applied.append(name)
+            state["__migrations__"] = applied
+            await self._state_save(module_id, state)
+        migrations_dir = self._home() / "modules" / module_id \
+            / "migrations"
+        if not migrations_dir.is_dir():
             return
-        state = await self._state_all(manifest["id"])
-        applied = state.get("__migrations__") or []
-        for name, steps in migrations.items():
-            if name in applied:
+        done = set(state.get("_sdk_migrations") or [])
+        cache = getattr(self, "_state_cache", None)
+        if cache is None:
+            cache = self._state_cache = {}
+        cache[module_id] = state
+        for path in sorted(migrations_dir.glob("*.py")):
+            if path.name in done:
                 continue
-            for step in steps if isinstance(steps, list) else []:
-                if isinstance(step, dict) and "rename" in step:
-                    old, new = step["rename"]
-                    if old in state:
-                        state[new] = state.pop(old)
-                elif isinstance(step, dict) and "set_default" in step:
-                    key, value = step["set_default"]
-                    state.setdefault(key, value)
-            applied.append(name)
-        state["__migrations__"] = applied
-        await self._state_save(manifest["id"], state)
+            source = path.read_text(encoding="utf-8")
+            violations = check_imports(
+                source, manifest["capabilities"])
+            if violations:
+                raise PermissionError("; ".join(violations))
+            namespace = {"__name__": f"hotaru_migration_{path.stem}",
+                         "__file__": str(path)}
+            exec(compile(source, str(path), "exec"), namespace)
+            upgrade = namespace.get("upgrade")
+            if not callable(upgrade):
+                raise RuntimeError(
+                    f"миграция {path.name}: нет upgrade(ctx)")
+            caps = list(manifest["capabilities"])
+            if "state" not in caps:
+                caps.append("state")
+            ctx = ModuleContext(
+                self, module_id, None, caps,
+                manifest.get("lexicon") or {},
+                config=await self._module_config(module_id))
+            result = upgrade(ctx)
+            if inspect.isawaitable(result):
+                await result
+            done.add(path.name)
+            state = cache.get(module_id) or state
+            state["_sdk_migrations"] = sorted(done)
+            await self._state_save(module_id, state)
 
-    async def _publish(self, source_id: str, event_name: str, data: Any) -> int:
+    async def _publish(self, source_id: str, event_name: str,
+                       data: Any) -> int:
         delivered = 0
         for module_id, entry in self._modules.items():
             if module_id == source_id or not entry.get("enabled"):
@@ -2246,18 +3529,34 @@ class Hotaru(ModuleBase):
             manifest = entry["manifest"]
             if "events" not in manifest["capabilities"]:
                 continue
-            if event_name not in (manifest.get("subscribes") or []):
-                continue
             try:
                 handlers = self._load_module_code(module_id)
-                handler = (handlers.get("__subscribers__") or {}).get(event_name)
-                if handler:
-                    ctx = ModuleContext(
-                        self, module_id, None,
-                        manifest["capabilities"], manifest["lexicon"],
-                        config=await self._module_config(module_id))
-                    result = handler(ctx, data)
-                    if asyncio.iscoroutine(result):
+            except Exception:
+                continue
+            subscribed = event_name in (
+                manifest.get("subscribes") or []) or any(
+                ev == event_name for _svc, ev, _s, _f
+                in handlers.get("__subscribes__") or [])
+            if not subscribed:
+                continue
+            # peek/ack queue for @subscribe dispatch
+            queue = self._ext_queues.setdefault(
+                (module_id, event_name), [])
+            queue.append({"id": len(queue) + int(time.time() * 1000),
+                          "event": event_name, "data": data,
+                          "source": source_id})
+            try:
+                handler = (handlers.get("__subscribers__")
+                           or {}).get(event_name)
+                # @subscribe handlers are driven by their poll
+                # loop (peek/ack), not called directly here.
+                direct = handler if event_name in (
+                    manifest.get("subscribes") or []) else None
+                if direct:
+                    ctx = await self._make_ctx(
+                        None, module_id, manifest, handlers)
+                    result = direct(ctx, data)
+                    if inspect.isawaitable(result):
                         await result
                     delivered += 1
             except Exception as exc:
@@ -2275,57 +3574,96 @@ class Hotaru(ModuleBase):
             handlers = self._load_module_code(module_id)
         except Exception:
             return
-        if not (handlers.get("__tasks__")):
-            return
         jobs = []
-        for _name, (interval, func) in (handlers.get("__tasks__") or {}).items():
-            interval = max(10.0, float(interval))
+        for _name, (interval, func) in (
+                handlers.get("__tasks__") or {}).items():
+            # Upstream semantics: declared interval as-is
+            # (no 10s clamp); only guard non-positive values.
+            interval = float(interval)
+            if interval <= 0:
+                interval = 60.0
             async def _loop(func=func, interval=interval):
                 while True:
                     await asyncio.sleep(interval)
                     try:
-                        ctx = ModuleContext(
-                            self, module_id, None,
-                            manifest["capabilities"], manifest["lexicon"],
-                            config=await self._module_config(module_id))
+                        await self._await_lifecycle(module_id)
+                        ctx = await self._make_ctx(
+                            None, module_id, manifest, handlers)
                         result = func(ctx)
-                        if asyncio.iscoroutine(result):
+                        if inspect.isawaitable(result):
                             await result
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self.log.warning("Hotaru task %s: %s", module_id, exc)
+                        self.log.warning("Hotaru task %s: %s",
+                                         module_id, exc)
             jobs.append(asyncio.create_task(_loop()))
-        self._task_jobs[module_id] = jobs
+        for service, event_name, seconds, func in (
+                handlers.get("__subscribes__") or []):
+            async def _sub_loop(service=service,
+                                event_name=event_name,
+                                seconds=max(float(seconds), 0.05),
+                                func=func):
+                while True:
+                    await asyncio.sleep(seconds)
+                    try:
+                        await self._await_lifecycle(module_id)
+                        ctx = await self._make_ctx(
+                            None, module_id, manifest, handlers)
+                        event = await ctx.ext.peek(service,
+                                                   event_name)
+                        if event:
+                            result = func(ctx, event)
+                            if inspect.isawaitable(result):
+                                await result
+                            await ctx.ext.ack(service, event_name,
+                                              event["id"])
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.log.warning(
+                            "Hotaru subscribe %s: %s",
+                            module_id, exc)
+            jobs.append(asyncio.create_task(_sub_loop()))
+        if jobs:
+            self._task_jobs[module_id] = jobs
 
     def _stop_tasks(self, module_id: str) -> None:
         for job in self._task_jobs.pop(module_id, []):
             job.cancel()
 
     async def _run_watchers(self, event: Any) -> None:
+        # Event type as far as RCUB event data allows.
+        if getattr(event, "edited", False) or getattr(
+                event, "is_edit", False):
+            event_type = "edit"
+        elif getattr(event, "action", None) is not None:
+            event_type = "service"
+        else:
+            event_type = "message"
         for module_id, entry in self._modules.items():
             if not entry.get("enabled"):
                 continue
             manifest = entry["manifest"]
             try:
                 handlers = self._load_module_code(module_id)
-                if not (handlers.get("__watchers__")):
+                watchers = handlers.get("__watchers__") or {}
+                if not watchers:
                     continue
-                att, reply_att, reply_msg = \
-                    await _resolve_attachments(event)
-                config = await self._module_config(module_id)
-                for func in (handlers.get("__watchers__") or {}).values():
-                    ctx = ModuleContext(self, module_id, event,
-                                        manifest["capabilities"],
-                                        manifest["lexicon"],
-                                        attachment=att, config=config,
-                                        reply_attachment=reply_att,
-                                        reply_message=reply_msg)
+                await self._await_lifecycle(module_id)
+                for wanted, func in watchers.values():
+                    if wanted not in ("message", event_type, "*",
+                                      None):
+                        continue
+                    ctx = await self._make_ctx(
+                        event, module_id, manifest, handlers)
+                    ctx.invocation_source = event_type
                     result = func(ctx)
-                    if asyncio.iscoroutine(result):
+                    if inspect.isawaitable(result):
                         await result
             except Exception as exc:
-                self.log.warning("Hotaru watcher %s: %s", module_id, exc)
+                self.log.warning("Hotaru watcher %s: %s",
+                                 module_id, exc)
 
     async def _dispatch(self, event: Any, module_id: str, cmd: str,
                         args: list[str]) -> None:
@@ -2480,6 +3818,8 @@ class Hotaru(ModuleBase):
                 return
             manifest = self._modules[module_id]["manifest"]
             if action == "reload":
+                await self._unload_module_code(module_id)
+                self._migrated.discard(module_id)
                 self._start_tasks(module_id)
                 await self.edit(event, f"♻️ {html.escape(module_id)} перезагружен из файла (hot-reload)", as_html=True)
                 return
@@ -2506,9 +3846,21 @@ class Hotaru(ModuleBase):
             raw = await self._db_get_module("cfg_", module_id)
             saved = json.loads(raw) if raw else {}
             try:
-                saved[key] = json.loads(value)
+                parsed = json.loads(value)
             except Exception:
-                saved[key] = value
+                parsed = value
+            schema = (self._modules[module_id]["manifest"]
+                      .get("config_schema") or {})
+            if key in schema:
+                try:
+                    parsed = _validate_config_value(
+                        key, schema[key], parsed)
+                except ValueError as exc:
+                    await self.edit(
+                        event, f"❌ {html.escape(str(exc))}",
+                        as_html=True)
+                    return
+            saved[key] = parsed
             await self.db.db_set(self.name,
                                  self._db_key("cfg_", module_id),
                                  json.dumps(saved, ensure_ascii=False))
@@ -2522,7 +3874,7 @@ class Hotaru(ModuleBase):
                 return
             _manifest = self._modules[module_id]["manifest"]
             if action == "remove":
-                self._stop_tasks(module_id)
+                await self._unload_module_code(module_id)
                 del self._modules[module_id]
                 import shutil as _shutil
                 _shutil.rmtree(self._home() / "modules" / module_id,
@@ -2532,7 +3884,7 @@ class Hotaru(ModuleBase):
                 if action == "enable":
                     self._start_tasks(module_id)
                 else:
-                    self._stop_tasks(module_id)
+                    await self._unload_module_code(module_id)
             _sync = getattr(self, "_rcub_sync_hotaru_module", None)
             if _sync:
                 _sync(_manifest, action == "enable")
@@ -2561,19 +3913,43 @@ class Hotaru(ModuleBase):
             except Exception:
                 kernel_doc = None
             if isinstance(kernel_doc, dict) and kernel_doc.get("id"):
+                graph_fields = [f for f in (
+                    "children", "routes", "wasm", "decide",
+                    "adapters", "formats", "python", "balance",
+                    "fallback", "needs", "limits")
+                    if kernel_doc.get(f)]
+                if graph_fields or kernel_doc.get(
+                        "kernel_api") == 1 and kernel_doc.get(
+                        "id") not in KERNEL_MODES:
+                    raise ValueError(
+                        "это .hkernel апстримного Hotaru "
+                        "(микроядро-граф: "
+                        + ", ".join(graph_fields or ["kernel_api"])
+                        + "): RCUB граф ядер не исполняет и молча "
+                        "не мапит его в режим; поддерживаются "
+                        "только режимы photo/xray/router/compat")
                 order = str(kernel_doc.get("order") or "")
                 mode = {"parallel": "photo", "per_chat": "xray",
                         "serial": "xray"}.get(order)
                 if mode is None:
-                    mode = kernel_doc["id"] if kernel_doc["id"] in KERNEL_MODES else (
-                        "router" if kernel_doc.get("children") else "photo")
+                    mode = kernel_doc["id"] \
+                        if kernel_doc["id"] in KERNEL_MODES else None
+                if mode is None:
+                    raise ValueError(
+                        "неизвестное ядро %s: поддерживаются "
+                        "photo/xray/router/compat"
+                        % kernel_doc["id"])
                 manifest = {"id": str(kernel_doc["id"]),
                             "name": mode, "kernel": kernel_doc}
             else:
-                manifest, _sources = self._unpack_bundle(data) \
-                    if data[:4] in (b"PK\x03\x04", b"\x28\xb5\x2f\xfd") \
-                    or data[:2] == b"\x1f\x8b" else (
-                        parse_classic_manifest(data.decode("utf-8")), {})
+                if data[:4] in (b"PK\x03\x04",
+                                b"\x28\xb5\x2f\xfd") \
+                        or data[:2] == b"\x1f\x8b":
+                    manifest, _sources, _files = \
+                        self._unpack_bundle(data)
+                else:
+                    manifest = parse_classic_manifest(
+                        data.decode("utf-8"))
             mode = str(manifest.get("name") or "").lower()
             if mode not in KERNEL_MODES:
                 mode = next((m for m in KERNEL_MODES
@@ -2692,29 +4068,65 @@ class Hotaru(ModuleBase):
                     module_dir = self._home() / "modules" / module_id
                     module_dir.mkdir(parents=True, exist_ok=True)
                     for name, source in sources.items():
-                        rel = Path(name)
-                        if rel.is_absolute() or ".." in rel.parts or rel.suffix != ".py":
+                        try:
+                            safe = _safe_package_path(name)
+                        except ValueError:
                             continue
-                        target = module_dir / rel
-                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target = module_dir / safe
+                        target.parent.mkdir(parents=True,
+                                            exist_ok=True)
                         target.write_text(source, encoding="utf-8")
+                for module_id, files in (payload.get("files") or {}).items():
+                    if module_id not in restored:
+                        continue
+                    module_dir = self._home() / "modules" / module_id
+                    module_dir.mkdir(parents=True, exist_ok=True)
+                    for name, encoded in files.items():
+                        try:
+                            safe = _safe_package_path(name)
+                            blob = base64.b64decode(encoded)
+                        except Exception:
+                            continue
+                        target = module_dir / safe
+                        target.parent.mkdir(parents=True,
+                                            exist_ok=True)
+                        target.write_bytes(blob)
+                for module_id in restored:
+                    await self._unload_module_code(module_id)
+                    if restored[module_id].get("enabled"):
+                        self._start_tasks(module_id)
                 await self.edit(event, "✅ Бэкап восстановлен", as_html=True)
                 return
         sources: dict[str, dict[str, str]] = {}
+        files_b64: dict[str, dict[str, str]] = {}
         for module_id in self._modules:
             module_dir = self._home() / "modules" / module_id
-            sources[module_id] = {
-                p.name: p.read_text(encoding="utf-8", errors="replace")
-                for p in module_dir.glob("*.py")}
+            sources[module_id] = {}
+            files_b64[module_id] = {}
+            if module_dir.is_dir():
+                for path in sorted(module_dir.rglob("*")):
+                    if not path.is_file() \
+                            or "files" in path.parts \
+                            or "workspace" in path.parts:
+                        continue
+                    rel = str(path.relative_to(module_dir))
+                    if path.suffix == ".py":
+                        sources[module_id][rel] = path.read_text(
+                            encoding="utf-8", errors="replace")
+                    else:
+                        files_b64[module_id][rel] = \
+                            base64.b64encode(
+                                path.read_bytes()).decode()
         payload = json.dumps(
-            {"format": 1, "modules": self._modules, "sources": sources},
+            {"format": 2, "modules": self._modules,
+             "sources": sources, "files": files_b64},
             ensure_ascii=False).encode()
         blob = hbk_encrypt(payload, password)
         path = self._home() / f"hotaru-{int(time.time())}.hbk"
         path.write_bytes(blob)
         await self.client.send_file(
             event.chat_id, str(path), force_document=True,
-            caption="🔐 Hotaru backup (.hbk, потоковое шифрование)")
+            caption="🔐 Hotaru backup RCUB (.hbk/HBKM1; с апстримным Hotaru не совместим)")
 
     # ------------------------------------------------------------ dash/botfather/update
     @command("hdash", doc_ru="Панель Hotaru")

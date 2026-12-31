@@ -1,6 +1,6 @@
 # mcub compat — stable
 
-Status: **stable** (v2.4.25). Class + functional module styles,
+Status: **stable** (v2.4.26). Class + functional module styles,
 Register introspection/invoke/watcher gating, ModuleConfig UI items
 (positional args, Group nesting, show_if, owner-resolved callables),
 validator parity with the original, callback arity
@@ -44,3 +44,23 @@ Audit `audit_full/07-mcub-compat.md` P0 status:
   modules.
 - P0-4 db/config writes are atomic (tmp + fsync + rename + dir
   fsync) with `0600` permissions.
+
+2.4.26 audit (vs mcub-fork clone): `kernel_proxy` gained
+`get_module_kernel/client/config/db/register`, `EventProxy` +
+`wrap_event_for_module` (event.client is the per-module proxy);
+`loader.security` gained the record types
+(`EventSecurityMeta/SecurityChatRules/SecurityChatDecision/
+SecurityChats/SecurityHandler/SecurityId/VALID_PERMISSIONS`);
+`core.kernel.Kernel` is the real kernel type;
+`hikka_compat.client` resolves; the honest tree is complete
+(`core.modules.*` system modules, `core.web.plugins.*`,
+`core.lib.base.telegram_backend`); `mcub_utils.utils.strings`
+gained `reload_packs/get_available_locales`,
+`mcub_utils.utils.get_lang` is real, and
+`mcub_utils.utils.{security,arg_parser,tg_emoji}` are
+honest-missing. `core.version` carries `parse/InvalidVersion`
+(merged back after the tetko compat re-registers it).
+Residuals: system-module internals, `core_inline.api.*` /
+bot/manager, scheduler and repository/archive remain
+honest-missing (Rust-owned); `get_module_*` never returns the
+raw kernel/client even for `is_system=True` (P0-2 isolation).

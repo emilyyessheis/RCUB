@@ -2,8 +2,11 @@
 
 Ataraxia (git.break.wtf/xenside/ataraxia, Hikka API) compat:
 `ataraxia.loader/utils/security/validators/types/inline/geek/
-translations/main/version/libraries` + `ataraxia.inline.screens.Screen`,
-`ataraxia.inline.manager.InlineManager`, `ataraxiatl` alias.
+translations/main/version/libraries` + the ataraxia-only tree
+`ataraxia.database/log/pointers/client/dispatcher`,
+`ataraxia.inline.{bot,botapi,convert,errors,events,form,guest,
+list,utils,screens,manager,core}`, `ataraxia.utils.*` submodules,
+`ataraxiatl` alias.
 
 Loaded by the sidecar from `compats/ataraxia/compat.py`
 (written by Rust from `src/compats/ataraxia/`).
@@ -13,22 +16,62 @@ hikka/heroku/elys): `Module/Library/tds/command/watcher/
 inline_handler/callback_handler/loop/tag/on/raw_handler/
 debug_method/placeholder/ModuleConfig/ConfigValue/ConfigCategory/
 Command/InlineMessage/InlineCall/validators/need_update/ratelimit/
-owner/sudo/support/group_*/pm/unrestricted/inline_everyone/
+owner/group_*/pm/unrestricted/inline_everyone/
 guest_command/bot_command/get_commands/get_inline_handlers/
 get_callback_handlers/get_watchers/get_guest_handlers/
 get_bot_handlers/CoreOverwriteError/CoreUnloadError/
-VALID_PIP_PACKAGES/USER_INSTALL/import_lib`.
-`loader.security is ataraxia.security`. Validators are the full
-set (`MultiChoice/EntityLike/Union/RandomLink/Secret/...`).
-Unknown `ataraxia.<xyz>` is an honest `ImportError`, not a stub.
+VALID_PIP_PACKAGES/USER_INSTALL/import_lib`, plus ataraxia-only
+`Database/Placeholder/stop_placeholder/get_module_hash/Screen/
+InlineManager`. `loader.security is ataraxia.security`. Validators
+are the full set (`MultiChoice/EntityLike/Union/RandomLink/
+Secret/...`). Unknown `ataraxia.<xyz>` is an honest `ImportError`,
+not a stub.
+
+Identity/semantics: `ataraxia.version.__version__ == "Rise"` (with
+`branch/commit/commit_full`), `ataraxia.main.BASE_DIR/BASE_PATH/
+CONFIG_PATH` point at the RCUB data dir, `LATIN_MOCK` is the
+upstream list. `security.sudo/support` are deprecated no-ops like
+upstream, `security.ALL == (1 << 13) - 1` (excludes EVERYONE),
+`security.BITMAP` has no SUDO/SUPPORT — scoped to the ataraxia
+modules only, other frameworks keep the shared surface.
+`types.ataraxiaReplyMarkup` is the upstream typing union,
+`types.get_guest_handlers` mirrors the loader one.
+`utils.is_up_to_date` is async and `utils.get_version_raw()`
+returns `"Rise"` on the ataraxia utils module.
+
+Database/log/client/dispatcher: `database.Database(client)` and
+`client.CustomTelegramClient(...)` return the sidecar singletons;
+`db.store_asset/fetch_asset/ensure_content_channel/flush/update`
+work over the `ataraxia.forums` content channel recorded in the
+db (honest `NoAssetsChannel/NoContentChannel` without one).
+`log.ataraxiaException.from_exc_info`, `TelegramLogsHandler`
+(buffering, `dumps()`), `getlines/override_text/init` are real;
+`init()` attaches to the ataraxia logger only. `dispatcher.
+CommandDispatcher` exposes the shared `SecurityChecker` as
+`.security`.
+
+Inline bot: `self.inline.bot` is a Bot-API-shaped facade
+(`invoke/send_message/send_photo/.../edit_message_*/
+delete_message(s)/forward_message/copy_message/pin_chat_message/
+get_me/get_chat/get_chat_member/ban/unban/restrict_chat_member/
+set_my_commands/...`) routing through the sidecar client;
+`answer_callback_query/answer_inline_query/answer_guest_query/
+answer_web_app_query/get_file` raise `NotImplementedError` (no
+Bot API transport). `inline.botapi` objects are real attribute
+holders with upstream fields. `inline.convert` implements the
+inline-message-id codecs and `markup_from_tl`; TL-shaped helpers
+raise honestly. `answer_guest` forwards photo/gif/video/ttl/
+on_unload/force_me/always_allow/disable_security to `form()`.
 
 Screen (`ataraxia.inline.screens.Screen`, also
 `ataraxia.inline.Screen` / `from ..inline.screens import Screen`):
 `add/table/row/keyboard/footer/tap/copy/badge/details/quote/image/
 key/button/input/copy_button/label/back/close/pager/page/plain/
-html/body/markup/source/warn/icon/fallback/t`, `toast`, `premium`.
-Labels/values/cells/attrs are HTML-escaped (rich bodies of
-`details/quote/add` are module-composed HTML and pass through).
+html/body/markup/source/warn/icon/fallback/t`, `toast`, `premium`,
+plus module helpers `escape/attr/plural/to_rich/strip_tags/
+to_plain/fit_keyboard` and `COPY_LIMIT/ROW_LIMIT/KEYBOARD_LIMIT/
+STYLES`. Labels/values/cells/attrs are HTML-escaped (rich bodies
+of `details/quote/add` are module-composed HTML and pass through).
 `tap(..., *args, kwargs={...}, force_me=, always_allow=,
 allow_user=)` and `input(..., *args, kwargs={...})` deliver
 args/kwargs to the handler. `footer()` appends a working Close
@@ -48,10 +91,17 @@ incompatibility with upstream "guest for everyone", not parity.
 Examples: `examples/guest-bot/ataraxia_guest_bot.py`,
 `examples/ataraxia-screen/ataraxia_screen.py`.
 
-`icon()` renders material-emoji premium icons (tg-emoji when
-premium, plain fallback otherwise), `fallback()` the plain emoji,
-`t()` looks keys up in the langpacks. Known gaps: `table(keys=True)`
-marks the first cell of each row (upstream semantics unverified),
-raw TL is limited to the Rust match arms (incl.
-`bots.CheckUsernameRequest`), raw errors arrive as strings, not
-typed `ataraxiatl.errors.*` classes.
+Relative imports share one `rcub_modules.*` namespace across
+frameworks: ataraxia-only names (`client`, `inline.screens/
+manager/bot/botapi/convert/errors/guest/core`) mirror there;
+`database/log/pointers/dispatcher` and `inline.list/utils/events/
+form` relative imports land on the elys-owned mirrors (same
+proxy-backed surface, `ataraxiaException`/`flush_all` added).
+Absolute `ataraxia.*` imports always get ataraxia objects.
+
+Known gaps: `table(keys=True)` marks the first cell of each row
+(upstream semantics unverified), raw TL is limited to the Rust
+match arms (incl. `bots.CheckUsernameRequest`), raw errors arrive
+as strings, not typed `ataraxiatl.errors.*` classes, `utils.
+set_avatar` raises `NotImplementedError`, `inline.bot` is `None`
+until the inline bot username is known to the sidecar.

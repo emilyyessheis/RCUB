@@ -899,10 +899,16 @@ class TetkoDispatcher:
         self._prefix = value
 
     async def handle_message(self, client, event):
-        return None
+        # Dispatch is owned by the RCUB kernel/sidecar; a silent
+        # no-op would fake successful handling.
+        raise NotImplementedError(
+            "core.tetko.dispatcher: message dispatch is owned "
+            "by RCUB, not callable from modules")
 
     async def handle_callback(self, client, event):
-        return None
+        raise NotImplementedError(
+            "core.tetko.dispatcher: callback dispatch is owned "
+            "by RCUB, not callable from modules")
 
 
 class TetkoModuleLoader:
@@ -995,6 +1001,21 @@ class TetkoKernel:
             return
         await self.client.send_message(self.log_chat_id, text,
                                        parse_mode="html")
+
+    def start(self, *args, **kwargs):
+        raise RuntimeError(
+            "core.tetko.kernel.start: lifecycle is owned by "
+            "the RCUB kernel")
+
+    def stop(self, *args, **kwargs):
+        raise RuntimeError(
+            "core.tetko.kernel.stop: lifecycle is owned by "
+            "the RCUB kernel")
+
+    def setup_mcub_inline(self, *args, **kwargs):
+        raise NotImplementedError(
+            "core.tetko.kernel.setup_mcub_inline is not "
+            "available in RCUB compat")
 
     def __getattr__(self, name):
         # Anything else TETKO kernel-shaped falls through to the
@@ -1186,6 +1207,42 @@ class _TetkoUi:
         _log(str(msg))
 
 
+
+def _tetko_is_mcub_module(code):
+    """loader.is_mcub_module (mcub_compat/detector.py): tetko
+    markers win, then mcub imports, then ModuleBase subclass."""
+    if not code:
+        return False
+    text = str(code)
+    if "core.tetko" in text:
+        return False
+    if ("core.lib.loader" in text or "mcub_utils" in text
+            or "core_inline" in text):
+        return True
+    return "ModuleBase" in text
+
+
+async def _tetko_load_mcub_module(*args, **kwargs):
+    raise NotImplementedError(
+        "core.tetko.loader.load_mcub_module: install modules "
+        "via .im in RCUB")
+
+
+def _tetko_bump_version(version=None):
+    """core.version.bump_version: build+1, carry at 20."""
+    if version is None:
+        version = _TETKO_KERNEL_VERSION
+    parts = [int(x) for x in str(version).split(".")]
+    while len(parts) < 4:
+        parts.append(0)
+    parts[3] += 1
+    for index in range(3, 0, -1):
+        if parts[index] >= 20:
+            parts[index] = 0
+            parts[index - 1] += 1
+    return ".".join(str(part) for part in parts)
+
+
 def register_tetko_compat(shared):
     shell_mod = _make_module(
         "core.tetko.shell", FALLBACK_USER="user",
@@ -1228,7 +1285,8 @@ def register_tetko_compat(shared):
         db_del=tetko_db_del, db_list=tetko_db_list,
         db_clear=tetko_db_clear, shell=shell_mod, ui=ui_mod,
         **exceptions)
-    _make_module("core.tetko.module", Module=TetkoModule)
+    _make_module("core.tetko.module", Module=TetkoModule,
+                 ModuleConfig=TetkoModuleConfig)
     _make_module(
         "core.tetko.decorators", command=tetko_command,
         watcher=tetko_watcher, callback=tetko_callback,
@@ -1242,14 +1300,36 @@ def register_tetko_compat(shared):
         db_del=tetko_db_del, db_list=tetko_db_list,
         db_clear=tetko_db_clear)
     _make_module("core.tetko.context", Context=TetkoContext)
-    _make_module("core.tetko.registry", Registry=TetkoRegistry,
-                 Command=TetkoCommand)
-    _make_module("core.tetko.loader",
-                 ModuleLoader=TetkoModuleLoader)
+    _make_module(
+        "core.tetko.registry", Registry=TetkoRegistry,
+        Command=TetkoCommand,
+        CommandRegistrationError=TetkoCommandRegistrationError,
+        ModuleRegistrationError=TetkoModuleRegistrationError)
+    _make_module(
+        "core.tetko.loader", ModuleLoader=TetkoModuleLoader,
+        Module=TetkoModule, Command=TetkoCommand,
+        Registry=TetkoRegistry,
+        ModuleLoadError=TetkoModuleLoadError,
+        ModuleNotFoundError=TetkoModuleNotFoundError,
+        ModuleValidationError=TetkoModuleValidationError,
+        is_mcub_module=_tetko_is_mcub_module,
+        load_mcub_module=_tetko_load_mcub_module)
     _make_module("core.tetko.dispatcher",
-                 EventDispatcher=TetkoDispatcher)
-    _make_module("core.tetko.kernel", Kernel=TetkoKernel)
-    _make_module("core.tetko.inline", Inline=TetkoInline)
+                 EventDispatcher=TetkoDispatcher,
+                 Context=TetkoContext, Registry=TetkoRegistry)
+    _make_module(
+        "core.tetko.kernel", Kernel=TetkoKernel,
+        Context=TetkoContext, Registry=TetkoRegistry,
+        EventDispatcher=TetkoDispatcher,
+        ModuleLoader=TetkoModuleLoader)
+    _make_module(
+        "core.tetko.inline", Inline=TetkoInline,
+        KeyboardButtonCallback=globals().get(
+            "_tl_type_class", lambda name: None)(
+                "KeyboardButtonCallback"),
+        KeyboardButtonSwitchInline=globals().get(
+            "_tl_type_class", lambda name: None)(
+                "KeyboardButtonSwitchInline"))
     _make_module("core.tetko.inline_manager",
                  InlineManager=TetkoInlineManager)
     _make_module("core.tetko.exceptions", **exceptions)
@@ -1260,13 +1340,27 @@ def register_tetko_compat(shared):
         check_compat=_tetko_check_compat)
     _make_module("core.tetko.log_handler", honest=True)
     _make_module("core.tetko.bot", honest=True)
+    # Upstream mcub_compat subpackage: honest-missing tree
+    # (RCUB's own mcub compat is the implementation), except
+    # detector.is_mcub_module which is real above.
+    _make_module("core.tetko.mcub_compat", package=True,
+                 honest=True)
+    _make_module("core.tetko.mcub_compat.detector",
+                 is_mcub_module=_tetko_is_mcub_module)
+    for _name in ("callback_dispatch", "config_ui",
+                  "fake_package", "inline_shim", "kernel_proxy",
+                  "loader", "module_base", "module_config",
+                  "register_shim"):
+        _make_module("core.tetko.mcub_compat." + _name,
+                     honest=True)
     # core.version: TETKO kernel version surface (MCUB registered
     # it honest with RCUB __version__; TETKO modules read the
     # tetko kernel version here).
     _make_module(
         "core.version", __version__=_TETKO_KERNEL_VERSION,
         VERSION=_TETKO_KERNEL_VERSION,
-        VersionManager=TetkoVersionManager)
+        VersionManager=TetkoVersionManager,
+        bump_version=_tetko_bump_version)
     # Top-level alias some forks use.
     _make_module("tetko", package=True, Module=TetkoModule,
                  command=tetko_command, watcher=tetko_watcher,
