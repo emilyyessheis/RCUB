@@ -105,3 +105,24 @@ match arms (incl. `bots.CheckUsernameRequest`), raw errors arrive
 as strings, not typed `ataraxiatl.errors.*` classes, `utils.
 set_avatar` raises `NotImplementedError`, `inline.bot` is `None`
 until the inline bot username is known to the sidecar.
+
+Completeness pass (2.4.27): def-level probe against the upstream
+clone covers 874/875 public names across `ataraxia.*` (the one
+miss is `utils.__all__`-style `*`), including import-leak names
+(TL types/errors, botapi objects, stdlib re-exports, sibling
+modules). Added for real: `utils.output` Block/Output/deliver/
+pages/rich_pages/send_file, `inline.list.Pages`, Bot API file_id
+encode/decode + DOCUMENT_TYPES, `inline.token_obtainment`
+(constants, check_bot_username via bots.CheckUsernameRequest),
+`_cache` read/write, `_internal` (uv_path/fw_protect real;
+restart/die honest NotImplementedError — kernel-owned), loader
+UNSUPPORTED_PACKAGES/drop_unsupported/unsupported_import/
+pip_install/native_import/patched_import/set_data_root/uv_path,
+security mask_key/get_mask/set_mask/resolve_id/PUBLIC_PERMISSIONS,
+Module.ataraxia_* handler properties, client force_get_entity/
+get_perms_cached/get_fullchannel/get_fulluser + cache dicts,
+main device-profile generation, types wrap/syncwrap/StringLoader.
+Honest errors, not silent fakes: TokenObtainment.obtain
+(BotFather conversation not run; kernel provisions the inline
+bot), InlineManager.stop, inline.bot widget methods,
+_reference_finder.replace_all_refs, main.save_app/raise_auth.

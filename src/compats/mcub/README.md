@@ -1,6 +1,6 @@
 # mcub compat — stable
 
-Status: **stable** (v2.4.27). Class + functional module styles,
+Status: **stable** (v2.4.28). Class + functional module styles,
 Register introspection/invoke/watcher gating, ModuleConfig UI items
 (positional args, Group nesting, show_if, owner-resolved callables),
 validator parity with the original, callback arity
@@ -64,3 +64,23 @@ Residuals: system-module internals, `core_inline.api.*` /
 bot/manager, scheduler and repository/archive remain
 honest-missing (Rust-owned); `get_module_*` never returns the
 raw kernel/client even for `is_system=True` (P0-2 isolation).
+
+Completion pass (2.4.27): probe vs mcub-fork clone — public defs
+139/139, upstream core imports 287/335 with 0 missing and 48
+honest (kernel internals only: core.kernel.standard/test_kernel,
+core.lib.base.*, kernel_* mixins, loader
+dispatcher/repository/archive/protection/loader, mixin.*,
+time.scheduler, web.app/auth, core_inline.bot, lib.script —
+Rust-owned). Implemented for real: `core_inline.api(.core/.inline)`
+result/button builders, InlineButton/InlineKeyboard/CodeInline,
+inline callback registry, handlers inline-id waiters,
+`core_inline.lib(.manager).InlineManager`, `core_inline.strings`,
+`core.lib.loader.hikka_compat.*` mapped onto the live hikka
+compat objects (config/decorators/types/inline_types/
+inline_utils/proxies/runtime/geek/translat/dependencies/
+fake_package detection; load/unload honest), `loader.validators`,
+pure `core.lib.utils.{colors,case_insensitive,event_helpers,
+logger,key_guard,profiler,cache_purger}`, and mcub_utils pure
+submodules `platform/html_parser/message_helpers/emoji_parser/
+custom_placeholders/security/arg_parser/tg_emoji/restart`
+(restart_kernel/git_verify honest: kernel-owned).

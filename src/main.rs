@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.27";
+const VERSION: &str = "2.4.28";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2839,8 +2839,9 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
                     cmd, arg, &format!("{prefix}im {arg}"), chat_id,
                     st.owner_id(), msg.id() as i64, message_json(msg)).await {
                     render_py_outputs(client, msg, st, outputs).await;
-                    py.refresh_meta().await;
-                    sync_man_meta(st);
+                    if py.refresh_meta().await {
+                        sync_man_meta(st);
+                    }
                     return;
                 }
             }
@@ -2899,8 +2900,9 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
                 cmd, "", &format!("{prefix}im"), chat_id,
                 st.owner_id(), msg.id() as i64, message_json(msg)).await {
                 render_py_outputs(client, msg, st, outputs).await;
-                py.refresh_meta().await;
-                sync_man_meta(st);
+                if py.refresh_meta().await {
+                    sync_man_meta(st);
+                }
                 return;
             }
         }
@@ -3007,8 +3009,9 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
                 "ld", "", &format!("{prefix}im"), chat_id,
                 st.owner_id(), msg.id() as i64, message_json(msg)).await {
                 render_py_outputs(client, msg, st, outputs).await;
-                py.refresh_meta().await;
-                sync_man_meta(st);
+                if py.refresh_meta().await {
+                    sync_man_meta(st);
+                }
                 return;
             }
         }
@@ -5036,36 +5039,15 @@ async fn async_main() -> R<()> {
         }
     }
     let _ = &web_handle;
-    if cfg.inline_bot_token.is_none() && std::env::var("RCUB_NO_INLINE_PROVISION").is_err() {
-        let opts = inline::ProvisionOptions { username: cfg.inline_bot_username.clone(), ..Default::default() };
-        let res = inline::provision_bot(Some(&client), opts).await;
-        if res.success {
-            cfg.inline_bot_token = res.token.clone();
-            cfg.inline_bot_username = res.username.clone();
-            save_config(&cfg);
-            
-        } else {
-            println!(" [booting]: inline bot provision failed: {}", res.message);
-        }
-    }
+    // Inline-bot provisioning (BotFather round-trips) used to
+    // block boot before State/commands existed when no token was
+    // configured; it now runs deferred after State is up (below).
+    let need_inline_provision = cfg.inline_bot_token.is_none()
+        && std::env::var("RCUB_NO_INLINE_PROVISION").is_err();
     *ctx.bot_username.lock().await = cfg.inline_bot_username.clone();
     let inline_token = cfg.inline_bot_token.clone();
     let inline_uname = cfg.inline_bot_username.clone();
     inline_shared.set_bot_username(inline_uname.clone());
-    if inline_rx.is_none() {
-        // Token arrived via provisioning above: start polling now.
-        if let Some(token) = inline_token.clone() {
-            let (tx, rx) =
-                tokio::sync::mpsc::unbounded_channel::<inline::InlineEvent>();
-            inline_rx = Some(rx);
-            let shared = Arc::clone(&inline_shared);
-            let uname = inline_uname.clone();
-            tokio::spawn(async move {
-                let _ = inline::run_inline_bot_shared(
-                    token, uname, tx, shared).await;
-            });
-        }
-    }
     let st = Arc::new(State {
         cfg: tokio::sync::Mutex::new(cfg),
         start: Instant::now(),
@@ -5095,6 +5077,55 @@ async fn async_main() -> R<()> {
                 // every other inline query/callback behind it.
                 let token = token.clone();
                 let st = Arc::clone(&st_inline);
+                tokio::spawn(async move {
+                    handle_inline_event(&token, &st, ev).await;
+                });
+            }
+        });
+    }
+    if need_inline_provision {
+        let st_prov = Arc::clone(&st);
+        let client_prov = client.clone();
+        tokio::spawn(async move {
+            let username = st_prov.cfg.lock().await
+                .inline_bot_username.clone();
+            let opts = inline::ProvisionOptions {
+                username, ..Default::default() };
+            let res = inline::provision_bot(
+                Some(&client_prov), opts).await;
+            if !res.success {
+                println!(" [booting]: inline bot provision failed: {}",
+                         res.message);
+                return;
+            }
+            let token = match res.token.clone() {
+                Some(t) => t,
+                None => return,
+            };
+            {
+                let mut c = st_prov.cfg.lock().await;
+                c.inline_bot_token = res.token.clone();
+                c.inline_bot_username = res.username.clone();
+                save_config(&c);
+            }
+            *st_prov.ctx.bot_username.lock().await =
+                res.username.clone();
+            st_prov.inline_shared
+                .set_bot_username(res.username.clone());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<
+                inline::InlineEvent>();
+            {
+                let shared = Arc::clone(&st_prov.inline_shared);
+                let uname = res.username.clone();
+                let token_poll = token.clone();
+                tokio::spawn(async move {
+                    let _ = inline::run_inline_bot_shared(
+                        token_poll, uname, tx, shared).await;
+                });
+            }
+            while let Some(ev) = rx.recv().await {
+                let token = token.clone();
+                let st = Arc::clone(&st_prov);
                 tokio::spawn(async move {
                     handle_inline_event(&token, &st, ev).await;
                 });
@@ -14085,13 +14116,14 @@ async fn sync_prefix(st: &State, prefix: &str) {
 fn sync_man_meta(st: &State) {
     if let Some(py) = &st.py {
         let mut names = py.modules();
-        for m in py.command_meta() {
+        let command_meta = py.command_meta();
+        for m in &command_meta {
             if !names.iter().any(|n| n.eq_ignore_ascii_case(&m.module)) {
                 names.push(m.module.clone());
             }
         }
         system::set_user_modules(names);
-        system::set_user_command_meta(py.command_meta().into_iter().map(|m| {
+        system::set_user_command_meta(command_meta.into_iter().map(|m| {
             system::UserCommandMeta {
                 name: m.name, module: m.module, stem: m.stem,
                 channel: m.channel,
@@ -18420,8 +18452,9 @@ async fn dlm_cmd_main(
                     st.owner_id(), msg.id() as i64, message_json(msg)).await
                 {
                     render_py_outputs(client, msg, st, outputs).await;
-                    py.refresh_meta().await;
-                    sync_man_meta(st);
+                    if py.refresh_meta().await {
+                        sync_man_meta(st);
+                    }
                     return;
                 }
             }
@@ -21806,8 +21839,9 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                     cb.inline_message_id.as_deref(),
                 )
                 .await;
-            py.refresh_meta().await;
-            sync_man_meta(st);
+            if py.refresh_meta().await {
+                sync_man_meta(st);
+            }
             let target = match (&cb.inline_message_id, cb.chat_id, cb.message_id) {
                 (Some(id), _, _) => Some(inline::EditTarget::InlineMessage(id.clone())),
                 (None, Some(chat_id), Some(message_id)) => {

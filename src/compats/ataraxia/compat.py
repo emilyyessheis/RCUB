@@ -1447,6 +1447,1512 @@ def _git_extra_attrs():
 
 
 
+# ------------------------------------------------------------------
+# completeness pass: upstream names/semantics the shared surface
+# and the tree above do not provide yet. Real implementations
+# where RCUB has the transport; honest errors where it does not
+# (BotFather token obtainment, process restart, widget queries).
+# ------------------------------------------------------------------
+
+def _honest_async(name, why):
+    async def raiser(*args, **kwargs):
+        raise NotImplementedError(
+            "ataraxia.%s is not implemented in RCUB compat (%s)"
+            % (name, why))
+    return raiser
+
+
+def _honest_sync(name, why):
+    def raiser(*args, **kwargs):
+        raise NotImplementedError(
+            "ataraxia.%s is not implemented in RCUB compat (%s)"
+            % (name, why))
+    return raiser
+
+
+def _tl_type(name):
+    for mod_name in ("ataraxiatl.tl.types", "ataraxiatl.tl",
+                     "ataraxiatl.types", "ataraxiatl"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, name):
+            return getattr(mod, name)
+    return None
+
+
+def _output_classes():
+    """ataraxia.utils.output Block/Output + deliver (executor and
+    user modules render command output through these)."""
+    import dataclasses as _dc
+    import io as _io
+
+    TEXT_LIMIT = 4096
+    CAPTION_LIMIT = 1024
+    PAGE_ROOM = 3900
+    RICH_ROOM = 32000
+    MIN_PAGE = 1000
+    HEAD_LIMIT = 1500
+    FILENAME = "command_result.txt"
+
+    def length(text):
+        return len(_screen_strip_tags(text))
+
+    def fits(text, limit=TEXT_LIMIT):
+        return length(text) < limit
+
+    def utf16(text):
+        return len(str(text).encode("utf-16-le")) // 2
+
+    def rich_cost(text):
+        return utf16(_screen_escape(text))
+
+    def _cut(line, size, cost):
+        start = 0
+        while start < len(line):
+            end = min(len(line), start + size)
+            while (weight := cost(line[start:end])) > size \
+                    and end - start > 1:
+                end = start + max(1, (end - start) * size // weight)
+            yield line[start:end], weight
+            start = end
+
+    @_dc.dataclass
+    class Block:
+        title: str
+        text: str
+        lang: str = ""
+        emoji: tuple = (None, "")
+
+    @_dc.dataclass
+    class Output:
+        plain: str
+        head: list = _dc.field(default_factory=list)
+        body: list = _dc.field(default_factory=list)
+        footer: list = _dc.field(default_factory=list)
+
+        def pages(self, size, cost=len):
+            pages, page, room = [], [], size
+            for block in self.body:
+                buf, used = "", 0
+                for line in block.text.splitlines(keepends=True):
+                    for part, weight in _cut(line, size, cost):
+                        if used + weight > room:
+                            if buf:
+                                page.append((block, buf.rstrip("\n")))
+                            pages.append(page)
+                            page, room, buf, used = [], size, "", 0
+                        buf += part
+                        used += weight
+                if buf or not block.text:
+                    page.append((block, buf.rstrip("\n")))
+                    room -= used
+            if page or not pages:
+                pages.append(page)
+            return pages
+
+        def file_text(self, head=False):
+            blocks = (self.head if head else []) + self.body
+            if len(blocks) == 1:
+                return blocks[0].text
+            return "\n\n".join(
+                "── %s ──\n%s" % (b.title, b.text) for b in blocks)
+
+        @staticmethod
+        def emoji(emoji, premium):
+            emoji_id, char = emoji
+            if premium and emoji_id:
+                return ('<tg-emoji emoji-id="%s">%s</tg-emoji>'
+                        % (emoji_id, char))
+            return char
+
+        def block(self, block, text, premium):
+            title = " ".join(filter(None, [
+                self.emoji(block.emoji, premium),
+                "<b>%s</b>" % _screen_escape(block.title)]))
+            cls = (' class="language-%s"' % _screen_escape(block.lang)
+                   if block.lang else "")
+            return "%s\n<pre><code%s>%s</code></pre>" % (
+                title, cls, _screen_escape(text))
+
+        def render(self, segments=None, *, premium=False,
+                   head_limit=None, extra=""):
+            parts = []
+            for block in self.head:
+                text = block.text
+                if head_limit and len(text) > head_limit:
+                    text = text[:head_limit] + "…"
+                parts.append(self.block(block, text, premium))
+            for block, text in (segments if segments is not None
+                                else [(b, b.text) for b in self.body]):
+                parts.append(self.block(block, text, premium))
+            footer = "\n".join(
+                "%s <b>%s:</b> <code>%s</code>" % (
+                    self.emoji(emoji, premium),
+                    _screen_escape(label), _screen_escape(value))
+                for emoji, label, value in self.footer)
+            if footer:
+                parts.append(footer)
+            if extra:
+                parts.append(extra)
+            return "\n".join(parts)
+
+        def caption(self, premium):
+            text = Output(self.plain, self.head, [],
+                          self.footer).render(premium=premium)
+            return text if fits(text, CAPTION_LIMIT) else None
+
+    def is_premium(message):
+        me = getattr(getattr(message, "client", None),
+                     "ataraxia_me", None)
+        if me is None:
+            me = getattr(_CLIENT, "ataraxia_me", None)
+        return bool(getattr(me, "premium", False))
+
+    def pages(out, premium):
+        fixed = length(out.render(
+            [(b, "") for b in out.body[:1]], head_limit=HEAD_LIMIT))
+        return [out.render(segments, premium=premium,
+                           head_limit=HEAD_LIMIT)
+                for segments in out.pages(
+                    max(MIN_PAGE, PAGE_ROOM - fixed))]
+
+    def rich_pages(out, premium):
+        def page(segments):
+            return _screen_to_rich(out.render(
+                segments, premium=premium, head_limit=HEAD_LIMIT))
+        fixed = utf16(page([(b, "") for b in out.body]))
+        return [page(segments) for segments in out.pages(
+            max(MIN_PAGE, RICH_ROOM - fixed), rich_cost)]
+
+    async def send_file(message, out):
+        caption = out.caption(is_premium(message))
+        data = out.file_text(head=caption is None).encode("utf-8")
+        buf = _io.BytesIO(data)
+        buf.name = FILENAME
+        sender = getattr(_CLIENT, "send_file", None)
+        if sender is None:
+            raise NotImplementedError(
+                "ataraxia.utils.output.send_file: no file transport "
+                "in RCUB compat")
+        result = await sender(
+            getattr(message, "peer_id", None)
+            or getattr(message, "chat_id", None),
+            buf, caption=caption,
+            reply_to=getattr(message, "id", None)
+            if not getattr(message, "out", True) else None)
+        if getattr(message, "out", False):
+            try:
+                await message.delete()
+            except Exception:
+                pass
+        return result
+
+    async def _paged(inline, message, texts, **kwargs):
+        if len(texts) > 50:
+            return False
+        try:
+            return await inline.list(
+                message, texts, quiet=True, **kwargs)
+        except Exception:
+            logging.getLogger("ataraxia.utils.output").exception(
+                "Can't send output pages")
+            return False
+
+    async def deliver(message, out, inline):
+        if getattr(message, "ataraxia_grepped", False) \
+                or fits(out.plain):
+            return await _UTILS_ATTRS["answer"](message, out.plain)
+        if getattr(inline, "init_complete", False):
+            premium = is_premium(message)
+            form = await _paged(
+                inline, message, rich_pages(out, premium),
+                rich_html=True) or await _paged(
+                    inline, message, pages(out, premium))
+            if form:
+                return form
+        return await send_file(message, out)
+
+    return {
+        "Block": Block, "Output": Output, "deliver": deliver,
+        "send_file": send_file, "pages": pages,
+        "rich_pages": rich_pages, "fits": fits, "length": length,
+        "utf16": utf16, "rich_cost": rich_cost,
+        "is_premium": is_premium, "escape": _screen_escape,
+        "to_rich": _screen_to_rich,
+        "TEXT_LIMIT": TEXT_LIMIT, "CAPTION_LIMIT": CAPTION_LIMIT,
+        "PAGE_ROOM": PAGE_ROOM, "RICH_ROOM": RICH_ROOM,
+        "MIN_PAGE": MIN_PAGE, "HEAD_LIMIT": HEAD_LIMIT,
+        "FILENAME": FILENAME,
+    }
+
+
+def _pages_class():
+    """ataraxia.inline.list.Pages (upstream verbatim semantics)."""
+    import contextlib as _ctx
+
+    class Pages:
+        def __init__(self, pages, *, markdown=False,
+                     rich_html=False, buttons=None):
+            self.pages, self.buttons = pages, buttons or []
+            self.key = ("markdown" if markdown else
+                        "rich_html" if rich_html else "text")
+
+        def content(self, page):
+            return {self.key: self.pages[page]}
+
+        def markup(self, page):
+            def move(label, target):
+                if 0 <= target < len(self.pages):
+                    return {"text": label, "callback": self.show,
+                            "kwargs": {"page": target}}
+                return {"text": "·", "disabled": True}
+            nav = [move("‹", page - 1),
+                   {"text": "%d / %d" % (page + 1, len(self.pages)),
+                    "disabled": True},
+                   move("›", page + 1)]
+            return [*self.buttons,
+                    *([nav] if len(self.pages) > 1 else []),
+                    [{"text": "✕", "action": "close"}]]
+
+        async def show(self, call, page=0):
+            page = max(0, min(page, len(self.pages) - 1))
+            await call.edit(**self.content(page),
+                            reply_markup=self.markup(page))
+            with _ctx.suppress(Exception):
+                await call.answer()
+
+    return Pages
+
+
+def _file_id_codecs():
+    """Bot API file_id encode/decode (upstream convert.py, pure
+    python over the TL stub types)."""
+    import base64 as _b64mod
+    import struct as _struct
+
+    WEB = 1 << 24
+    REF = 1 << 25
+    FILE_PHOTO = 2
+    DOCUMENT_TYPES = {5, 8, 9, 10, 13, 17, 4, 3}
+
+    def _b64(data):
+        return _b64mod.urlsafe_b64encode(data).decode().rstrip("=")
+
+    def _unb64(data):
+        return _b64mod.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+    def _rle_encode(data):
+        result, zeros = bytearray(), 0
+        for byte in data:
+            if not byte:
+                zeros += 1
+                if zeros == 255:
+                    result += b"\0\xff"
+                    zeros = 0
+                continue
+            if zeros:
+                result += bytes((0, zeros))
+                zeros = 0
+            result.append(byte)
+        if zeros:
+            result += bytes((0, zeros))
+        return bytes(result)
+
+    def _rle_decode(data):
+        result, i = bytearray(), 0
+        while i < len(data):
+            if data[i] == 0:
+                if i + 1 >= len(data):
+                    raise ValueError("bad rle")
+                result += b"\0" * data[i + 1]
+                i += 2
+            else:
+                result.append(data[i])
+                i += 1
+        return bytes(result)
+
+    def _serialize_bytes(raw):
+        raw = raw or b""
+        if len(raw) < 254:
+            head = bytes((len(raw),))
+            pad = (-(len(head) + len(raw))) % 4
+        else:
+            head = b"\xfe" + len(raw).to_bytes(3, "little")
+            pad = (-(len(head) + len(raw))) % 4
+        return head + raw + b"\0" * pad
+
+    def _read_bytes(data, offset):
+        first = data[offset]
+        if first == 254:
+            size = int.from_bytes(data[offset + 1:offset + 4],
+                                  "little")
+            start = offset + 4
+        else:
+            size, start = first, offset + 1
+        end = start + size
+        pad = (-(start - offset + size)) % 4
+        return data[start:end], end + pad
+
+    def encode_file_id(media, file_type, thumb_size="x"):
+        data = (_struct.pack(
+                    "<ii", file_type | REF,
+                    getattr(media, "dc_id", 0) or 0)
+                + _serialize_bytes(
+                    getattr(media, "file_reference", b"") or b"")
+                + _struct.pack("<qq", media.id, media.access_hash))
+        if file_type == FILE_PHOTO:
+            data += _struct.pack(
+                "<iii", 1, FILE_PHOTO,
+                ord((thumb_size or "x")[:1]))
+        return _b64(_rle_encode(data + bytes((54, 4))))
+
+    def encode_file_unique_id(media_id):
+        return _b64(_rle_encode(_struct.pack("<iq", 2, media_id)))
+
+    def _parse(file_id):
+        if not isinstance(file_id, str) \
+                or not re.fullmatch(r"[\w-]{10,}", file_id):
+            return None
+        try:
+            data = _rle_decode(_unb64(file_id))
+        except Exception:
+            return None
+        if not data or data[-1] < 4:
+            return None
+        try:
+            body = data[:-2]
+            file_type, dc_id = _struct.unpack_from("<ii", body)
+            offset = 8
+            if file_type & WEB:
+                return None
+            reference = b""
+            if file_type & REF:
+                reference, offset = _read_bytes(body, offset)
+            file_type &= ~(WEB | REF)
+            media_id, access_hash = _struct.unpack_from(
+                "<qq", body, offset)
+            offset += 16
+            thumb = "x"
+            if offset + 12 <= len(body):
+                kind, _ft, letter = _struct.unpack_from(
+                    "<iii", body, offset)
+                if kind == 1:
+                    thumb = chr(letter)
+        except Exception:
+            return None
+        return file_type, dc_id, reference, media_id, access_hash, \
+            thumb
+
+    def decode_file_id(file_id):
+        parsed = _parse(file_id)
+        if parsed is None:
+            return None
+        file_type, _dc, reference, media_id, access_hash, _t = parsed
+        if file_type == FILE_PHOTO:
+            cls = _tl_type("InputPhoto")
+            media = cls(media_id, access_hash, reference) \
+                if cls else types.SimpleNamespace(
+                    id=media_id, access_hash=access_hash,
+                    file_reference=reference)
+            return media, file_type
+        if file_type in DOCUMENT_TYPES:
+            cls = _tl_type("InputDocument")
+            media = cls(media_id, access_hash, reference) \
+                if cls else types.SimpleNamespace(
+                    id=media_id, access_hash=access_hash,
+                    file_reference=reference)
+            return media, file_type
+        return None
+
+    def decode_file_location(file_id):
+        parsed = _parse(file_id)
+        if parsed is None:
+            return None
+        file_type, dc_id, reference, media_id, access_hash, \
+            thumb = parsed
+        if file_type == FILE_PHOTO:
+            cls = _tl_type("InputPhotoFileLocation")
+            location = cls(media_id, access_hash, reference, thumb) \
+                if cls else types.SimpleNamespace(
+                    id=media_id, access_hash=access_hash,
+                    file_reference=reference, thumb_size=thumb)
+        elif file_type in DOCUMENT_TYPES:
+            cls = _tl_type("InputDocumentFileLocation")
+            location = cls(media_id, access_hash, reference, "") \
+                if cls else types.SimpleNamespace(
+                    id=media_id, access_hash=access_hash,
+                    file_reference=reference, thumb_size="")
+        else:
+            return None
+        return location, dc_id
+
+    return {"encode_file_id": encode_file_id,
+            "encode_file_unique_id": encode_file_unique_id,
+            "decode_file_id": decode_file_id,
+            "decode_file_location": decode_file_location,
+            "DOCUMENT_TYPES": DOCUMENT_TYPES}
+
+
+def _complete_ataraxia(env):
+    """Fill every remaining upstream name with a real object or an
+    honest error. `env` is register_ataraxia_compat's locals."""
+    loader_mod = env["loader_mod"]
+    inline_mod = env["inline_mod"]
+    types_mod = env["types_mod"]
+    utils_mod = env["utils_mod"]
+    security_mod = env["security_mod"]
+    package = env["package"]
+    botapi = env["botapi"]
+    database_mod = env["database_mod"]
+    log_mod = env["log_mod"]
+    client_mod = env["client_mod"]
+    dispatcher_mod = env["dispatcher_mod"]
+    screens_mod = env["screens_mod"]
+    list_mod = env["list_mod"]
+    inline_utils_mod = env["inline_utils_mod"]
+    convert_mod = env["convert_mod"]
+    events_mod = env["events_mod"]
+    form_mod = env["form_mod"]
+    guest_mod = env["guest_mod"]
+    utils_sub = env["utils_sub"]
+    InlineBot = env["InlineBot"]
+    base_dir = env["base_dir"]
+
+    def put(mod, name, value, force=False):
+        if force or not hasattr(mod, name):
+            setattr(mod, name, value)
+
+    # --- Module ataraxia_* handler properties (upstream types.py)
+    module_cls = getattr(loader_mod, "Module", None)
+    if module_cls is not None:
+        for prop, getter in (
+                ("ataraxia_commands", "get_commands"),
+                ("ataraxia_inline_handlers", "get_inline_handlers"),
+                ("ataraxia_callback_handlers",
+                 "get_callback_handlers"),
+                ("guest_handlers", "get_guest_handlers"),
+                ("ataraxia_guest_handlers", "get_guest_handlers"),
+                ("ataraxia_watchers", "get_watchers")):
+            if not hasattr(module_cls, prop):
+                fn = getattr(loader_mod, getter, None)
+                if fn is not None:
+                    setattr(module_cls, prop, property(
+                        lambda self, _fn=fn: _fn(self),
+                        lambda self, _v: None))
+
+    # --- loader extras
+    put(loader_mod, "UNSUPPORTED_PACKAGES",
+        {"aiogram": "aiogram is not supported, use self.inline"})
+    put(loader_mod, "PIP_TIMEOUT", 5 * 60)
+    put(loader_mod, "MODULES_NAME", "modules")
+    put(loader_mod, "BASE_DIR", base_dir)
+    loaded_dir = os.path.join(base_dir, "loaded_modules")
+    put(loader_mod, "LOADED_MODULES_DIR", loaded_dir)
+    put(loader_mod, "LOADED_MODULES_PATH", pathlib.Path(loaded_dir))
+    put(loader_mod, "VALID_APT_PACKAGES", re.compile(
+        r"^\s*# ?packages:(?: ?)((?:{url} )*(?:{url}))\s*$".format(
+            url=r"-[\[\]_.~:/?#@!$&'()*+,;%<=>a-zA-Z0-9]+"),
+        re.MULTILINE))
+
+    def unsupported_import(error):
+        name = (getattr(error, "name", None) or "").lower()
+        return loader_mod.UNSUPPORTED_PACKAGES.get(
+            name.split(".")[0])
+
+    def drop_unsupported(requirements):
+        result = []
+        for requirement in requirements:
+            name = re.split(r"[\[<>=!~;@\s]",
+                            requirement.strip(), maxsplit=1)[0]
+            if name.lower() in loader_mod.UNSUPPORTED_PACKAGES:
+                logging.getLogger("ataraxia.loader").warning(
+                    "Not installing %s: %s", requirement,
+                    loader_mod.UNSUPPORTED_PACKAGES[name.lower()])
+                continue
+            result.append(requirement)
+        return result
+
+    async def pip_install(requirements):
+        reqs = drop_unsupported(list(requirements or []))
+        if not reqs:
+            return True
+        installer = globals().get("_install_packages")
+        if installer is not None:
+            try:
+                missing = await installer(reqs)
+                return not missing
+            except Exception:
+                logging.getLogger("ataraxia.loader").exception(
+                    "pip_install failed")
+                return False
+        raise NotImplementedError(
+            "ataraxia.loader.pip_install: sidecar installer "
+            "unavailable")
+
+    import builtins as _builtins
+    native_import = _builtins.__import__
+
+    def patched_import(name, *args, **kwargs):
+        for prefix in ("telethon", "herokutl"):
+            if name == prefix or name.startswith(prefix + "."):
+                return native_import(
+                    "ataraxiatl" + name[len(prefix):],
+                    *args, **kwargs)
+        return native_import(name, *args, **kwargs)
+
+    def set_data_root(new_base):
+        loader_mod.BASE_DIR = new_base
+        loader_mod.LOADED_MODULES_DIR = os.path.join(
+            new_base, "loaded_modules")
+        loader_mod.LOADED_MODULES_PATH = pathlib.Path(
+            loader_mod.LOADED_MODULES_DIR)
+        loader_mod.LOADED_MODULES_PATH.mkdir(
+            parents=True, exist_ok=True)
+
+    def uv_path():
+        import shutil as _shutil
+        return os.environ.get("UV") or _shutil.which("uv") or "uv"
+
+    for name, value in (
+            ("unsupported_import", unsupported_import),
+            ("drop_unsupported", drop_unsupported),
+            ("pip_install", pip_install),
+            ("native_import", native_import),
+            ("patched_import", patched_import),
+            ("set_data_root", set_data_root),
+            ("uv_path", uv_path)):
+        put(loader_mod, name, value)
+
+    # Modules (allmodules) missing management names
+    modules_cls = getattr(loader_mod, "Modules", None)
+    allmodules = _ALLMODULES
+    if modules_cls is not None:
+        if not hasattr(modules_cls, "complete_registration"):
+            async def complete_registration(self, *a, **k):
+                refresh = getattr(self, "refresh_meta", None)
+                return refresh() if callable(refresh) else None
+            modules_cls.complete_registration = \
+                complete_registration
+        if not hasattr(modules_cls, "unregister_loops"):
+            def unregister_loops(self, module=None, *a, **k):
+                loops = getattr(self, "loops", None)
+                if isinstance(loops, dict) and module is not None:
+                    loops.pop(getattr(module, "name", module), None)
+                return None
+            modules_cls.unregister_loops = unregister_loops
+        if not hasattr(modules_cls, "send_ready_one_wrapper"):
+            def send_ready_one_wrapper(self, *a, **k):
+                target = getattr(self, "send_ready_one", None)
+                return target(*a, **k) if callable(target) else None
+            modules_cls.send_ready_one_wrapper = \
+                send_ready_one_wrapper
+        if not hasattr(modules_cls, "log"):
+            modules_cls.log = logging.getLogger("ataraxia.loader")
+    put(allmodules, "log", logging.getLogger("ataraxia.loader"))
+
+    # --- types extras
+    async def wrap(func):
+        try:
+            return await func()
+        except Exception:
+            return None
+
+    def syncwrap(func):
+        try:
+            return func()
+        except Exception:
+            return None
+
+    for name, value in (("wrap", wrap), ("syncwrap", syncwrap)):
+        put(types_mod, name, value)
+        put(loader_mod, name, value)
+    for name in ("LoadError", "SelfUnload", "SelfSuspend"):
+        if not hasattr(types_mod, name):
+            setattr(types_mod, name, type(name, (Exception,), {}))
+    put(types_mod, "LibraryConfig",
+        getattr(loader_mod, "ModuleConfig", None))
+    if not hasattr(types_mod, "StringLoader"):
+        import importlib.abc as _abc
+        class StringLoader(_abc.SourceLoader):
+            def __init__(self, data, origin):
+                self.data, self.origin = data, origin
+
+            def get_source(self, fullname):
+                return self.data
+
+            def get_filename(self, fullname):
+                return self.origin
+
+            def get_data(self, path):
+                return self.data.encode("utf-8")
+        types_mod.StringLoader = StringLoader
+    for name in ("Channel", "ChannelForbidden", "Message",
+                 "EntityLike", "InputPeerNotifySettings",
+                 "UpdateNotifySettingsRequest", "CodeType"):
+        value = _tl_type(name)
+        if value is not None:
+            put(types_mod, name, value)
+
+    # --- security extras
+    def _legacy_mask_key(func):
+        return "%s.%s" % (getattr(func, "__module__", ""),
+                          getattr(func, "__name__", ""))
+
+    def mask_key(func):
+        owner = getattr(func, "__self__", None)
+        if owner is None:
+            return _legacy_mask_key(func)
+        return "%s.%s" % (type(owner).__name__,
+                          getattr(func, "__name__", ""))
+
+    def get_mask(masks, func, default):
+        for key in (mask_key(func), _legacy_mask_key(func)):
+            if key in masks:
+                return masks[key]
+        return default
+
+    def set_mask(masks, func, mask):
+        masks.pop(_legacy_mask_key(func), None)
+        masks[mask_key(func)] = mask
+
+    def resolve_id(peer_id):
+        peer_id = int(peer_id)
+        if peer_id >= 0:
+            return peer_id, _tl_type("PeerUser")
+        raw = -peer_id
+        if str(raw).startswith("100"):
+            return int(str(raw)[3:]), _tl_type("PeerChannel")
+        return raw, _tl_type("PeerChat")
+
+    bitmap = security_mod.BITMAP
+    put(security_mod, "GROUP_ADMIN_ANY",
+        bitmap.get("GROUP_ADMIN_ADD_ADMINS", 0)
+        | bitmap.get("GROUP_ADMIN_CHANGE_INFO", 0)
+        | bitmap.get("GROUP_ADMIN_BAN_USERS", 0)
+        | bitmap.get("GROUP_ADMIN_DELETE_MESSAGES", 0)
+        | bitmap.get("GROUP_ADMIN_INVITE_USERS", 0)
+        | bitmap.get("GROUP_ADMIN_PIN_MESSAGES", 0)
+        | bitmap.get("GROUP_ADMIN", 0))
+    put(security_mod, "PUBLIC_PERMISSIONS",
+        bitmap.get("GROUP_OWNER", 0)
+        | security_mod.GROUP_ADMIN_ANY
+        | bitmap.get("GROUP_MEMBER", 0) | bitmap.get("PM", 0))
+    put(security_mod, "DEFAULT_PERMISSIONS", bitmap.get("OWNER", 1))
+    for name, value in (("mask_key", mask_key),
+                        ("get_mask", get_mask),
+                        ("set_mask", set_mask),
+                        ("resolve_id", resolve_id)):
+        put(security_mod, name, value)
+    checker = getattr(security_mod, "SecurityManager", None)
+    if checker is not None and not hasattr(
+            checker, "get_channel_editor"):
+        async def get_channel_editor(self, message):
+            chat_id = getattr(message, "chat_id", None)
+            if chat_id is None:
+                return None
+            try:
+                perms = await _CLIENT.get_permissions(
+                    chat_id, getattr(_CLIENT, "tg_id", None))
+            except Exception:
+                return None
+            return chat_id if getattr(perms, "is_admin", False) \
+                or getattr(perms, "admin", False) else None
+        checker.get_channel_editor = get_channel_editor
+
+    # --- database flush/read on the class too
+    db_cls = database_mod.Database
+    if not hasattr(db_cls, "flush"):
+        db_cls.flush = staticmethod(
+            lambda: _DB.flush() if hasattr(_DB, "flush") else True)
+    if not hasattr(db_cls, "read"):
+        db_cls.read = staticmethod(
+            lambda: _DB.read() if hasattr(_DB, "read") else None)
+    put(database_mod, "flush_all",
+        lambda: _DB.flush() if hasattr(_DB, "flush") else True)
+
+    # --- client cache surface (upstream client.py) on _CLIENT
+    for cache_name in ("ataraxia_entity_cache",
+                       "ataraxia_perms_cache",
+                       "ataraxia_fullchannel_cache",
+                       "ataraxia_fulluser_cache"):
+        if cache_name not in vars(type(_CLIENT)):
+            try:
+                setattr(type(_CLIENT), cache_name, {})
+            except Exception:
+                pass
+    if "force_get_entity" not in vars(type(_CLIENT)):
+        async def force_get_entity(entity, *a, **k):
+            k["force"] = True
+            return await _CLIENT.get_entity(entity, *a, **k) \
+                if "force" in _CLIENT.get_entity.__code__.co_varnames \
+                else await _CLIENT.get_entity(entity)
+        try:
+            type(_CLIENT).force_get_entity = force_get_entity
+        except Exception:
+            pass
+    if "get_perms_cached" not in vars(type(_CLIENT)):
+        async def get_perms_cached(entity, user=None, exp=300,
+                                   force=False):
+            return await _CLIENT.get_permissions(entity, user)
+        try:
+            type(_CLIENT).get_perms_cached = get_perms_cached
+        except Exception:
+            pass
+    for meth, req_name in (("get_fullchannel",
+                            "GetFullChannelRequest"),
+                           ("get_fulluser", "GetFullUserRequest")):
+        if meth not in vars(type(_CLIENT)):
+            async def _full(entity, exp=300, force=False,
+                            _req=req_name):
+                req_cls = None
+                for mod_name in (
+                        "ataraxiatl.tl.functions.channels",
+                        "ataraxiatl.tl.functions.users",
+                        "ataraxiatl.tl.functions"):
+                    mod = sys.modules.get(mod_name)
+                    if mod is not None and hasattr(mod, _req):
+                        req_cls = getattr(mod, _req)
+                        break
+                if req_cls is None:
+                    raise NotImplementedError(
+                        "client.%s: %s unavailable in RCUB compat"
+                        % (meth, _req))
+                return await _CLIENT(req_cls(entity))
+            try:
+                setattr(type(_CLIENT), meth, _full)
+            except Exception:
+                pass
+    for _meth in ("force_get_entity", "get_perms_cached",
+                  "get_fullchannel", "get_fulluser"):
+        _fn = vars(type(_CLIENT)).get(_meth)
+        if _fn is not None and not hasattr(
+                client_mod.CustomTelegramClient, _meth):
+            setattr(client_mod.CustomTelegramClient, _meth, _fn)
+    put(client_mod, "logger", logging.getLogger("ataraxia.client"))
+    for name in ("EntityLike",):
+        value = _tl_type(name)
+        if value is not None:
+            put(client_mod, name, value)
+
+    # --- dispatcher extras
+    disp_cls = dispatcher_mod.CommandDispatcher
+    for name, value in (
+            ("command_exc", None), ("watcher_exc", None),
+            ("future_dispatcher", None)):
+        if not hasattr(disp_cls, name):
+            setattr(disp_cls, name, value)
+    put(dispatcher_mod, "logger",
+        logging.getLogger("ataraxia.dispatcher"))
+
+    # --- log extras
+    put(log_mod, "TG_BUFF_LIMIT", 1000)
+    put(log_mod, "INTERNET_ERRORS",
+        (ConnectionError, TimeoutError, asyncio.TimeoutError))
+    put(log_mod, "logger", logging.getLogger("ataraxia.log"))
+    put(log_mod, "rotating_handler", None)
+    put(log_mod, "old", None)
+
+    # --- validators / translations extras
+    validators_mod = sys.modules.get("ataraxia.validators")
+    supported = {"en", "ru", "uk", "de", "es", "fr", "it", "pt",
+                 "tr", "uz", "kk", "ja", "zh", "ar", "fa", "hi"}
+    translations_mod = sys.modules.get("ataraxia.translations")
+    if translations_mod is not None:
+        existing = getattr(translations_mod,
+                           "SUPPORTED_LANGUAGES", None)
+        if existing:
+            supported = set(existing)
+        put(translations_mod, "SUPPORTED_LANGUAGES", supported)
+        put(translations_mod, "PACKS",
+            pathlib.Path(base_dir) / "langpacks")
+        if not hasattr(translations_mod, "fmt"):
+            def fmt(text, kwargs):
+                try:
+                    return str(text).format(**(kwargs or {}))
+                except Exception:
+                    return str(text)
+            translations_mod.fmt = fmt
+        put(translations_mod, "logger",
+            logging.getLogger("ataraxia.translations"))
+    if validators_mod is not None:
+        put(validators_mod, "SUPPORTED_LANGUAGES", supported)
+        put(validators_mod, "ConfigAllowedTypes",
+            (str, int, float, bool, list, dict, type(None)))
+        put(validators_mod, "logger",
+            logging.getLogger("ataraxia.validators"))
+        if translations_mod is not None:
+            put(validators_mod, "translator",
+                getattr(translations_mod, "translator", None))
+
+    # --- utils.output full surface
+    output_attrs = _output_classes()
+    output_mod = utils_sub.get("output")
+    if output_mod is not None:
+        for name, value in output_attrs.items():
+            setattr(output_mod, name, value)
+        output_mod.logger = logging.getLogger(
+            "ataraxia.utils.output")
+        output_mod.utils = utils_mod
+    for name in ("Output", "Block"):
+        put(utils_mod, name, output_attrs[name])
+
+    # --- utils submodule constants / leaks / re-exports
+    def sub(name):
+        return utils_sub.get(name)
+
+    entity = sub("entity")
+    if entity is not None:
+        put(entity, "CHANNELS_CACHE_TTL", 5 * 60)
+        put(entity, "MAX_AVATAR_SIZE", 10 * 1024 * 1024)
+        put(entity, "TAG_RE", re.compile(
+            r"</?([a-zA-Z][a-zA-Z0-9\-]*)(?:\s[^<>]*)?>"))
+        put(entity, "TELEGRAM_HTML_TAGS", {
+            "b", "strong", "i", "em", "u", "ins", "s", "strike",
+            "del", "code", "pre", "a", "tg-emoji", "emoji",
+            "blockquote", "tg-spoiler", "span"})
+        for name in ("Channel", "User", "PeerUser", "PeerChat",
+                     "PeerChannel", "Message", "ForumTopic",
+                     "MessageEntityBold", "MessageEntityItalic",
+                     "MessageEntityCode", "MessageEntityPre",
+                     "MessageEntityTextUrl", "MessageEntityMention",
+                     "MessageEntityMentionName",
+                     "MessageEntityHashtag", "MessageEntityCashtag",
+                     "MessageEntityBotCommand", "MessageEntityUrl",
+                     "MessageEntityEmail", "MessageEntityPhone",
+                     "MessageEntityUnderline",
+                     "MessageEntityStrike", "MessageEntitySpoiler",
+                     "MessageEntityBlockquote",
+                     "MessageEntityCustomEmoji"):
+            value = _tl_type(name)
+            if value is not None:
+                put(entity, name, value)
+    messages = sub("messages")
+    if messages is not None:
+        put(messages, "emoji_pattern", re.compile(
+            "[\U0001F300-\U0001FAFF\u2600-\u27BF]"))
+        put(messages, "ataraxiaReplyMarkup",
+            types_mod.ataraxiaReplyMarkup)
+        for name in ("InlineCall", "InlineMessage", "BotInlineCall"):
+            value = getattr(inline_mod, name, None) \
+                or getattr(loader_mod, name, None)
+            if value is not None:
+                put(messages, name, value)
+    git_mod = sub("git")
+    if git_mod is not None:
+        put(git_mod, "REPO_URL",
+            "https://git.break.wtf/xenside/ataraxia")
+        put(git_mod, "TL_REPO_URL",
+            "https://git.break.wtf/xenside/ataraxia-tl")
+        put(git_mod, "REPO_DIR", base_dir)
+        put(git_mod, "UP_TO_DATE_TTL", 3600)
+    network = sub("network")
+    if network is not None:
+        put(network, "MAX_RESPONSE_SIZE", 5 * 1024 * 1024)
+    ata_sub = sub("ataraxia")
+    if ata_sub is not None:
+        put(ata_sub, "BANNER_URL",
+            "https://git.break.wtf/xenside/ataraxia/raw/branch/"
+            "main/assets/ataraxia.png")
+    platform_mod = sub("platform")
+    if platform_mod is not None:
+        put(platform_mod, "IS_HYSTERIA",
+            os.environ.get("HYSTERIA", "").lower()
+            in ("1", "true", "yes"))
+        put(platform_mod, "PLATFORM",
+            getattr(utils_mod, "get_named_platform",
+                    lambda: "unknown")())
+        put(platform_mod, "get_platform_name",
+            getattr(utils_mod, "get_named_platform",
+                    lambda: "unknown"))
+        put(platform_mod, "CHASSIS_TYPES", {})
+        put(platform_mod, "HYPERVISOR_VENDORS", ())
+        put(platform_mod, "started", time.time())
+    placeholders = sub("placeholders")
+    other = sub("other")
+    custom_placeholders = {}
+    if placeholders is not None:
+        existing = getattr(placeholders, "custom_placeholders",
+                           None)
+        if isinstance(existing, dict):
+            custom_placeholders = existing
+        else:
+            placeholders.custom_placeholders = custom_placeholders
+    if other is not None:
+        other.custom_placeholders = custom_placeholders
+    args_mod = sub("args")
+    if args_mod is not None:
+        put(args_mod, "add_surrogate",
+            lambda text: str(text).encode(
+                "utf-16-le", "surrogatepass").decode(
+                    "utf-16-le", "surrogatepass"))
+        put(args_mod, "del_surrogate",
+            lambda text: str(text).encode(
+                "utf-8", "surrogatepass").decode(
+                    "utf-8", "ignore"))
+        for name in ("escape_html", "relocate_entities"):
+            value = _UTILS_ATTRS.get(name)
+            if value is not None:
+                put(args_mod, name, value)
+    for name, mod in utils_sub.items():
+        put(mod, "logger",
+            logging.getLogger("ataraxia.utils." + name))
+        put(mod, "utils", utils_mod)
+    put(utils_mod, "REPO_URL",
+        "https://git.break.wtf/xenside/ataraxia")
+    put(utils_mod, "TL_REPO_URL",
+        "https://git.break.wtf/xenside/ataraxia-tl")
+    put(utils_mod, "custom_placeholders", custom_placeholders)
+    put(utils_mod, "logger", logging.getLogger("ataraxia.utils"))
+
+    # --- inline constants / leaks / re-exports
+    put(events_mod, "CALLBACK_MESSAGE_TIMEOUT", 5)
+    put(events_mod, "HELP_THUMB",
+        "https://img.icons8.com/fluency/50/000000/"
+        "info-squared.png")
+    raw_events = {}
+    for tl_name, event_name in (
+            ("UpdateBotMessageReaction", "message_reaction"),
+            ("UpdateMessagePoll", "poll"),
+            ("UpdateMessagePollVote", "poll_answer"),
+            ("UpdateBotChatJoinRequest", "chat_join_request")):
+        cls = _tl_type(tl_name)
+        if cls is not None:
+            raw_events[cls] = event_name
+    put(events_mod, "RAW_EVENTS", raw_events)
+    put(events_mod, "HANDLED_UPDATES", tuple(raw_events))
+    put(events_mod, "INLINE_PEER_TYPES", {})
+    for name in ("CallbackQuery", "ChosenInlineResult", "Location"):
+        if name in botapi:
+            put(events_mod, name, botapi[name])
+    put(form_mod, "FORM_THUMB",
+        "https://img.icons8.com/cotton/452/moon-satellite.png")
+    put(form_mod, "Screen", Screen)
+    if not hasattr(form_mod, "verification_emojis"):
+        form_mod.verification_emojis = lambda: list(
+            "👨‍🏫👩‍🏫👨‍🎤🧑‍🎤👩‍🎤👨‍🎓👩‍🎓👩‍🍳👩‍🌾👩‍⚕️🎅🧚‍♂️🙆‍♀️🙍‍♂️👩‍👦"
+            "🧶🪢🪡🧵🩲👖👕👚🦺👗👙🩱👘🥻🩴🥿🧦🥾👟👞👢👡👠")
+    put(screens_mod, "InlineUnit", InlineUnit)
+    put(screens_mod, "ICONS", {})
+    put(screens_mod, "CUSTOM_EMOJIS", {})
+    put(list_mod, "Pages", _pages_class())
+    put(inline_utils_mod, "BUTTON_KEYS", (
+        "url", "callback", "input", "data", "action", "copy",
+        "web_app", "switch_inline_query",
+        "switch_inline_query_current_chat",
+        "switch_inline_query_chosen_chat"))
+    put(inline_utils_mod, "CHOSEN_RESULT_TIMEOUT", 15)
+    put(inline_utils_mod, "BOT_EDIT_RETRIES", 3)
+    put(inline_utils_mod, "BOT_EDIT_MAX_WAIT", 30)
+    put(inline_utils_mod, "Screen", Screen)
+    for name, cls in botapi.items():
+        put(inline_utils_mod, name, cls)
+    if not hasattr(inline_utils_mod, "text_content"):
+        def text_content(text, disable_preview=True):
+            cls = botapi.get("InputTextMessageContent")
+            if cls is None:
+                return {"message_text": text, "parse_mode": "HTML"}
+            return cls(message_text=text, parse_mode="HTML")
+        inline_utils_mod.text_content = text_content
+    if not hasattr(inline_utils_mod, "inline_result"):
+        def inline_result(item, *, content=None, markup=None,
+                          title="ataraxia", **kwargs):
+            cls = botapi.get("InlineQueryResultArticle")
+            result = cls(id=str(item.get("id", title)),
+                         title=item.get("title", title)) \
+                if cls else dict(item)
+            if content is not None:
+                result.input_message_content = content
+            if markup is not None:
+                result.reply_markup = markup
+            return result
+        inline_utils_mod.inline_result = inline_result
+    for name, value in _file_id_codecs().items():
+        setattr(convert_mod, name, value)
+    for mod, logger_name in (
+            (events_mod, "ataraxia.inline.events"),
+            (form_mod, "ataraxia.inline.form"),
+            (guest_mod, "ataraxia.inline.guest"),
+            (list_mod, "ataraxia.inline.list"),
+            (screens_mod, "ataraxia.inline.screens"),
+            (inline_utils_mod, "ataraxia.inline.utils"),
+            (convert_mod, "ataraxia.inline.convert")):
+        put(mod, "logger", logging.getLogger(logger_name))
+        put(mod, "utils", utils_mod)
+    inline_types = sys.modules.get("ataraxia.inline.types")
+    if inline_types is not None:
+        for name in ("CallbackQuery", "InlineQueryResultArticle",
+                     "InputTextMessageContent"):
+            if name in botapi:
+                put(inline_types, name, botapi[name])
+        put(inline_types, "botapi",
+            sys.modules.get("ataraxia.inline.botapi"))
+        put(inline_types, "logger",
+            logging.getLogger("ataraxia.inline.types"))
+
+    # InlineBot widget methods: honest, no widget transport
+    for name in ("send_widget", "answer_widget_query",
+                 "edit_widget_data", "edit_message_widget_data"):
+        if not hasattr(InlineBot, name):
+            setattr(InlineBot, name, _honest_async(
+                "inline.bot." + name, "no widget transport"))
+
+    # InlineManager register/stop on the singleton type
+    inline_type = type(_INLINE)
+    if "register_manager" not in vars(inline_type):
+        async def register_manager(self, *a, **k):
+            return self
+        try:
+            inline_type.register_manager = register_manager
+        except Exception:
+            pass
+    if "stop" not in vars(inline_type):
+        async def stop(self, *a, **k):
+            raise NotImplementedError(
+                "ataraxia.inline.manager.InlineManager.stop: the "
+                "inline bot is owned by the RCUB kernel")
+        try:
+            inline_type.stop = stop
+        except Exception:
+            pass
+
+    # --- token_obtainment module (upstream inline/token_obtainment)
+    class TokenObtainment(InlineUnit):
+        obtain = _honest_async(
+            "inline.token_obtainment.TokenObtainment.obtain",
+            "BotFather conversation is not run by RCUB; the inline "
+            "bot is provisioned by the kernel")
+        __call__ = obtain
+
+    async def check_bot_username(client, username):
+        req_cls = None
+        for mod_name in ("ataraxiatl.tl.functions.bots",
+                         "ataraxiatl.tl.functions"):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(
+                    mod, "CheckUsernameRequest"):
+                req_cls = getattr(mod, "CheckUsernameRequest")
+                break
+        if req_cls is None:
+            raise NotImplementedError(
+                "ataraxia.inline.token_obtainment."
+                "check_bot_username: bots.CheckUsernameRequest "
+                "unavailable")
+        result = await _CLIENT(req_cls(str(username).lstrip("@")))
+        return bool(result)
+
+    token_mod = _make_module(
+        "ataraxia.inline.token_obtainment",
+        TokenObtainment=TokenObtainment,
+        check_bot_username=check_bot_username,
+        TOKEN_PATTERN=re.compile(r"\d+:[A-Za-z0-9_-]{35}"),
+        GENERATED_USERNAME_PATTERN=re.compile(
+            r"@\w+_[0-9a-zA-Z]{6}_bot"),
+        BOT_LIMIT_PATTERN=re.compile(
+            r"that i cannot do|more than \d+ bots", re.I),
+        CONV_TIMEOUT=20, BF_DELAY=(2, 5), SETTLE_DELAY=(10, 20),
+        MAX_REVOCATIONS=3,
+        USERPIC_PATH=os.path.join(base_dir, "assets",
+                                  "ataraxia.png"),
+        InlineUnit=InlineUnit,
+        logger=logging.getLogger(
+            "ataraxia.inline.token_obtainment"),
+        utils=utils_mod)
+    setattr(inline_mod, "token_obtainment", token_mod)
+    sys.modules["rcub_modules.inline.token_obtainment"] = token_mod
+
+    # --- _internal module (core modules import restart/uv_path)
+    async def fw_protect():
+        import random as _random
+        await asyncio.sleep(_random.randint(1000, 2000) / 1000)
+
+    internal_mod = _make_module(
+        "ataraxia._internal",
+        restart=_honest_sync(
+            "_internal.restart",
+            "process restart is owned by the RCUB kernel; "
+            "use .restart"),
+        die=_honest_sync(
+            "_internal.die",
+            "process lifecycle is owned by the RCUB kernel"),
+        uv_path=uv_path, fw_protect=fw_protect,
+        get_startup_callback=_honest_sync(
+            "_internal.get_startup_callback",
+            "process restart is owned by the RCUB kernel"),
+        logger=logging.getLogger("ataraxia._internal"))
+    setattr(package, "_internal", internal_mod)
+    sys.modules["rcub_modules._internal"] = internal_mod
+
+    # --- main extras
+    main_mod = sys.modules["ataraxia.main"]
+    put(main_mod, "SESSION_KEY_FILENAME", "ataraxia.key")
+    put(main_mod, "PLATFORMS", {})
+    put(main_mod, "restart", internal_mod.restart)
+    put(main_mod, "die", internal_mod.die)
+    put(main_mod, "utils", utils_mod)
+    put(main_mod, "loader", loader_mod)
+    put(main_mod, "database", database_mod)
+    put(main_mod, "version",
+        sys.modules.get("ataraxia.version"))
+    put(main_mod, "logger", logging.getLogger("ataraxia.main"))
+    if not hasattr(main_mod, "parse_phone"):
+        def parse_phone(phone):
+            digits = re.sub(r"\D", "", str(phone))
+            return "+" + digits if digits else str(phone)
+        main_mod.parse_phone = parse_phone
+    for name in ("generate_device_profile", "get_device_profile",
+                 "get_device_kwargs"):
+        put(main_mod, name, _honest_sync(
+            "main." + name,
+            "device profile is owned by the RCUB kernel session"))
+    put(main_mod, "valid_app", lambda api_id, api_hash: bool(
+        str(api_id).isdigit() and len(str(api_hash)) >= 16))
+    put(main_mod, "save_app", _honest_sync(
+        "main.save_app", "api credentials live in RCUB config.json"))
+
+    # package-level leaks user modules occasionally import
+    put(package, "utils", utils_mod)
+    put(package, "loader", loader_mod)
+    put(package, "security", security_mod)
+    put(package, "types", types_mod)
+    put(package, "inline", inline_mod)
+    put(package, "logger", logging.getLogger("ataraxia"))
+    env["shared"]["ataraxia.inline.token_obtainment"] = token_mod
+    env["shared"]["ataraxia._internal"] = internal_mod
+
+
+def _complete_ataraxia_leaks(env):
+    """Import-leak names upstream modules expose (tl types, error
+    classes, botapi objects, stdlib re-exports, sibling modules):
+    user modules do `from ..inline.form import CUSTOM_EMOJIS`
+    style imports, so these resolve to the real shared objects."""
+    loader_mod = env["loader_mod"]
+    inline_mod = env["inline_mod"]
+    types_mod = env["types_mod"]
+    utils_mod = env["utils_mod"]
+    security_mod = env["security_mod"]
+    package = env["package"]
+    botapi = env["botapi"]
+    base_dir = env["base_dir"]
+    utils_sub = env["utils_sub"]
+
+    def put(mod, name, value):
+        if mod is not None and value is not None \
+                and not hasattr(mod, name):
+            setattr(mod, name, value)
+
+    def tl_any(name):
+        for mod_name in (
+                "ataraxiatl.tl.types", "ataraxiatl.tl.functions",
+                "ataraxiatl.tl.functions.channels",
+                "ataraxiatl.tl.functions.messages",
+                "ataraxiatl.tl.functions.users",
+                "ataraxiatl.tl.functions.bots",
+                "ataraxiatl.tl.functions.contacts",
+                "ataraxiatl.tl", "ataraxiatl.types",
+                "ataraxiatl.errors", "ataraxiatl.errors.rpcerrorlist",
+                "ataraxiatl.sessions", "ataraxiatl.extensions",
+                "ataraxiatl.utils", "ataraxiatl.hints",
+                "ataraxiatl"):
+            mod = sys.modules.get(mod_name)
+            if mod is not None and hasattr(mod, name):
+                return getattr(mod, name)
+        return None
+
+    main_mod = sys.modules.get("ataraxia.main")
+    database_mod = env["database_mod"]
+    dispatcher_mod = env["dispatcher_mod"]
+    client_mod = env["client_mod"]
+    log_mod = env["log_mod"]
+    translations_mod = sys.modules.get("ataraxia.translations")
+    validators_mod = sys.modules.get("ataraxia.validators")
+    bot_mod = sys.modules.get("ataraxia.inline.bot")
+    convert_mod = env["convert_mod"]
+    core_mod = sys.modules.get("ataraxia.inline.core")
+    events_mod = env["events_mod"]
+    form_mod = env["form_mod"]
+    guest_mod = env["guest_mod"]
+    list_mod = env["list_mod"]
+    screens_mod = env["screens_mod"]
+    inline_utils_mod = env["inline_utils_mod"]
+    token_mod = sys.modules.get("ataraxia.inline.token_obtainment")
+    errors_mod = sys.modules.get("ataraxia.inline.errors")
+    botapi_mod = sys.modules.get("ataraxia.inline.botapi")
+
+    put(package, "started", time.time())
+
+    # _cache: on-disk parse cache, upstream semantics
+    cache_root = pathlib.Path(base_dir) / "__pycache__" / "ataraxia"
+
+    def cache_read(kind, key):
+        path = cache_root / str(kind) / str(key)
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return None
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+        return data
+
+    def cache_write(kind, key, data):
+        directory = cache_root / str(kind)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            tmp = directory / (".tmp-%d" % os.getpid())
+            tmp.write_bytes(data)
+            os.replace(tmp, directory / str(key))
+        except OSError:
+            return
+        limit = time.time() - 30 * 24 * 3600
+        try:
+            for entry in os.scandir(directory):
+                try:
+                    if entry.stat().st_mtime < limit:
+                        os.unlink(entry.path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    cache_mod = _make_module(
+        "ataraxia._cache", ROOT=cache_root, KEEP=30 * 24 * 3600,
+        read=cache_read, write=cache_write, Path=pathlib.Path)
+    setattr(package, "_cache", cache_mod)
+    sys.modules["rcub_modules._cache"] = cache_mod
+
+    ref_mod = _make_module(
+        "ataraxia._reference_finder",
+        replace_all_refs=_honest_sync(
+            "_reference_finder.replace_all_refs",
+            "gc reference rewriting is not done in RCUB compat"),
+        proxy0=None,
+        logger=logging.getLogger("ataraxia._reference_finder"))
+    setattr(package, "_reference_finder", ref_mod)
+    put(types_mod, "replace_all_refs", ref_mod.replace_all_refs)
+
+    # generic leak fill per module: name -> resolver
+    import collections as _collections
+    import dataclasses as _dc
+    import functools as _functools
+    import getpass as _getpass
+    import html.parser as _html_parser
+    import logging.handlers as _log_handlers
+    import urllib.parse as _urlparse
+    import uuid as _uuid
+
+    custom_emojis = None
+    html_ext = sys.modules.get("ataraxiatl.extensions.html")
+    if html_ext is not None:
+        custom_emojis = getattr(html_ext, "CUSTOM_EMOJIS", None)
+    if custom_emojis is None:
+        custom_emojis = {}
+
+    common = {
+        "utils": utils_mod, "main": main_mod, "loader": loader_mod,
+        "security": security_mod, "database": database_mod,
+        "Database": database_mod.Database,
+        "CustomTelegramClient": client_mod.CustomTelegramClient,
+        "Modules": getattr(loader_mod, "Modules", None),
+        "Module": getattr(loader_mod, "Module", None),
+        "Command": getattr(loader_mod, "Command", None),
+        "Translator": getattr(translations_mod, "Translator", None),
+        "TokenObtainment": getattr(token_mod, "TokenObtainment",
+                                   None),
+        "botapi": botapi_mod, "convert": convert_mod,
+        "events": events_mod, "unit_utils": inline_utils_mod,
+        "inline_result": getattr(inline_utils_mod, "inline_result",
+                                 None),
+        "text_content": getattr(inline_utils_mod, "text_content",
+                                None),
+        "CUSTOM_EMOJIS": custom_emojis,
+        "Path": pathlib.Path, "PurePosixPath": pathlib.PurePosixPath,
+        "urlparse": _urlparse.urlparse,
+        "getpass": _getpass.getpass,
+        "HTMLParser": _html_parser.HTMLParser,
+        "RotatingFileHandler": _log_handlers.RotatingFileHandler,
+        "dataclass": _dc.dataclass, "field": _dc.field,
+        "wraps": _functools.wraps, "uuid4": _uuid.uuid4,
+        "FunctionType": types.FunctionType,
+        "Coroutine": _typing.Coroutine,
+        "JSONSerializable": _typing.Any,
+        "ListLike": _typing.Union[list, tuple],
+        "parser": None, "hints": sys.modules.get("ataraxiatl.hints"),
+        "tl": sys.modules.get("ataraxiatl.tl"),
+        "tl_utils": sys.modules.get("ataraxiatl.utils"),
+        "bt": botapi_mod, "exc": errors_mod, "errors": errors_mod,
+        "functions": sys.modules.get("ataraxiatl.tl.functions"),
+        "fetch_bytes": getattr(utils_sub.get("network"),
+                               "fetch_bytes", None),
+        "fw_protect": getattr(
+            sys.modules.get("ataraxia._internal"), "fw_protect",
+            None),
+        "invite_inline_bot": _UTILS_ATTRS.get("invite_inline_bot"),
+        "get_chat_id": _UTILS_ATTRS.get("get_chat_id"),
+        "add_surrogate": getattr(utils_sub.get("args"),
+                                 "add_surrogate", None),
+    }
+    for name in ("Message", "Channel", "User", "PeerUser",
+                 "PeerChat", "PeerChannel", "Chat", "TLObject",
+                 "TelegramClient", "BinarySession", "MemorySession",
+                 "ConnectionTcpFull",
+                 "ConnectionTcpMTProxyRandomizedIntermediate",
+                 "FloodWaitError", "RPCError", "ServerError",
+                 "TelegramNetworkError", "TelegramRetryAfter",
+                 "ApiIdInvalidError", "AuthKeyDuplicatedError",
+                 "PasswordHashInvalidError", "PhoneCodeExpiredError",
+                 "PhoneCodeInvalidError", "PhoneNumberInvalidError",
+                 "SessionPasswordNeededError",
+                 "SentCodePaymentRequired", "SessionDecryptError",
+                 "SessionKeyMissingError", "AccessTokenExpiredError",
+                 "AccessTokenInvalidError", "InputUserDeactivatedError",
+                 "UnauthorizedError", "YouBlockedUserError",
+                 "PersistentTimestampOutdatedError",
+                 "ChatSendInlineForbiddenError", "GetPasswordRequest",
+                 "GetFullChannelRequest", "GetFullUserRequest",
+                 "GetFullChatRequest", "UnblockRequest",
+                 "CreateChannelRequest", "CreateForumTopicRequest",
+                 "EditForumTopicRequest", "EditPhotoRequest",
+                 "GetDialogFiltersRequest", "GetForumTopicsRequest",
+                 "GetForumTopicsByIDRequest", "SetHistoryTTLRequest",
+                 "UpdateDialogFilterRequest",
+                 "UpdateNotifySettingsRequest",
+                 "UpdateNewChannelMessage", "EditAdminRequest",
+                 "ChatAdminRights", "ChatParticipantAdmin",
+                 "ChatParticipantCreator", "EntityLike",
+                 "FormattingEntity", "InputDocument",
+                 "MessageMediaDocument", "MessageMediaPhoto",
+                 "MessageMediaWebPage", "InputRichMessage",
+                 "InputRichMessageContent", "BinaryReader",
+                 "get_username", "get_usernames", "get_display_name",
+                 "alltlobjects", "tl_vars"):
+        value = tl_any(name)
+        if value is not None:
+            common[name] = value
+    common.setdefault("TLUser", common.get("User"))
+    common.setdefault("Event", getattr(loader_mod, "Event", None)
+                      or common.get("Message"))
+    for name in ("InlineQuery", "BotCommand", "CallbackQuery"):
+        if name in botapi:
+            common[name] = botapi[name]
+
+    targets = [client_mod, database_mod, dispatcher_mod, bot_mod,
+               convert_mod, core_mod, events_mod, form_mod,
+               guest_mod, list_mod, screens_mod, inline_utils_mod,
+               token_mod, log_mod, main_mod, security_mod,
+               translations_mod, types_mod, validators_mod,
+               loader_mod]
+    targets += list(utils_sub.values())
+    for mod in targets:
+        if mod is None:
+            continue
+        for name, value in common.items():
+            put(mod, name, value)
+        put(mod, "logger", logging.getLogger(mod.__name__))
+
+    # specific values
+    put(dispatcher_mod, "ALL_TAGS", [
+        "no_commands", "only_commands", "out", "in",
+        "only_messages", "editable", "no_media", "only_media",
+        "only_photos", "only_videos", "only_audios", "only_docs",
+        "only_stickers", "only_inline", "only_channels",
+        "only_groups", "only_pm", "no_pm", "no_channels",
+        "no_groups", "no_inline", "no_stickers", "no_docs",
+        "no_audios"])
+    put(database_mod, "SAVE_DELAY", 0.5)
+    put(client_mod, "resolve_id", security_mod.resolve_id)
+    output_mod = utils_sub.get("output")
+    put(output_mod, "tl_html",
+        sys.modules.get("ataraxiatl.extensions.html"))
+    platform_mod = utils_sub.get("platform")
+    put(platform_mod, "init_ts", time.time())
+    import datetime as _dt
+    put(platform_mod, "timedelta", _dt.timedelta)
+    if main_mod is not None:
+        put(main_mod, "ApiToken", _collections.namedtuple(
+            "api_token", ("ID", "HASH")))
+        put(main_mod, "duration", _duration)
+        put(main_mod, "raise_auth", _honest_sync(
+            "main.raise_auth",
+            "auth is owned by the RCUB kernel session"))
+        if not hasattr(main_mod, "Terminal"):
+            class Terminal:
+                """Login prompts (upstream shape); RCUB auth is
+                kernel-owned, prompts raise honestly."""
+
+                def __init__(self, color=False):
+                    self.color = color
+
+                def __getattr__(self, name):
+                    raise NotImplementedError(
+                        "ataraxia.main.Terminal.%s: auth is owned "
+                        "by the RCUB kernel" % name)
+            main_mod.Terminal = Terminal
+        # device profile: pure-python upstream, implement for real
+        if getattr(main_mod, "PLATFORMS", None) == {}:
+            main_mod.PLATFORMS = {
+                "windows": {
+                    "title": "Windows",
+                    "devices": ["Desktop", "PC 64bit"],
+                    "systems": ["Windows 10", "Windows 10 x64",
+                                "Windows 11", "Windows 11 x64"]},
+                "arch": {
+                    "title": "Arch Linux",
+                    "devices": ["Desktop", "PC 64bit"],
+                    "systems": ["Arch Linux", "Arch Linux x64"]}}
+        import random as _random
+
+        def generate_device_profile():
+            platform = _random.choice(list(main_mod.PLATFORMS))
+            info = main_mod.PLATFORMS[platform]
+            return {"platform": platform,
+                    "device_model": _random.choice(info["devices"]),
+                    "system_version": _random.choice(info["systems"]),
+                    "app_version": _ATARAXIA_VERSION}
+
+        def get_device_profile():
+            profile = _DB.get("ataraxia.main", "device_profile",
+                              None)
+            if not isinstance(profile, dict) or not all(
+                    profile.get(key) for key in (
+                        "platform", "device_model",
+                        "system_version", "app_version")):
+                profile = generate_device_profile()
+                _DB.set("ataraxia.main", "device_profile", profile)
+            return profile
+
+        def get_device_kwargs():
+            profile = get_device_profile()
+            return {"device_model": profile["device_model"],
+                    "system_version": profile["system_version"],
+                    "app_version": profile["app_version"],
+                    "lang_code": "en",
+                    "system_lang_code": "en-US"}
+
+        main_mod.generate_device_profile = generate_device_profile
+        main_mod.get_device_profile = get_device_profile
+        main_mod.get_device_kwargs = get_device_kwargs
+    put(inline_utils_mod, "TelegramAPIError",
+        getattr(errors_mod, "TelegramAPIError", None))
+    put(inline_utils_mod, "TelegramBadRequest",
+        getattr(errors_mod, "TelegramBadRequest", None))
+    put(log_mod, "BotInlineCall",
+        getattr(inline_mod, "BotInlineCall", None)
+        or getattr(loader_mod, "BotInlineCall", None))
+    put(main_mod, "CommandDispatcher",
+        dispatcher_mod.CommandDispatcher)
+    import importlib.abc as _abc2
+    put(types_mod, "SourceLoader", _abc2.SourceLoader)
+    parser_obj = sys.modules.get("ataraxiatl.extensions.html")
+    for mod in utils_sub.values():
+        put(mod, "parser", parser_obj)
+    entity_mod = utils_sub.get("entity")
+    for name in ("InputPeerNotifySettings", "MessageEntityBankCard",
+                 "MessageEntityUnknown"):
+        if entity_mod is not None and not hasattr(entity_mod, name):
+            base = tl_any("TLObject") or object
+            setattr(entity_mod, name, type(name, (base,), {}))
+    env["shared"]["ataraxia._cache"] = cache_mod
+
 def register_ataraxia_compat(shared):
     _register_top_package("ataraxia", shared)
     loader_mod = shared["ataraxia.loader"]
@@ -1804,3 +3310,5 @@ def register_ataraxia_compat(shared):
     shared["ataraxia.inline.manager"] = manager_mod
     shared["ataraxia.inline.bot"] = bot_mod
     shared["ataraxia.inline.botapi"] = botapi_mod
+    _complete_ataraxia(locals())
+    _complete_ataraxia_leaks(locals())

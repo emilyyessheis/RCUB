@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.27";
+pub const VERSION: &str = "2.4.28";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -7733,8 +7733,11 @@ fn schedule_restart() {
     if std::env::var("RCUB_UPDATE_RESTART").as_deref() == Ok("0") {
         return;
     }
+    // Grace for main.rs: final progress edit + restart-context
+    // write happen after the handler returns (async channel);
+    // 300 ms could exit before the edit lands, 1.2 s is safe.
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1200));
         crate::inline::kill_bot_api_children();
         std::process::exit(42);
     });
@@ -7979,12 +7982,12 @@ impl UpdateFlow {
 }
 
 /// Post-restart form of the saved .update message: plain header
-/// plus "☁️ Update to vX.Y.Z successful!" with the version as the
+/// plus "🎉 Update to vX.Y.Z successful!" with the version as the
 /// masked release link (localized like the rest of update texts).
 pub fn update_restart_success_text(_saved: &str, lang: &str) -> String {
     // Same message, final form exactly:
     //   🔃 RCUB
-    //   ☁️ Update to vX.Y.Z successful!
+    //   🎉 Update to vX.Y.Z successful!
     // The version is the masked release link; the raw URL and
     // any version in the header never show.
     let version_link = format!(
@@ -7993,12 +7996,12 @@ pub fn update_restart_success_text(_saved: &str, lang: &str) -> String {
     let line = if lang == "ru" {
         format!(
             "{} Обновление до {version_link} успешно!",
-            tg_href("5359954476607521990", "☁️")
+            tg_href("5435957248314579621", "🎉")
         )
     } else {
         format!(
             "{} Update to {version_link} successful!",
-            tg_href("5359954476607521990", "☁️")
+            tg_href("5435957248314579621", "🎉")
         )
     };
     format!(
@@ -8508,7 +8511,7 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 }
 
 /// Already-latest footer, exactly one line:
-///   ☁️ Already the latest version: vX.Y.Z (release link in tag)
+///   ✅ Already the latest version: vX.Y.Z (release link in tag)
 fn already_latest_footer(lang: &str, release: &ReleaseInfo) -> String {
     let url = if release.html_url.starts_with(
         "https://github.com/emilyyessheis/RCUB/releases/")
@@ -8519,10 +8522,10 @@ fn already_latest_footer(lang: &str, release: &ReleaseInfo) -> String {
             release.tag)
     };
     // One line, same style as the final update line:
-    //   ☁️ Already the latest version: vX.Y.Z  (tag = release link)
+    //   ✅ Already the latest version: vX.Y.Z  (tag = release link)
     format!(
         "{} {}: <a href=\"{}\">{}</a>",
-        tg_href("5359954476607521990", "☁️"),
+        tg_href("5118861066981344121", "✅"),
         tr2(lang, "Уже последняя версия", "Already the latest version"),
         esc(&url),
         esc(&release.tag),
@@ -8531,7 +8534,7 @@ fn already_latest_footer(lang: &str, release: &ReleaseInfo) -> String {
 
 /// Whole already-latest message, exactly:
 ///   🔃 RCUB
-///   ☁️ Already the latest version: vX.Y.Z
+///   ✅ Already the latest version: vX.Y.Z
 /// (href premium emoji, repo/release links masked, edits are
 /// no-preview). Shared by .update (via UpdateFlow::finish with no
 /// tag set, which renders the same header) and .checkupdate.
@@ -8593,7 +8596,7 @@ fn check_update_release(lang: &str) -> String {
                 };
                 format!(
                     "{header}\n{} {}: <a href=\"{}\">{}</a> — {}",
-                    tg_href("5359954476607521990", "☁️"),
+                    tg_href("5118861066981344121", "✅"),
                     tr2(lang, "Доступно обновление", "Update available"),
                     esc(&url),
                     esc(&release.tag),
@@ -8603,7 +8606,7 @@ fn check_update_release(lang: &str) -> String {
                 )
             } else {
                 // Up to date: same exact already-latest text as
-                // .update (plain "🔃 RCUB" header, ☁️ footer).
+                // .update (plain "🔃 RCUB" header, ✅ footer).
                 already_latest_text(lang, &release)
             }
         }
@@ -9478,18 +9481,18 @@ fn compats_text() -> String {
             // Never the ChatGPT green-circle id here.
             if STABLE.contains(key) {
                 format!("{} {} — stable",
-                        tg_href("5350552124281368665", "✅"),
+                        tg_href("5118861066981344121", "✅"),
                         display(key))
             } else {
                 format!("{} {} — beta",
-                        tg_href("5348171325124943057", "🔺"),
+                        tg_href("5409235172979672859", "⚠️"),
                         display(key))
             }
         })
         .collect();
     format!(
         "<blockquote>{} Current compats: {}</blockquote>\n<blockquote>{}</blockquote>",
-        tg_href("5352775628850505976", "💫"),
+        tg_href("5359785904535774578", "🧩"),
         ordered.len(),
         lines.join("\n"),
     )
@@ -10583,14 +10586,14 @@ mod tests {
         let href = |id: &str, fb: &str|
             format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
         assert!(out.contains(&format!("{} MCUB — stable",
-            href("5350552124281368665", "✅"))), "{out}");
+            href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Hikka — stable",
-            href("5350552124281368665", "✅"))), "{out}");
+            href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} TETKO — stable",
-            href("5350552124281368665", "✅"))), "{out}");
+            href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Ataraxia — beta",
-            href("5348171325124943057", "🔺"))), "{out}");
-        assert!(out.contains("tg://emoji?id=5352775628850505976"), "{out}");
+            href("5409235172979672859", "⚠️"))), "{out}");
+        assert!(out.contains("tg://emoji?id=5359785904535774578"), "{out}");
         assert!(!out.contains("🟡"), "{out}");
         // No ChatGPT green-circle / MCUB orange ids in .compats:
         // Material Expressive pack only.
@@ -11117,13 +11120,13 @@ mod tests {
             href("5426958067763804056", "⏳")));
         assert_eq!(update_stage_line("restart", "ru"), format!(
             "{} Перезапуск..", href("5253864872780769235", "❗️")));
-        // Stage 4, after reboot: ☁️ Update to vX.Y.Z successful!
+        // Stage 4, after reboot: 🎉 Update to vX.Y.Z successful!
         // with the version as the masked release link.
         let expected_after = format!(
             "{header}\n{} Update to \
              <a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v{VERSION}\">v{VERSION}</a> \
              successful!",
-            href("5359954476607521990", "☁️"));
+            href("5435957248314579621", "🎉"));
         assert_eq!(update_restart_success_text(&final_text, "en"),
                    expected_after);
         assert_eq!(update_restart_success_text("", "en"), expected_after);
@@ -11138,7 +11141,7 @@ mod tests {
             "{header}\n{} boom", href("5388785832956016892", "❌")), "{err}");
         assert_eq!(err.matches("❌").count(), 1, "{err}");
         assert!(!err.contains("🔎"), "{err}");
-        // Already-latest exact format: plain header + one ☁️ line,
+        // Already-latest exact format: plain header + one ✅ line,
         // the tag alone carries the hidden release link.
         let release = ReleaseInfo {
             tag: "v2.4.17".into(),
@@ -11149,7 +11152,7 @@ mod tests {
         let expected = format!(
             "{header}\n{} Already the latest version: \
              <a href=\"https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17\">v2.4.17</a>",
-            href("5359954476607521990", "☁️"));
+            href("5118861066981344121", "✅"));
         assert_eq!(already_latest_text("en", &release), expected);
         let mut latest_flow = UpdateFlow::new("en", &["check"]);
         assert_eq!(
