@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.26-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.27-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,24 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.27
+
+- **Dragon-Userbot compat removed.** Pyrogram-style modules no
+  longer load (honest import error; pip still refuses to install
+  real Pyrogram silently). `hikka.compat.dragon` stays importable
+  and honest-errors on access.
+- **Faster restart/loading**: lazy compats (only the frameworks
+  your installed modules use load at boot, the rest on first
+  import; `RCUB_LAZY_COMPATS=0` restores eager loading),
+  bytecode caches for sidecar/compats/modules, module metadata
+  cache, pip fast-path for already-verified deps, and a one-line
+  `[boot]` timing summary in the log.
+- **New `.update` design**: one message, one stage line —
+  🔎 Checking for updates… → ⏳ Update found! Downloading and
+  installing.. → ❗️ Restarting.. → ☁️ Update to vX.Y.Z
+  successful! (version links to the release), href premium
+  emoji everywhere.
 
 ## What's new in 2.4.26
 
@@ -132,7 +150,6 @@ descriptions. A compat has no extra commands of its own.
 | `src/compats/ataraxia` | Ataraxia | 🟡 beta |
 | `src/compats/elys` | Elys | 🟡 beta |
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, via `.im` / `.um`) | 🟡 beta |
-| `src/compats/dragon` | Dragon-Userbot (Pyrogram style) | 🟡 beta |
 | `src/compats/tetko` | TETKO-UserBot | 🟢 stable |
 
 Each compat lives in its own folder with its own README. The honest

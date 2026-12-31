@@ -718,3 +718,19 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   parentheses, Cyrillic etc. install under a sanitized stem
   (loader::sanitize_stem) instead of "Reply to a .py file";
   dlm/url installs and canonical module names sanitize the same way.
+
+## Round 2026-12-31: dragon removal + boot speed + update design (2.4.27)
+
+- Dragon-Userbot compat deleted (compat.py 5201 lines, examples,
+  detection, hooks, tests). pyrogram/dragon stay pip-blocked;
+  hikka.compat.dragon honest-errors; DragonModule marker kept.
+- Lazy compats: boot loads telethon + frameworks detected in
+  installed modules; _LazyCompatFinder loads the rest on first
+  import (.im/eval/runtime). RCUB_LAZY_COMPATS=0 = eager.
+  Bytecode caches (sidecar/compats/TL registry/modules),
+  scan-cache v2 with header metadata, pip fast-path, [boot]
+  timing summary line.
+- .update redesign: single stage line, href premium emoji,
+  Checking -> Update found -> Restarting -> Update to vX.Y.Z
+  successful with release link.
+- Version 2.4.27.

@@ -789,30 +789,6 @@ pub fn module_metadata(source: &str) -> ModuleMeta {
             }
         }
     }
-    // Dragon-Userbot modules are class-less:
-    // modules_help["example"] = {"example_edit [args]*": "doc"}.
-    // The key is the module name, dict entries are command docs
-    // (first token of the key is the command name).
-    for chunk in source.split("modules_help[").skip(1) {
-        let Some((name, rest)) = py_string(chunk) else { continue };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix(']') else { continue };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('=') else { continue };
-        let rest = rest.trim_start();
-        if !rest.starts_with('{') { continue; }
-        if meta.name.is_none() && !name.trim().is_empty() {
-            meta.name = Some(name.trim().to_string());
-        }
-        for (cmd_key, doc) in py_string_dict(rest) {
-            let Some(cmd) = cmd_key.split_whitespace().next() else {
-                continue;
-            };
-            if !meta.command_docs.iter().any(|(n, _)| n == cmd) {
-                meta.command_docs.push((cmd.to_string(), doc));
-            }
-        }
-    }
     // @command("x", doc_ru=..., doc_en=...) docs (metadata fallback).
     for chunk in source.split("@command(").skip(1)
         .chain(source.split("@loader.command(").skip(1))
@@ -857,6 +833,8 @@ pub fn is_framework_package(spec: &str) -> bool {
             | "herokutl" | "elys" | "elystl" | "ataraxia"
             | "ataraxiatl" | "hotaru" | "hotaru-sdk" | "mcub" | "core"
             | "core-inline" | "mcub-utils" | "rcub-modules"
+            // Dragon compat removed, but keep blocking: never let
+            // pip install the real Pyrogram behind the user's back.
             | "dragon" | "dragon-userbot" | "pyrogram" | "tetko"
             | "tetko-userbot"
     )
@@ -1137,8 +1115,9 @@ pub fn strip_empty_meta(text: &str, version: &str, author: &str) -> String {
 }
 
 /// Framework a module was written for, by imports/manifest:
-/// dragon/hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
-/// Dragon (pyrogram / utils.misc) is checked before hikka.
+/// hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
+/// (Dragon-Userbot compat was removed: pyrogram/utils.misc
+/// modules detect as mcub and fail honestly on import.)
 pub fn detect_framework(source: &str) -> &'static str {
     let mut end = source.len().min(65536);
     while end > 0 && !source.is_char_boundary(end) { end -= 1; }
@@ -1151,30 +1130,6 @@ pub fn detect_framework(source: &str) -> &'static str {
             || l.starts_with("from tetko ") || l.starts_with("from tetko.")
             || l.starts_with("import tetko ") || l == "import tetko" {
             return "tetko";
-        }
-    }
-    for line in head.lines() {
-        let l = line.trim_start();
-        // Import of pyrogram[.x] / utils.misc|scripts|db, with a
-        // word boundary so `import pyrogramx` does not count.
-        let dragon_import = [
-            "from pyrogram", "import pyrogram", "from utils.misc",
-            "from utils.scripts", "from utils.db",
-        ]
-        .iter()
-        .any(|prefix| {
-            l.strip_prefix(prefix).is_some_and(|rest| {
-                rest.is_empty()
-                    || rest.starts_with(|c: char| {
-                        c.is_whitespace() || c == '.' || c == ','
-                    })
-            })
-        });
-        let utils_import = l.starts_with("from utils import")
-            && l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|w| matches!(w, "misc" | "scripts" | "db"));
-        if dragon_import || utils_import {
-            return "dragon";
         }
     }
     if head.contains("HOTARU = {") || head.contains("HOTARU={") {
@@ -1768,22 +1723,6 @@ mod tests {
         assert_eq!(m.name.as_deref(), Some("Uploader"));
         assert!(m.description.contains("Загрузка любого сообщения"));
 
-        // Dragon class-less module: modules_help names it and
-        // carries the command docs.
-        let m = module_metadata(
-            "from pyrogram import Client, filters\n\
-             from utils.misc import modules_help, prefix\n\
-             modules_help[\"example\"] = {\n\
-             \"example_edit [text]*\": \"edit doc\",\n\
-             \"example_send\": \"send doc\"}\n");
-        assert!(!m.is_class_style);
-        assert_eq!(m.name.as_deref(), Some("example"));
-        assert_eq!(
-            m.command_docs,
-            vec![
-                ("example_edit".to_string(), "edit doc".to_string()),
-                ("example_send".to_string(), "send doc".to_string()),
-            ]);
     }
 
     #[test]
@@ -1835,16 +1774,17 @@ mod tests {
         assert_eq!(detect_framework("from heroku import loader\n"), "heroku");
         assert_eq!(detect_framework("from hikka import loader\n"), "hikka");
         assert_eq!(detect_framework("x = 'hikka'\n"), "mcub");
-        // Dragon is checked before hikka.
+        // Dragon compat removed: pyrogram modules are not a
+        // framework anymore (relative loader still means hikka).
         assert_eq!(
             detect_framework(
                 "from pyrogram import Client, filters\n\
                  from .. import loader, utils\n"),
-            "dragon");
+            "hikka");
         assert_eq!(
             detect_framework("from utils.misc import modules_help, prefix\n"),
-            "dragon");
-        assert_eq!(detect_framework("import pyrogram.types\n"), "dragon");
+            "mcub");
+        assert_eq!(detect_framework("import pyrogram.types\n"), "mcub");
         assert_eq!(detect_framework("x = 'pyrogram'\n"), "mcub");
         assert_eq!(detect_framework("import pyrogramx\n"), "mcub");
         assert_eq!(detect_framework("from .. import loader, utils\n"), "hikka");
@@ -1964,7 +1904,9 @@ mod tests {
             vec!["aiohttp"]);
         assert!(is_framework_package("Hotaru_SDK"));
         assert!(!is_framework_package("speedtest-cli"));
-        // Dragon/pyrogram are compat shims, never pip packages.
+        // dragon/pyrogram stay pip-blocked even though the Dragon
+        // compat is gone: pip must not silently install the real
+        // Pyrogram for a module RCUB cannot run.
         assert_eq!(
             parse_requires("# requires: pyrogram dragon requests\n"),
             vec!["requests"]);
