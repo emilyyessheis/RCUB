@@ -16,6 +16,17 @@ shown in man with version/developer from the manifest and type
 Loaded by the sidecar from `compats/hotaru/compat.py` (written by
 Rust from `src/compats/hotaru/`). Example: SamFiles-1.2.1 .hmod.
 
+Structure: `compat.py` is a thin entry point exec'ing `sdk.py`
+(hotaru/hotaru_sdk decorators and types) then `register.py`
+(`register_hotaru_compat`) into the shared globals. The loader
+stays a separately loaded module: `loader.py` is an entry shim
+exec'ing, in original order, `packages.py` (manifest/package
+validation, import checks, .hbk codec), `loader_sdk.py` (SDK
+shim/dispatcher semantics), `state.py` (state namespace),
+`context.py` (attachments/files/net/shell + ModuleContext),
+`gateway.py` (ctx.tg gateway) and `dispatch.py` (the `Hotaru`
+loader class). No imports between parts.
+
 ## Enforcement (2.4.26)
 
 There is **no sandbox**: upstream Hotaru isolates each module in

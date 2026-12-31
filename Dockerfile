@@ -28,7 +28,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     VIRTUAL_ENV=/data/.venv \
-    PATH=/data/.venv/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/data/.venv/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git procps python3 python3-pip python3-venv tzdata util-linux \

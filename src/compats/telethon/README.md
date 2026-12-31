@@ -4,6 +4,15 @@ Telethon/HikkaTL/HerokuTL/ElysTL/AtaraxiaTL compat.
 
 Loaded by the sidecar from `compats/telethon/compat.py` (written by Rust from `src/compats/telethon/`).
 
+Structure: `compat.py` is a thin entry point exec'ing
+`surface.py` (BinaryReader, username/tl_vars helpers, session
+errors) then `register.py` (`register_telethon_compat`) into the
+shared globals. `tl_registry.py` remains the lazily loaded
+registry shim; its generated constructor data is split by
+category into `tl_types.py` (`T` lines), `tl_namespaced.py`
+(`N` lines) and `tl_functions.py` (`F` lines), concatenated
+back into `TL_REGISTRY` by the shim. No imports between parts.
+
 Stub mode (no real telethon installed): one canonical class per TL
 constructor across all alias tops and `types`/`tl.types`, created
 lazily from `tl_registry.py` (generated from grammers-tl-types

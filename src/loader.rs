@@ -220,8 +220,9 @@ fn pack_section(
 ) -> std::sync::Arc<HashMap<String, String>> {
     // Cached: this used to re-read + re-parse the whole YAML section
     // on EVERY loader_str call (install logs, forms, boot texts).
-    // Key carries file mtime+len so a custom pack install still
-    // takes effect without a restart.
+    // Key carries a hash of the file content (already read below)
+    // so a custom pack install takes effect without a restart,
+    // even a same-size edit inside one mtime tick.
     use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, Arc<HashMap<String, String>>>>> =
         OnceLock::new();
@@ -232,14 +233,13 @@ fn pack_section(
         format!("core/langpacks/custom/{lang}.yaml"),
         format!("core/langpacks/{lang}.yaml"),
     ] {
-        if let Ok(meta) = std::fs::metadata(&path) {
-            let stamp = meta.modified().ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos()).unwrap_or(0);
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                source = Some((format!("{path}:{stamp}:{}", meta.len()), text));
-                break;
-            }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            text.hash(&mut hasher);
+            source = Some((format!("{path}:{:x}", hasher.finish()), text));
+            break;
         }
     }
     let (key, text) = match source {
@@ -860,7 +860,7 @@ pub fn module_metadata(source: &str) -> ModuleMeta {
 }
 
 /// Framework packages provided by the RCUB compat layer, never pip:
-/// a `# requires: pixelazer speedtest-cli` header installs only
+/// a `# requires: hikka speedtest-cli` header installs only
 /// speedtest-cli. Mirrors `_FRAMEWORK_PACKAGES` in pymodules.rs.
 pub fn is_framework_package(spec: &str) -> bool {
     let name: String = spec
@@ -870,14 +870,16 @@ pub fn is_framework_package(spec: &str) -> bool {
     let norm = name.to_lowercase().replace(['_', '.'], "-");
     matches!(
         norm.as_str(),
-        "pixelazer" | "pixelazertl" | "hikka" | "hikkatl" | "heroku"
+        "hikka" | "hikkatl" | "heroku"
             | "herokutl" | "elys" | "elystl" | "ataraxia"
             | "ataraxiatl" | "hotaru" | "hotaru-sdk" | "mcub" | "core"
             | "core-inline" | "mcub-utils" | "rcub-modules"
-            // Dragon compat removed, but keep blocking: never let
-            // pip install the real Pyrogram behind the user's back.
+            // Dragon/TETKO/Pixelazer compats removed, but keep
+            // blocking: never let pip install the real Pyrogram
+            // or a foreign tetko/pixelazer package silently.
             | "dragon" | "dragon-userbot" | "pyrogram" | "tetko"
-            | "tetko-userbot"
+            | "tetko-userbot" | "pixelazer" | "pixelazertl"
+            | "pixelazer-tl"
     )
 }
 
@@ -1156,23 +1158,14 @@ pub fn strip_empty_meta(text: &str, version: &str, author: &str) -> String {
 }
 
 /// Framework a module was written for, by imports/manifest:
-/// hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
-/// (Dragon-Userbot compat was removed: pyrogram/utils.misc
-/// modules detect as mcub and fail honestly on import.)
+/// hotaru/ataraxia/elys/heroku/hikka, else mcub.
+/// (Dragon/TETKO/Pixelazer compats were removed: their modules
+/// detect as mcub/hikka and fail honestly on import.)
 pub fn detect_framework(source: &str) -> &'static str {
     let mut end = source.len().min(65536);
     while end > 0 && !source.is_char_boundary(end) { end -= 1; }
     let head = &source[..end];
     if head.contains("heroku_min") { return "heroku"; }
-    if head.contains("pixelazer_min") { return "pixelazer"; }
-    for line in head.lines() {
-        let l = line.trim_start();
-        if l.starts_with("from core.tetko") || l.starts_with("import core.tetko")
-            || l.starts_with("from tetko ") || l.starts_with("from tetko.")
-            || l.starts_with("import tetko ") || l == "import tetko" {
-            return "tetko";
-        }
-    }
     if head.contains("HOTARU = {") || head.contains("HOTARU={") {
         return "hotaru";
     }
@@ -1181,8 +1174,7 @@ pub fn detect_framework(source: &str) -> &'static str {
     // XCdn is Ataraxia because it imports ataraxiatl.*, not Hikka.
     // Word-boundary match, so `import ataraxiatlx` does not count.
     for (tl, fw) in [("ataraxiatl", "ataraxia"), ("elystl", "elys"),
-                     ("hikkatl", "hikka"), ("herokutl", "heroku"),
-                     ("pixelazertl", "pixelazer")] {
+                     ("hikkatl", "hikka"), ("herokutl", "heroku")] {
         for line in head.lines() {
             let l = line.trim_start();
             if (l.starts_with("from ") || l.starts_with("import "))
@@ -1193,7 +1185,7 @@ pub fn detect_framework(source: &str) -> &'static str {
             }
         }
     }
-    for fw in ["hotaru", "ataraxia", "elys", "pixelazer", "heroku", "hikka"] {
+    for fw in ["hotaru", "ataraxia", "elys", "heroku", "hikka"] {
         for line in head.lines() {
             let l = line.trim_start();
             if (l.starts_with("from ") || l.starts_with("import "))
@@ -1202,7 +1194,7 @@ pub fn detect_framework(source: &str) -> &'static str {
             {
                 return match fw {
                     "hotaru" => "hotaru", "ataraxia" => "ataraxia",
-                    "elys" => "elys", "pixelazer" => "pixelazer",
+                    "elys" => "elys",
                     "heroku" => "heroku", _ => "hikka",
                 };
             }
@@ -1830,9 +1822,10 @@ mod tests {
         assert_eq!(detect_framework("HOTARU = {}\n"), "hotaru");
         assert_eq!(detect_framework("from ataraxia import loader\n"), "ataraxia");
         assert_eq!(detect_framework("from elys import loader\n"), "elys");
-        assert_eq!(detect_framework("from pixelazer import loader\n"), "pixelazer");
-        assert_eq!(detect_framework("from core.tetko import Module, command\n"), "tetko");
-        assert_eq!(detect_framework("from core.tetko.decorators import rate_limit\n"), "tetko");
+        assert_eq!(detect_framework("from pixelazer import loader\n"), "mcub");
+        // TETKO compat removed: core.tetko modules detect as
+        // mcub and fail honestly on import.
+        assert_eq!(detect_framework("from core.tetko import Module, command\n"), "mcub");
         assert_eq!(detect_framework("from heroku import loader\n"), "heroku");
         assert_eq!(detect_framework("from hikka import loader\n"), "hikka");
         assert_eq!(detect_framework("x = 'hikka'\n"), "mcub");
@@ -1859,7 +1852,7 @@ mod tests {
             "ataraxia");
         for (tl, fw) in [("elystl", "elys"), ("hikkatl", "hikka"),
                          ("herokutl", "heroku"),
-                         ("pixelazertl", "pixelazer")] {
+                         ] {
             assert_eq!(
                 detect_framework(&format!(
                     "from {tl}.tl.types import Message\n\

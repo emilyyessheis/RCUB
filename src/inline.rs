@@ -3616,8 +3616,10 @@ impl EditTarget {
     }
 }
 
-/// Minimal Bot API client. The token travels in the child environment,
-/// not in argv, so it does not show up in `ps`.
+/// Minimal Bot API client. The token travels in curl's stdin
+/// config, never in argv or the environment, so it does not show
+/// up in `ps` (an earlier sh+env version leaked it: sh expanded
+/// the URL into curl's argv).
 #[derive(Debug, Clone)]
 pub struct BotApiClient {
     token: String,
@@ -3662,6 +3664,49 @@ pub fn edit_message_text_params(
         params.insert("reply_markup".into(), kb.to_json());
     }
     params
+}
+
+/// Fixed curl argv for Bot API calls: no URL, no token, no payload
+/// (all three go through the stdin config below).
+fn bot_api_curl_args(timeout_secs: u64) -> Vec<String> {
+    vec![
+        "-q".into(),
+        "-sS".into(),
+        "--http1.1".into(),
+        "--connect-timeout".into(),
+        "10".into(),
+        "--max-time".into(),
+        timeout_secs.to_string(),
+        "--config".into(),
+        "-".into(),
+    ]
+}
+
+/// Escape a value for a double-quoted curl config string.
+fn curl_config_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// curl config (stdin) for one Bot API call: the token-bearing URL
+/// and the JSON payload live here, not in argv. `data-binary` with
+/// a literal (non-@) value sends the string as-is.
+fn bot_api_curl_config(url: &str, payload_json: &str) -> String {
+    format!(
+        "url = \"{}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"{}\"\n",
+        curl_config_escape(url),
+        curl_config_escape(payload_json),
+    )
 }
 
 impl BotApiClient {
@@ -3734,19 +3779,14 @@ impl BotApiClient {
         timeout_secs: u64,
     ) -> InlineResult<Value> {
         let url = format!("{}/{}", self.base_url.trim_end_matches('/'), method);
-        let payload = serde_json::to_vec(&params)
+        let payload = serde_json::to_string(&params)
             .map_err(|e| InlineError::Transport(format!("encode params: {e}")))?;
-        let mut child = tokio::process::Command::new("sh")
+        // Token-bearing URL + payload via stdin config, never argv
+        // (ps) and never env (sh used to expand it into argv).
+        let config = bot_api_curl_config(&url, &payload);
+        let mut child = tokio::process::Command::new("curl")
             .kill_on_drop(true)
-            .arg("-c")
-            .arg(
-                "exec curl -q -sS --http1.1 --connect-timeout 10 \
-                 --max-time \"$1\" -H 'Content-Type: application/json' \
-                 --data-binary @- \"$RCUB_INLINE_BOT_URL\"",
-            )
-            .arg("rcub-inline")
-            .arg(timeout_secs.to_string())
-            .env("RCUB_INLINE_BOT_URL", &url)
+            .args(bot_api_curl_args(timeout_secs))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -3757,7 +3797,7 @@ impl BotApiClient {
             curl_pid_register(curl_pid);
         }
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.write_all(config.as_bytes()).await;
             let _ = stdin.shutdown().await;
         }
         let output = tokio::time::timeout(
@@ -9729,6 +9769,26 @@ mod tests {
             description: "Bad Request: can't parse entities".into(),
             retry_after: None,
         }));
+    }
+
+#[test]
+    fn bot_api_curl_argv_has_no_token() {
+        let token = "123456:SECRETtokenSECRETtokenSECRET";
+        let url = format!("https://api.telegram.org/bot{token}/getUpdates");
+        let payload = r#"{"offset":1,"text":"a\"b\\c\n☁"}"#;
+        let args = bot_api_curl_args(35);
+        for arg in &args {
+            assert!(!arg.contains(token), "token in argv: {arg}");
+            assert!(!arg.contains("api.telegram.org"), "url in argv: {arg}");
+            assert!(!arg.contains("offset"), "payload in argv: {arg}");
+        }
+        assert!(args.iter().any(|a| a == "--config"));
+        // Token and payload live only in the stdin config, escaped
+        // so curl's config parser restores them byte-for-byte.
+        let config = bot_api_curl_config(&url, payload);
+        assert!(config.contains(&format!("url = \"{url}\"")));
+        assert!(config.contains(r#"data-binary = "{\"offset\":1"#));
+        assert!(config.contains(r#"a\\\"b\\\\c\\n☁"#));
     }
 
     #[test]

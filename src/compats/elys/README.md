@@ -8,6 +8,27 @@ from `compats/elys/compat.py` (written by Rust from
 in `src/pymodules.rs`. Surface and limits: PARITY.md,
 "Elys modules" section.
 
+The entry file is thin: `_exec_compat_parts([...])` execs the
+parts below in order into the shared sidecar globals. Parts do
+not import each other; definition order is the original
+single-file order, with registration last.
+
+Folder structure:
+
+- `compat.py` — entry point / ordered part list
+- `database.py` — Database facade
+- `pointers.py` — nested pointer and middleware classes
+- `emojis.py` — emoji registry and conversion surface
+- `log.py` — exception/log handler helpers
+- `inline.py` — inline mixins, bot-update handlers, FSM surface
+- `internal.py` — honest raisers and `_internal` facade
+- `storage.py` — local/remote storage and `tl_cache` facades
+- `dispatcher.py` — dispatcher facade
+- `configurator.py` — configurator/qr/mcub_compat facades
+- `inline_tl.py` — `inline.tl` surface
+- `assets.py` — database asset-channel methods
+- `register.py` — `register_elys_compat` (loaded last)
+
 Tree: `elys.loader/utils/security/validators/types/inline/geek/
 translations/main/version/database/emojis/pointers/log/libraries/
 modules` plus the known periphery `_internal/_local_storage/

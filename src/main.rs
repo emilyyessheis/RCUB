@@ -5,7 +5,6 @@
 mod fetch;
 mod inline;
 mod loader;
-mod mirror;
 mod pymodules;
 mod registry;
 mod system;
@@ -27,7 +26,48 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.29";
+const VERSION: &str = "2.4.31";
+// ---------------------------------------------------------------------------
+// Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
+// lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
+// ---------------------------------------------------------------------------
+fn gradient_block(text: &str) -> String {
+    let stops = [(200u8,0u8,0u8),(230,60,0),(255,140,0),(220,220,220)];
+    let total = text.chars().filter(|c| *c != '\n').count().max(1);
+    let mut out = String::new(); let mut i = 0usize;
+    for c in text.chars() {
+        if c == '\n' { out.push_str("\x1b[0m\n"); continue; }
+        let t = i as f64 / total as f64 * (stops.len() - 1) as f64;
+        let k = (t.floor() as usize).min(stops.len() - 2);
+        let f = t - k as f64;
+        let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * f).round() as u8;
+        out.push_str(&format!("\x1b[1m\x1b[38;2;{};{};{}m{}", mix(stops[k].0, stops[k+1].0), mix(stops[k].1, stops[k+1].1), mix(stops[k].2, stops[k+1].2), c));
+        i += 1;
+    }
+    out.push_str("\x1b[0m"); out
+}
+/// Old-style diagnostic line: "inline: x" -> " [inline] x",
+/// anything else is a boot line: " [booting]: x".
+fn term_line(msg: &str) -> String {
+    for tag in ["inline", "py", "cfg", "guest", "log_bot", "info"] {
+        if let Some(rest) = msg.strip_prefix(&format!("{tag}: ")) {
+            return format!(" [{tag}] {rest}");
+        }
+    }
+    for tag in ["healthcheck", "updates"] {
+        if let Some(rest) = msg.strip_prefix(&format!("{tag} ")) {
+            return format!(" [{tag}] {rest}");
+        }
+    }
+    if msg.starts_with("python modules off") {
+        return format!("[WARNING] kernel: {msg}");
+    }
+    format!(" [booting]: {msg}")
+}
+fn term_info(msg: &str) { println!("{}", term_line(msg)); }
+fn term_warn(msg: &str) { eprintln!("{}", term_line(msg)); }
+fn term_error(msg: &str) { eprintln!(" [root]: Error: {msg}"); }
+
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1901,7 +1941,7 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
         }
         // Original: log + error edit, then fall through to the
         // banner/plain edit below.
-        eprintln!(" [info] rich edit failed, falling back to banner/plain");
+        term_info("info: rich edit failed, falling back to banner/plain");
     }
     let shown = match &banner {
         Some(InfoBanner::WebPage(url)) => {
@@ -2188,8 +2228,9 @@ fn install_failure(
         // registered its commands: keep it installed, the error
         // stays in load_errors/log instead of rolling back a
         // working complex module.
-        eprintln!("[iload] {stem} registered with errors: {}",
-                  new_errors.join("; "));
+        term_warn(&format!(
+            "iload: {stem} registered with errors: {}",
+            new_errors.join("; ")));
     }
     let declared = source_commands(source);
     for cmd in &declared {
@@ -2414,8 +2455,7 @@ fn module_loaded_text(
     let type_text = if framework != "mcub" {
         let name = match framework {
             "hotaru" => "Hotaru", "ataraxia" => "Ataraxia",
-            "elys" => "Elys", "pixelazer" => "Pixelazer",
-            "tetko" => "TETKO",
+            "elys" => "Elys",
             "heroku" => "Heroku",
             _ => "Hikka",
         };
@@ -3173,6 +3213,7 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
         };
         let mut last = String::new();
         let mut last_is_man_rich = false;
+        let mut last_is_term = false;
         let mut handled_any = false;
         for (op, seg) in system::parse_pipeline(&text) {
             // && runs only after output, || only after no output.
@@ -3215,6 +3256,7 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
             if let Some(out) = special {
                 last = out;
                 last_is_man_rich = false;
+                last_is_term = false;
                 handled_any = true;
                 continue;
             }
@@ -3225,6 +3267,15 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
             } else {
                 sa
             };
+            if sn == "t" {
+                // terminal.py piped mode: run, output is the pipe
+                // value (plain text, no card design).
+                last = system::term_piped_command(&sa, &last, &lang);
+                last_is_man_rich = false;
+                last_is_term = true;
+                handled_any = true;
+                continue;
+            }
             if sn == "py" {
                 if let Some(py) = &st.py {
                     let outputs = py.eval_py(&sa, message_json(&msg)).await;
@@ -3248,6 +3299,7 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
                         }
                     }
                 }
+                last_is_term = false;
                 continue;
             }
             // Same py-first rule as the plain path: an installed
@@ -3274,6 +3326,7 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
             }
             if py_handled {
                 last_is_man_rich = false;
+                last_is_term = false;
             }
             if !py_handled {
                 if let Some(out) = system::handle_system(
@@ -3283,6 +3336,7 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
                     // remember it so the final render is a rich
                     // edit, not a plain blockquote conversion.
                     last_is_man_rich = matches!(sn.as_str(), "man" | "help");
+                    last_is_term = false;
                     last = out;
                     handled_any = true;
                 }
@@ -3291,6 +3345,17 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
         if last_is_man_rich && !last.is_empty() {
             if !rich_edit_msg(&st, &msg, &last).await {
                 edit(&msg, man_no_inline_text(&lang)).await;
+            }
+        } else if last_is_term {
+            // Piped terminal: plain-text edit of the output, or
+            // "done" when the command printed nothing.
+            if api_gate("EditMessage").is_ok() {
+                let text = if last.is_empty() {
+                    "done".to_string()
+                } else {
+                    last.clone()
+                };
+                let _ = msg.edit(InputMessage::new().text(text)).await;
             }
         } else if !last.is_empty() {
             edit(&msg, &last).await;
@@ -4536,7 +4601,7 @@ async fn handle_guest(client: Client, msg: Message, st: Arc<State>, edited: bool
                 }
             });
         }
-        Err(e) => println!(" [guest] copy failed: {e}"),
+        Err(e) => term_warn(&format!("guest: copy failed: {e}")),
     }
 }
 
@@ -4616,21 +4681,6 @@ fn dispatch_message(
     }
 }
 
-fn gradient_block(text: &str) -> String {
-    let stops = [(200u8,0u8,0u8),(230,60,0),(255,140,0),(220,220,220)];
-    let total = text.chars().filter(|c| *c != '\n').count().max(1);
-    let mut out = String::new(); let mut i = 0usize;
-    for c in text.chars() {
-        if c == '\n' { out.push_str("\x1b[0m\n"); continue; }
-        let t = i as f64 / total as f64 * (stops.len() - 1) as f64;
-        let k = (t.floor() as usize).min(stops.len() - 2);
-        let f = t - k as f64;
-        let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * f).round() as u8;
-        out.push_str(&format!("\x1b[1m\x1b[38;2;{};{};{}m{}", mix(stops[k].0, stops[k+1].0), mix(stops[k].1, stops[k+1].1), mix(stops[k].2, stops[k+1].2), c));
-        i += 1;
-    }
-    out.push_str("\x1b[0m"); out
-}
 /// Hotaru is loader compat (.im / sidecar), not a user module.
 /// Remove the legacy auto-installed HotaruMCUB.py from
 /// modules_loaded/ so it stops showing up as a module and stealing
@@ -4809,7 +4859,7 @@ async fn async_main() -> R<()> {
                 cfg = load_config()?;
             }
             Err(e) => {
-                eprintln!(" [booting]: setup wizard failed ({e}); console auth");
+                term_warn(&format!("setup wizard failed ({e}); console auth"));
             }
         }
     }
@@ -4817,7 +4867,7 @@ async fn async_main() -> R<()> {
         if !cfg_path().exists() {
             save_config(&cfg);
         }
-        println!(" [booting]: config.json is the placeholder: fill api_id/api_hash/phone,                   put an MCUB config in ~/MCUB-fork or ~/.MCUB, or enable the web wizard, then restart");
+        println!(" [booting]: config.json is the placeholder: fill api_id/api_hash/phone, put an RCUB config in ~/RCUB or ~/.RCUB, or enable the web wizard, then restart");
         std::process::exit(0);
     }
     let session_file = std::env::var("RCUB_SESSION").unwrap_or_else(|_| "rcub.session".into());
@@ -4902,11 +4952,11 @@ async fn async_main() -> R<()> {
                 let session = match opened {
                     Ok(Ok(session)) => Arc::new(session),
                     Ok(Err(e)) => {
-                        eprintln!(" [inline] MTProto bot session open failed ({e}); rich forms will use plain fallback");
+                        term_warn(&format!("inline bot session failed ({e}); plain forms"));
                         return;
                     }
                     Err(_) => {
-                        eprintln!(" [inline] MTProto bot session open timed out after 10s (locked by another instance?); rich forms will use plain fallback");
+                        term_warn("inline bot session timed out after 10s (locked by another instance?); plain forms");
                         return;
                     }
                 };
@@ -4942,11 +4992,11 @@ async fn async_main() -> R<()> {
                 match auth {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        eprintln!(" [inline] MTProto bot {e}; rich forms will use plain fallback");
+                        term_warn(&format!("inline bot {e}; plain forms"));
                         return;
                     }
                     Err(_) => {
-                        eprintln!(" [inline] MTProto bot auth timed out after 30s; rich forms will use plain fallback");
+                        term_warn("inline bot auth timed out after 30s; plain forms");
                         return;
                     }
                 }
@@ -5026,11 +5076,11 @@ async fn async_main() -> R<()> {
     let py = match py_task.await {
         Ok(Ok(p)) => Some(Arc::new(p)),
         Ok(Err(e)) => {
-            eprintln!("[WARNING] kernel: python modules off: {e}");
+            term_warn(&format!("python modules off: {e}"));
             None
         }
         Err(e) => {
-            eprintln!("[WARNING] kernel: python modules off: {e}");
+            term_warn(&format!("python modules off: {e}"));
             None
         }
     };
@@ -5045,7 +5095,7 @@ async fn async_main() -> R<()> {
                         std::future::pending::<()>().await;
                         drop(handle);
                     }
-                    Err(e) => eprintln!(" [booting]: web panel failed: {e}"),
+                    Err(e) => term_warn(&format!("web panel failed: {e}")),
                 }
             });
         }
@@ -5106,8 +5156,8 @@ async fn async_main() -> R<()> {
             let res = inline::provision_bot(
                 Some(&client_prov), opts).await;
             if !res.success {
-                println!(" [booting]: inline bot provision failed: {}",
-                         res.message);
+                term_warn(&format!(
+                    "inline bot provision failed: {}", res.message));
                 return;
             }
             let token = match res.token.clone() {
@@ -5155,7 +5205,7 @@ async fn async_main() -> R<()> {
                 tick.tick().await;
                 if api_gate("Ping").is_ok() {
                     if let Err(e) = hc.invoke(&grammers_tl_types::functions::Ping { ping_id: 2 }).await {
-                        eprintln!(" [healthcheck] ping failed: {e}");
+                        term_warn(&format!("healthcheck ping failed: {e}"));
                     }
                 }
             }
@@ -5335,10 +5385,11 @@ async fn async_main() -> R<()> {
         let mstart = stamp_secs(&MODULES_START_UNIX);
         let mend = stamp_secs(&MODULES_END_UNIX);
         let now = unix_now_f64();
-        println!(" [boot] rust: config+auth+inline={:.0}ms modules-window={:.0}ms total-to-ready={:.0}ms",
+        let total_s = (now - boot).max(0.0);
+        println!("[boot] rust: config+auth+inline={:.0}ms modules-window={:.0}ms total-to-ready={:.0}ms",
             ((mstart - boot) * 1000.0).max(0.0),
             ((mend - mstart) * 1000.0).max(0.0),
-            ((now - boot) * 1000.0).max(0.0));
+            total_s * 1000.0);
     }
     let mut updates = client.stream_updates(updates, UpdatesConfiguration { catch_up: false }).await?;
     let mut attempt: u32 = 0;
@@ -5348,7 +5399,7 @@ async fn async_main() -> R<()> {
             // SenderPool runner died: the updates channel cannot be
             // rebuilt in-process, exit 42 so run.sh restarts us.
             _ = &mut pool => {
-                eprintln!(" [updates] sender pool stopped; restarting");
+                term_warn("updates sender pool stopped; restarting");
                 inline::kill_bot_api_children();
                 std::process::exit(42);
             }
@@ -5358,7 +5409,7 @@ async fn async_main() -> R<()> {
                     Err(e) => {
                         attempt += 1;
                         let delay = web::reconnect_delay(attempt);
-                        eprintln!(" [updates] stream error: {e}; reconnect in {delay:?} (attempt {attempt})");
+                        term_warn(&format!("updates stream error: {e}; reconnect in {delay:?} (attempt {attempt})"));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -13563,9 +13614,7 @@ async fn send_form_id(
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             if !st.inline_shared.poll_ready() {
-                eprintln!(
-                    " [inline] form {form_id}: getUpdates polling not ready after 20s (409/other poller?); trying anyway"
-                );
+                term_warn(&format!("inline: form {form_id}: getUpdates polling not ready after 20s (409/other poller?); trying anyway"));
             }
         }
         let sent = async {
@@ -13630,13 +13679,13 @@ async fn send_form_id(
                 return (true, form_id);
             }
             Err(e) => {
-                eprintln!(" [inline] form {form_id} inline send failed ({e}); plain fallback");
+                term_warn(&format!("inline: form {form_id} inline send failed ({e}); plain fallback"));
                 inline_err = Some(e);
             }
         }
     }
     if bot_username(st).await.is_none() {
-        eprintln!(" [inline] form {form_id}: no inline bot configured; plain fallback");
+        term_warn(&format!("inline: form {form_id}: no inline bot configured; plain fallback"));
     }
     // Fallback: plain userbot message, buttons as rich rows. Media
     // forms with a URL keep the media; local-file media was already
@@ -13644,7 +13693,7 @@ async fn send_form_id(
     let peer_ref = match resolve_peer_ref(client, &st.ctx.session, &json!({"chat_id": chat_id})).await {
         Ok(peer_ref) => peer_ref,
         Err(e) => {
-            eprintln!(" [inline] form fallback peer: {e}");
+            term_warn(&format!("inline: form fallback peer: {e}"));
             if let Some(mid) = placeholder_id {
                 let err = inline_err.as_deref().unwrap_or(&e);
                 edit_open_inline_placeholder_error(
@@ -13713,7 +13762,7 @@ async fn send_form_id(
             (true, form_id)
         }
         Err(e) => {
-            eprintln!(" [inline] form fallback send: {e}");
+            term_warn(&format!("inline: form fallback send: {e}"));
             if let Some(mid) = placeholder_id {
                 let err = inline_err.as_deref().unwrap_or(&e);
                 edit_open_inline_placeholder_error(
@@ -13842,7 +13891,7 @@ async fn handle_click_output(
         }
     }
     let Some(data) = data else {
-        eprintln!(" [py] click: no callback data to press");
+        term_warn("py: click: no callback data to press");
         return;
     };
     let inline_id = extra.get("inline_message_id")
@@ -13857,7 +13906,7 @@ async fn handle_click_output(
          o.message_id.map(|i| i as i32).unwrap_or(fallback_msg))
     };
     if chat_id == 0 || msg_id == 0 {
-        eprintln!(" [py] click: no peer/message");
+        term_warn("py: click: no peer/message");
         return;
     }
     match resolve_peer_ref(client, &st.ctx.session,
@@ -13871,10 +13920,10 @@ async fn handle_click_output(
                     data: Some(data), password: None,
                 }).await
             {
-                eprintln!(" [py] click failed: {e}");
+                term_warn(&format!("py: click failed: {e}"));
             }
         }
-        Err(e) => eprintln!(" [py] click peer: {e}"),
+        Err(e) => term_warn(&format!("py: click peer: {e}")),
     }
 }
 
@@ -13947,7 +13996,7 @@ async fn render_py_outputs(
                             edit(msg, &html).await;
                         }
                     }
-                    Err(e) => eprintln!(" [py] edit_rich: {e}"),
+                    Err(e) => term_warn(&format!("py: edit_rich: {e}")),
                 }
             }
             "reply" => {
@@ -13997,7 +14046,7 @@ async fn render_py_outputs(
                 // only carries the final text for pipeline/result
                 // consumers and must not be re-rendered.
             }
-            other => eprintln!(" [py] unknown output kind {other}"),
+            other => term_warn(&format!("py: unknown output kind {other}")),
         }
     }
 }
@@ -14056,8 +14105,7 @@ async fn render_py_outputs_detached(
             }
             "inline" | "inline_temp" | "callback_answer" | "delete_form"
             | "live_edit" => {}
-            other => eprintln!(
-                " [py] detached event output {other} not rendered (chat_id={chat_id})"),
+            other => term_warn(&format!("py: detached event output {other} not rendered (chat_id={chat_id})")),
         }
     }
 }
@@ -14098,12 +14146,10 @@ async fn render_chosen_outputs(
                                     &st.client, inline_id, rich, &fallback, markup,
                                 ).await {
                                     Ok(()) => done = true,
-                                    Err(e) => eprintln!(
-                                        " [inline] chosen edit_rich failed ({e}); plain edit fallback"),
+                                    Err(e) => term_warn(&format!("inline: chosen edit_rich failed ({e}); plain edit fallback")),
                                 }
                             }
-                            Err(e) => eprintln!(
-                                " [inline] chosen edit_rich build failed ({e}); plain edit fallback"),
+                            Err(e) => term_warn(&format!("inline: chosen edit_rich build failed ({e}); plain edit fallback")),
                         }
                     }
                     if !done {
@@ -14192,7 +14238,7 @@ async fn rich_edit_inline_kb(
     kb: &inline::InlineKeyboard,
 ) -> bool {
     let Some(parsed) = inline::InlineMessageId::parse(inline_id) else {
-        eprintln!(" [inline] rich_edit_inline: bad inline_message_id {inline_id:?}");
+        term_warn(&format!("inline: rich_edit_inline: bad inline_message_id {inline_id:?}"));
         return false;
     };
     let rich = match inline::html_to_input_rich_message(
@@ -14204,7 +14250,7 @@ async fn rich_edit_inline_kb(
         Err(e) => {
             // Silent build failure here used to drop man pagination
             // to the plain Bot API edit with no log line at all.
-            eprintln!(" [inline] rich_edit_inline build failed ({e})");
+            term_warn(&format!("inline: rich_edit_inline build failed ({e})"));
             return false;
         }
     };
@@ -14215,7 +14261,7 @@ async fn rich_edit_inline_kb(
     )
     .0;
     if let Err(e) = api_gate("EditInlineBotMessage") {
-        eprintln!(" [inline] rich_edit_inline gated ({e})");
+        term_warn(&format!("inline: rich_edit_inline gated ({e})"));
         return false;
     }
     // Inline rich edits must be issued by the bot account
@@ -14240,7 +14286,7 @@ async fn rich_edit_inline_kb(
         // rich design turned plain on a page-button press.
         Err(e) if e.to_string().contains("MESSAGE_NOT_MODIFIED") => true,
         Err(e) => {
-            eprintln!(" [inline] rich_edit_inline failed ({e})");
+            term_warn(&format!("inline: rich_edit_inline failed ({e})"));
             false
         }
     }
@@ -14254,6 +14300,46 @@ async fn rich_edit_inline(
     kb: &inline::InlineKeyboard,
 ) -> bool {
     rich_edit_inline_kb(st, inline_id, html, kb).await
+}
+
+/// Rich inline edit with an embedded document file (terminal
+/// output_file in the card); error text preserved for the
+/// EMOJI/DOCUMENT_INVALID plain-emoji downgrade.
+async fn rich_edit_inline_files_result(
+    st: &Arc<State>,
+    inline_id: &str,
+    html: &str,
+    kb: &inline::InlineKeyboard,
+    file_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let parsed = inline::InlineMessageId::parse(inline_id)
+        .ok_or_else(|| format!("bad inline_message_id {inline_id:?}"))?;
+    let client = inline::mtproto_bot_client()
+        .unwrap_or_else(|| st.client.clone());
+    let mut files = Vec::new();
+    if let Some(path) = file_path {
+        api_gate("UploadFile")?;
+        files.push(inline::upload_rich_file(
+            &client, "out", path,
+            Some(inline::RichMediaKind::Document),
+        ).await.map_err(|e| e.to_string())?);
+    }
+    let rich = inline::html_to_input_rich_message(
+        html, &files, inline::RichOptions::default(),
+    ).map_err(|e| e.to_string())?;
+    let fallback = inline::parse_rich_form(html).text_html;
+    let fallback = inline::rich_html_to_plain_html(&fallback);
+    let fallback_text = grammers_client::parsers::parse_html_message(
+        &preprocess_premium_html(&fallback),
+    ).0;
+    api_gate("EditInlineBotMessage")?;
+    match inline::mtproto_edit_inline_rich_message(
+        &client, &parsed, rich, &fallback_text, kb.to_reply_markup(),
+    ).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("MESSAGE_NOT_MODIFIED") => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Detail/search man buttons (man.py `_build_buttons`): [< Back, Close].
@@ -15786,12 +15872,12 @@ async fn cfg_form_cmd(
         }
     };
     if bot_username(st).await.is_none() {
-        eprintln!(" [cfg] inline bot not configured, plain fallback");
+        term_warn("cfg: inline bot not configured, plain fallback");
         return false;
     }
     let prefix = st.cfg.lock().await.command_prefix.clone();
     let Some((text, kb, rich)) = cfg_screen(&screen_data, &prefix, lang) else {
-        eprintln!(" [cfg] no screen for {screen_data}, plain fallback");
+        term_warn(&format!("cfg: no screen for {screen_data}, plain fallback"));
         return false;
     };
     let mut session = if rich {
@@ -15861,6 +15947,21 @@ struct TermSlot {
     target: tokio::sync::Mutex<Option<TermTarget>>,
     rich_cap_i: std::sync::Mutex<usize>,
     rich_off: std::sync::Mutex<bool>,
+    /// Command message id: busy dedup + reply target for the
+    /// output file / background notification.
+    msg_id: Option<i32>,
+    /// No Premium: <tg-emoji> downgraded to tg://emoji links.
+    downgrade_emoji: bool,
+    /// Telegram refused custom emoji (EMOJI/DOCUMENT_INVALID):
+    /// plain fallback glyphs from now on.
+    plain_emoji: std::sync::Mutex<bool>,
+    /// Output file already embedded in the rich card.
+    file_in_card: std::sync::Mutex<bool>,
+    embed_failed: std::sync::Mutex<bool>,
+    out_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Reader data signal for the update loop (data_event).
+    data_seq: std::sync::Mutex<u64>,
+    data_notify: tokio::sync::Notify,
 }
 
 impl TermSlot {
@@ -15926,8 +16027,70 @@ fn term_unhex(s: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// tg_emoji_to_link: <tg-emoji emoji-id="ID">fb</tg-emoji> ->
+/// <a href="tg://emoji?id=ID">fb</a> (no-Premium downgrade).
+fn term_tg_emoji_to_link(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<tg-emoji") {
+        let Some(gt) = rest[start..].find('>') else { break };
+        let tag = &rest[start..start + gt];
+        let Some(id_start) = tag.find("emoji-id=\"") else { break };
+        let id_rest = &tag[id_start + 10..];
+        let Some(id_end) = id_rest.find('"') else { break };
+        let id = &id_rest[..id_end];
+        let after = &rest[start + gt + 1..];
+        let Some(close) = after.find("</tg-emoji>") else { break };
+        out.push_str(&rest[..start]);
+        out.push_str(&format!(
+            "<a href=\"tg://emoji?id={id}\">{}</a>", &after[..close]));
+        rest = &after[close + 11..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// _plain_emoji: strip <tg-emoji> tags, keep fallback glyphs.
+fn term_plain_emoji(text: &str) -> String {
+    // href form first: <a href="tg://emoji?id=ID">fb</a> -> fb
+    let mut stripped = String::with_capacity(text.len());
+    let mut rest0 = text;
+    while let Some(start) = rest0.find("<a href=\"tg://emoji?id=") {
+        let Some(gt) = rest0[start..].find('>') else { break };
+        let after = &rest0[start + gt + 1..];
+        let Some(close) = after.find("</a>") else { break };
+        stripped.push_str(&rest0[..start]);
+        stripped.push_str(&after[..close]);
+        rest0 = &after[close + 4..];
+    }
+    stripped.push_str(rest0);
+    let text = &stripped;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find("<tg-emoji") {
+        let Some(gt) = rest[start..].find('>') else { break };
+        let after = &rest[start + gt + 1..];
+        let Some(close) = after.find("</tg-emoji>") else { break };
+        out.push_str(&rest[..start]);
+        out.push_str(&after[..close]);
+        rest = &after[close + 11..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn term_emoji_adjust(slot: &TermSlot, text: String) -> String {
+    if *slot.plain_emoji.lock().unwrap() {
+        term_plain_emoji(&text)
+    } else if slot.downgrade_emoji {
+        term_tg_emoji_to_link(&text)
+    } else {
+        text
+    }
+}
+
 fn term_render(slot: &TermSlot, lang: &str) -> String {
-    system::term_plain_render(
+    term_emoji_adjust(slot, system::term_plain_render(
         &slot.cmd,
         &slot.slot,
         &slot.stdout.lock().unwrap().clone(),
@@ -15937,11 +16100,11 @@ fn term_render(slot: &TermSlot, lang: &str) -> String {
         Some(slot.pid),
         lang,
         &slot.cfg,
-    )
+    ))
 }
 
 fn term_rich_render(slot: &TermSlot, lang: &str, badges: bool) -> String {
-    system::term_rich_render(
+    term_emoji_adjust(slot, system::term_rich_render(
         &slot.cmd,
         &slot.slot,
         &slot.stdout.lock().unwrap().clone(),
@@ -15954,7 +16117,7 @@ fn term_rich_render(slot: &TermSlot, lang: &str, badges: bool) -> String {
         slot.cap(),
         lang,
         &slot.cfg,
-    )
+    ))
 }
 
 fn term_keyboard(slot: &TermSlot, lang: &str) -> inline::InlineKeyboard {
@@ -16003,27 +16166,88 @@ async fn rich_edit_msg_files(
     html: &str,
     files: &[Json],
 ) -> bool {
+    rich_edit_msg_files_result(st, msg, html, files).await.is_ok()
+}
+
+async fn rich_edit_msg_files_result(
+    st: &Arc<State>,
+    msg: &Message,
+    html: &str,
+    files: &[Json],
+) -> Result<(), String> {
     let action = json!({"rich": {"rich_html": html, "files": files}});
-    let Ok((rich, fallback)) = build_rich(&st.client, &st.ctx, &action, &[]).await
-    else {
-        return false;
-    };
+    let (rich, fallback) = build_rich(&st.client, &st.ctx, &action, &[]).await?;
     let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-    let Ok(peer_ref) = resolve_peer_ref(
+    let peer_ref = resolve_peer_ref(
         &st.client, &st.ctx.session, &json!({"chat_id": chat_id})).await
-    else {
-        return false;
-    };
+        .map_err(|e| e.to_string())?;
     let peer: grammers_tl_types::enums::InputPeer = peer_ref.into();
-    api_gate("EditMessage").is_ok()
-        && inline::mtproto_edit_rich_message(
-            &st.client, peer, msg.id(), rich, &fallback, None,
-        ).await.is_ok()
+    api_gate("EditMessage")?;
+    match inline::mtproto_edit_rich_message(
+        &st.client, peer, msg.id(), rich, &fallback, None,
+    ).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("MESSAGE_NOT_MODIFIED") => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// _card_file: temp file with the whole output when output_file
+/// is on and the rich card has to cut it.
+fn term_card_file(slot: &TermSlot) -> Option<std::path::PathBuf> {
+    if slot.guest || !slot.cfg.output_file {
+        return None;
+    }
+    if let Some(path) = slot.out_file.lock().unwrap().clone() {
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    let out = system::term_apply_filters(
+        &slot.stdout.lock().unwrap().clone(), &slot.cfg);
+    let err = system::term_apply_filters(
+        &slot.stderr.lock().unwrap().clone(), &slot.cfg);
+    let cap = slot.cap();
+    if out.chars().count() <= cap && err.chars().count() <= cap {
+        return None;
+    }
+    let body = if err.trim().is_empty() {
+        out
+    } else {
+        format!("{out}\n--- stderr ---\n{err}")
+    };
+    let name = format!("terminal_{}_{}.txt", slot.slot,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs()).unwrap_or(0));
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, body).ok()?;
+    *slot.out_file.lock().unwrap() = Some(path.clone());
+    Some(path)
+}
+
+fn term_emoji_refused(err: &str) -> bool {
+    err.contains("EMOJI") || err.contains("DOCUMENT_INVALID")
+}
+
+/// Final rich HTML with the output document embedded as a
+/// PageBlockDocument (tg://document reference + uploaded file).
+fn term_rich_html_with_file(
+    slot: &TermSlot,
+    lang: &str,
+    badges: bool,
+    path: &std::path::Path,
+) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output.txt".to_string());
+    format!("{}\n<a href=\"tg://document?id=out\">{}</a>",
+        term_rich_render(slot, lang, badges), esc(&name))
 }
 
 async fn term_edit(st: &Arc<State>, slot: &TermSlot, lang: &str) {
     let target = slot.target.lock().await.clone();
     let Some(target) = target else { return };
+    let done = *slot.done.lock().unwrap();
     match target {
         TermTarget::Msg(msg) => {
             edit(&msg, &term_render(slot, lang)).await;
@@ -16038,14 +16262,56 @@ async fn term_edit(st: &Arc<State>, slot: &TermSlot, lang: &str) {
         }
         TermTarget::RichForm { inline_id } => {
             let kb = term_rich_keyboard(slot, lang);
-            if rich_edit_inline(st, &inline_id,
-                                &term_rich_render(slot, lang, true),
-                                &kb).await
-            {
-                return;
+            // Final card embeds the whole-output file when the
+            // card had to cut it (_embed_file); refusal falls
+            // back to the card without it, file sent separately.
+            if done && !*slot.embed_failed.lock().unwrap() {
+                if let Some(path) = term_card_file(slot) {
+                    let html = term_rich_html_with_file(slot, lang, true, &path);
+                    match rich_edit_inline_files_result(
+                        st, &inline_id, &html, &kb, Some(&path)).await
+                    {
+                        Ok(()) => {
+                            *slot.file_in_card.lock().unwrap() = true;
+                            return;
+                        }
+                        Err(e) => {
+                            if term_emoji_refused(&e)
+                                && !*slot.plain_emoji.lock().unwrap()
+                            {
+                                *slot.plain_emoji.lock().unwrap() = true;
+                                let html = term_rich_html_with_file(
+                                    slot, lang, true, &path);
+                                if rich_edit_inline_files_result(
+                                    st, &inline_id, &html, &kb, Some(&path))
+                                    .await.is_ok()
+                                {
+                                    *slot.file_in_card.lock().unwrap() = true;
+                                    return;
+                                }
+                            }
+                            *slot.embed_failed.lock().unwrap() = true;
+                        }
+                    }
+                }
             }
-            // Telegram refused the card: retry with less output, then
-            // plain-emoji, then fall back to the plain design.
+            // Plain-emoji downgrade retry on EMOJI/DOCUMENT_INVALID,
+            // then less output, then the plain design.
+            for _ in 0..2 {
+                match rich_edit_inline_files_result(
+                    st, &inline_id, &term_rich_render(slot, lang, true),
+                    &kb, None).await
+                {
+                    Ok(()) => return,
+                    Err(e) if term_emoji_refused(&e)
+                        && !*slot.plain_emoji.lock().unwrap() =>
+                    {
+                        *slot.plain_emoji.lock().unwrap() = true;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
             if slot.lower_cap()
                 && rich_edit_inline(st, &inline_id,
                                     &term_rich_render(slot, lang, true),
@@ -16061,11 +16327,58 @@ async fn term_edit(st: &Arc<State>, slot: &TermSlot, lang: &str) {
             }
         }
         TermTarget::RichDirect { msg } => {
-            // Badges first, plain <code> badges when refused.
-            if rich_edit_msg(st, &msg, &term_rich_render(slot, lang, true)).await
-                || rich_edit_msg(st, &msg, &term_rich_render(slot, lang, false)).await
-            {
-                return;
+            // Final card embeds the output file via rich files.
+            if done && !*slot.embed_failed.lock().unwrap() {
+                if let Some(path) = term_card_file(slot) {
+                    let files = vec![json!({
+                        "id": "out",
+                        "file_path": path.to_string_lossy(),
+                        "media_kind": "document",
+                    })];
+                    let html = term_rich_html_with_file(slot, lang, true, &path);
+                    match rich_edit_msg_files_result(st, &msg, &html, &files).await {
+                        Ok(()) => {
+                            *slot.file_in_card.lock().unwrap() = true;
+                            return;
+                        }
+                        Err(e) => {
+                            if term_emoji_refused(&e)
+                                && !*slot.plain_emoji.lock().unwrap()
+                            {
+                                *slot.plain_emoji.lock().unwrap() = true;
+                                let html = term_rich_html_with_file(
+                                    slot, lang, true, &path);
+                                if rich_edit_msg_files_result(
+                                    st, &msg, &html, &files).await.is_ok()
+                                {
+                                    *slot.file_in_card.lock().unwrap() = true;
+                                    return;
+                                }
+                            }
+                            *slot.embed_failed.lock().unwrap() = true;
+                        }
+                    }
+                }
+            }
+            // Badges first, plain <code> badges when refused;
+            // EMOJI/DOCUMENT_INVALID downgrades to plain glyphs
+            // and retries before any other fallback.
+            for badges in [true, false] {
+                for _ in 0..2 {
+                    match rich_edit_msg_files_result(
+                        st, &msg, &term_rich_render(slot, lang, badges),
+                        &[]).await
+                    {
+                        Ok(()) => return,
+                        Err(e) if term_emoji_refused(&e)
+                            && !*slot.plain_emoji.lock().unwrap() =>
+                        {
+                            *slot.plain_emoji.lock().unwrap() = true;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             if slot.lower_cap()
                 && rich_edit_msg(st, &msg, &term_rich_render(slot, lang, false)).await
@@ -16110,6 +16423,7 @@ fn parse_term_args(args: &str, background_enabled: bool)
     (slot, background, quiet, cmd)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn term_spawn(
     st: &Arc<State>,
     chat_id: i64,
@@ -16118,8 +16432,10 @@ async fn term_spawn(
     quiet: bool,
     background: bool,
     lang: &str,
+    msg_id: Option<i32>,
 ) -> Result<Arc<TermSlot>, String> {
-    term_spawn_guest(st, chat_id, slot_name, cmd, quiet, background, lang, false).await
+    term_spawn_guest(st, chat_id, slot_name, cmd, quiet, background,
+                     lang, false, msg_id).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16132,6 +16448,7 @@ async fn term_spawn_guest(
     background: bool,
     lang: &str,
     guest: bool,
+    msg_id: Option<i32>,
 ) -> Result<Arc<TermSlot>, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let cfg = system::term_cfg();
@@ -16175,6 +16492,14 @@ async fn term_spawn_guest(
         target: tokio::sync::Mutex::new(None),
         rich_cap_i: std::sync::Mutex::new(0),
         rich_off: std::sync::Mutex::new(false),
+        msg_id,
+        downgrade_emoji: !st.ctx.premium(),
+        plain_emoji: std::sync::Mutex::new(false),
+        file_in_card: std::sync::Mutex::new(false),
+        embed_failed: std::sync::Mutex::new(false),
+        out_file: std::sync::Mutex::new(None),
+        data_seq: std::sync::Mutex::new(0),
+        data_notify: tokio::sync::Notify::new(),
     });
     if cfg.stdin_eof {
         drop(child.stdin.take());
@@ -16216,6 +16541,9 @@ async fn term_spawn_guest(
                                     .unwrap_or(guard.len());
                                 guard.drain(..cut);
                             }
+                            drop(guard);
+                            *slot.data_seq.lock().unwrap() += 1;
+                            slot.data_notify.notify_waiters();
                         }
                     }
                 }
@@ -16232,9 +16560,11 @@ async fn term_spawn_guest(
         let mut slots = st.term_slots.lock().await;
         slots.insert((chat_id, slot_name.to_string()), Arc::clone(&slot));
     }
-    // Edit loop: stream on new output (update_interval poll,
-    // min_edit_interval throttle, edit_on_newline_only), SIGTERM
-    // group -> 1 s -> SIGKILL group on kill; timeout kills the process.
+    // _update_loop: edit on new data (reader signal) or every
+    // update_interval; min_edit_interval throttle sleeps, then
+    // renders the fresh output; identical rendered text (ANSI-only
+    // chunk) skips the edit. SIGTERM group -> 1 s -> SIGKILL group
+    // on kill; timeout kills the process.
     let st2 = Arc::clone(st);
     let slot2 = Arc::clone(&slot);
     let lang = lang.to_string();
@@ -16244,53 +16574,100 @@ async fn term_spawn_guest(
         } else {
             None
         };
-        let poll = Duration::from_millis(100);
+        let update_interval =
+            Duration::from_secs_f64(cfg.update_interval.max(0.05));
         let min_edit = Duration::from_secs_f64(cfg.min_edit_interval.max(0.0));
-        let mut last_edit = Instant::now() - Duration::from_secs(2);
+        let mut last_edit: Option<Instant> = None;
         let mut last_lens = (0usize, 0usize);
         let mut prev_stdout_len = 0usize;
+        let mut last_rendered: Option<String> = None;
+        let mut seen_seq = 0u64;
         let status = loop {
-            tokio::select! {
-                status = child.wait() => break status.ok(),
-                _ = slot2.kill.notified() => {
-                    term_kill_group(pid, &slot2).await;
-                    break child.wait().await.ok();
-                }
-                _ = tokio::time::sleep(poll) => {
-                    if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
-                        let _ = child.kill().await;
+            // Wait for data, the update_interval tick, exit, kill,
+            // or the timeout deadline, whichever comes first. Data
+            // that arrived while editing is seen via data_seq.
+            let wait = match deadline {
+                Some(d) => update_interval.min(
+                    d.saturating_duration_since(Instant::now())),
+                None => update_interval,
+            };
+            let has_new = *slot2.data_seq.lock().unwrap() != seen_seq;
+            if !has_new {
+                tokio::select! {
+                    status = child.wait() => break status.ok(),
+                    _ = slot2.kill.notified() => {
+                        term_kill_group(pid, &slot2).await;
                         break child.wait().await.ok();
                     }
-                    if background || slot2.target.lock().await.is_none() {
-                        continue;
-                    }
-                    let lens = (
-                        slot2.stdout.lock().unwrap().len(),
-                        slot2.stderr.lock().unwrap().len(),
-                    );
-                    if lens == last_lens {
-                        continue;
-                    }
-                    if cfg.edit_on_newline_only {
-                        let new_has_nl = slot2.stdout.lock().unwrap()
-                            [prev_stdout_len.min(lens.0)..].contains('\n');
-                        if !new_has_nl {
-                            continue;
-                        }
-                    }
-                    prev_stdout_len = lens.0;
-                    if last_edit.elapsed() < min_edit {
-                        continue;
-                    }
-                    last_lens = lens;
-                    last_edit = Instant::now();
-                    term_edit(&st2, &slot2, &lang).await;
+                    _ = slot2.data_notify.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
             }
+            seen_seq = *slot2.data_seq.lock().unwrap();
+            if deadline.map(|d| Instant::now() >= d).unwrap_or(false) {
+                let _ = child.kill().await;
+                break child.wait().await.ok();
+            }
+            if background || slot2.target.lock().await.is_none() {
+                continue;
+            }
+            let lens = (
+                slot2.stdout.lock().unwrap().len(),
+                slot2.stderr.lock().unwrap().len(),
+            );
+            if lens == last_lens {
+                continue;
+            }
+            if cfg.edit_on_newline_only {
+                let new_has_nl = slot2.stdout.lock().unwrap()
+                    [prev_stdout_len.min(lens.0)..].contains('\n');
+                if !new_has_nl {
+                    continue;
+                }
+            }
+            prev_stdout_len = lens.0;
+            // Throttle: sleep out the remainder, still honouring
+            // exit/kill, then render whatever is fresh by then.
+            if let Some(at) = last_edit {
+                let elapsed = at.elapsed();
+                if elapsed < min_edit {
+                    tokio::select! {
+                        status = child.wait() => break status.ok(),
+                        _ = slot2.kill.notified() => {
+                            term_kill_group(pid, &slot2).await;
+                            break child.wait().await.ok();
+                        }
+                        _ = tokio::time::sleep(min_edit - elapsed) => {}
+                    }
+                }
+            }
+            seen_seq = *slot2.data_seq.lock().unwrap();
+            let lens = (
+                slot2.stdout.lock().unwrap().len(),
+                slot2.stderr.lock().unwrap().len(),
+            );
+            // Identical rendered text (elapsed masked out: the
+            // timer ticks every render) -> nothing visible changed.
+            let rendered = system::term_plain_render(
+                &slot2.cmd, &slot2.slot,
+                &slot2.stdout.lock().unwrap().clone(),
+                &slot2.stderr.lock().unwrap().clone(),
+                None, 0.0, Some(slot2.pid), &lang, &slot2.cfg,
+            );
+            if last_rendered.as_deref() == Some(rendered.as_str()) {
+                last_lens = lens;
+                continue;
+            }
+            last_rendered = Some(rendered);
+            last_lens = lens;
+            term_edit(&st2, &slot2, &lang).await;
+            last_edit = Some(Instant::now());
         };
+        // end_time is the process exit moment; the drain sleep
+        // below must not inflate the elapsed footer.
+        *slot2.ended.lock().unwrap() = Some(Instant::now());
         // Let readers drain the final chunk.
         tokio::time::sleep(Duration::from_millis(150)).await;
-        *slot2.ended.lock().unwrap() = Some(Instant::now());
         *slot2.exit.lock().unwrap() = Some(
             status.map(|s| system::exit_code_of(&s)).unwrap_or(-1));
         *slot2.done.lock().unwrap() = true;
@@ -16300,10 +16677,22 @@ async fn term_spawn_guest(
     Ok(slot)
 }
 
+/// Card/message id for replies: the streaming target when it is
+/// an own message, else the command message.
+async fn term_target_id(slot: &TermSlot) -> Option<i32> {
+    match &*slot.target.lock().await {
+        Some(TermTarget::Msg(msg)) => Some(msg.id()),
+        Some(TermTarget::RichDirect { msg }) => Some(msg.id()),
+        _ => slot.msg_id,
+    }
+}
+
 /// _after_final: output_file attachment + background notification.
 async fn term_after_final(st: &Arc<State>, slot: &Arc<TermSlot>, lang: &str) {
     let cfg = &slot.cfg;
-    if cfg.output_file && !slot.guest {
+    if cfg.output_file && !slot.guest
+        && !*slot.file_in_card.lock().unwrap()
+    {
         let out = system::term_apply_filters(
             &slot.stdout.lock().unwrap().clone(), cfg);
         let err = system::term_apply_filters(
@@ -16324,23 +16713,54 @@ async fn term_after_final(st: &Arc<State>, slot: &Arc<TermSlot>, lang: &str) {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs()).unwrap_or(0));
-            let path = std::env::temp_dir().join(&name);
-            if std::fs::write(&path, body).is_ok() {
-                let caption = format!("$ {}",
-                    slot.cmd.chars().take(200).collect::<String>());
-                if let Ok(uploaded) = st.client.upload_file(&path).await {
-                    if let Ok(peer_ref) = resolve_peer_ref(
-                        &st.client, &st.ctx.session,
-                        &json!({"chat_id": slot.chat_id})).await
+            // Reuse the card file when embed was attempted.
+            let cached = slot.out_file.lock().unwrap().clone()
+                .filter(|p| p.exists());
+            let path = match cached {
+                Some(path) => path,
+                None => {
+                    let path = std::env::temp_dir().join(&name);
+                    if std::fs::write(&path, body).is_err() {
+                        return;
+                    }
+                    path
+                }
+            };
+            let caption = format!("$ {}",
+                slot.cmd.chars().take(200).collect::<String>());
+            if let Ok(uploaded) = st.client.upload_file(&path).await {
+                if let Ok(peer_ref) = resolve_peer_ref(
+                    &st.client, &st.ctx.session,
+                    &json!({"chat_id": slot.chat_id})).await
+                {
+                    // Reply to the card/command message; retry
+                    // without reply when Telegram refuses it.
+                    let target_id = term_target_id(slot).await;
+                    let mut input = InputMessage::new()
+                        .text(caption.clone()).document(uploaded.clone());
+                    if let Some(id) = target_id {
+                        input = input.reply_to(Some(id));
+                    }
+                    if st.client.send_message(peer_ref, input).await.is_err()
+                        && target_id.is_some()
                     {
-                        let input = InputMessage::new()
-                            .text(caption).document(uploaded);
-                        let _ = st.client.send_message(peer_ref, input).await;
+                        if let Ok(peer_ref) = resolve_peer_ref(
+                            &st.client, &st.ctx.session,
+                            &json!({"chat_id": slot.chat_id})).await
+                        {
+                            let input = InputMessage::new()
+                                .text(caption).document(uploaded);
+                            let _ = st.client
+                                .send_message(peer_ref, input).await;
+                        }
                     }
                 }
-                let _ = std::fs::remove_file(&path);
             }
+            let _ = std::fs::remove_file(&path);
         }
+    }
+    if let Some(path) = slot.out_file.lock().unwrap().take() {
+        let _ = std::fs::remove_file(path);
     }
     if slot.background && !slot.guest {
         term_notify_background(st, slot, lang).await;
@@ -16386,11 +16806,7 @@ async fn term_notify_background(st: &Arc<State>, slot: &Arc<TermSlot>, lang: &st
                 badge(system::term_label(lang, "bg_started"), None)),
         ];
         // Jump link only in supergroups/channels (_msg_link).
-        let target_id = match &*slot.target.lock().await {
-            Some(TermTarget::Msg(msg)) => Some(msg.id()),
-            Some(TermTarget::RichDirect { msg }) => Some(msg.id()),
-            _ => None,
-        };
+        let target_id = term_target_id(slot).await;
         if slot.chat_id.to_string().starts_with("-100") {
             if let Some(mid) = target_id {
                 let link = format!("https://t.me/c/{}/{mid}",
@@ -16400,7 +16816,8 @@ async fn term_notify_background(st: &Arc<State>, slot: &Arc<TermSlot>, lang: &st
                     esc(system::term_label(lang, "to_terminal"))));
             }
         }
-        let mut session = inline::FormSession::rich(parts.join("\n"))
+        let mut session = inline::FormSession::rich(
+            term_emoji_adjust(slot, parts.join("\n")))
             .with_owner(st.ctx.owner_id())
             .with_allow(inline::AllowUser::only(st.ctx.owner_id()))
             .with_ttl(3600);
@@ -16415,14 +16832,29 @@ async fn term_notify_background(st: &Arc<State>, slot: &Arc<TermSlot>, lang: &st
         }
     }
     let mark = if ok { "✅" } else { "❌" };
+    let target_id = term_target_id(slot).await;
+    // Plain fallback keeps the jump link and replies to the
+    // terminal message, like the rich card does.
+    let where_link = if slot.chat_id.to_string().starts_with("-100") {
+        target_id.map(|mid| format!(
+            " · <a href=\"https://t.me/c/{}/{mid}\">{}</a>",
+            &slot.chat_id.to_string()[4..],
+            esc(system::term_label(lang, "to_terminal"))))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let note = format!(
-        "{mark} <b>{word}</b> · <code>{}</code> · exit {code} · {elapsed}",
+        "{mark} <b>{word}</b> · <code>{}</code> · exit {code} · {elapsed}{where_link}",
         esc(&short));
     if let Ok(peer_ref) = resolve_peer_ref(
         &st.client, &st.ctx.session, &json!({"chat_id": slot.chat_id})).await
     {
-        let _ = st.client.send_message(
-            peer_ref, InputMessage::new().html(note)).await;
+        let mut input = InputMessage::new().html(note);
+        if let Some(id) = target_id {
+            input = input.reply_to(Some(id));
+        }
+        let _ = st.client.send_message(peer_ref, input).await;
     }
 }
 
@@ -16543,6 +16975,11 @@ async fn terminal_cmd_main(
         let slots = st.term_slots.lock().await;
         if let Some(existing) = slots.get(&(chat_id, slot_name.clone())) {
             if !*existing.done.lock().unwrap() {
+                // Same message delivered twice: already executing,
+                // stay silent instead of a second busy note.
+                if existing.msg_id == Some(msg.id()) {
+                    return;
+                }
                 let slot_label = if slot_name != "1" {
                     format!(" (@{})", esc(&slot_name))
                 } else {
@@ -16558,7 +16995,7 @@ async fn terminal_cmd_main(
             }
         }
     }
-    let slot = match term_spawn(st, chat_id, &slot_name, &cmd, quiet, background, lang).await {
+    let slot = match term_spawn(st, chat_id, &slot_name, &cmd, quiet, background, lang, Some(msg.id())).await {
         Ok(slot) => slot,
         Err(e) => {
             edit(msg, &format!("{} <i>{}</i> <code>{}</code>",
@@ -16723,11 +17160,24 @@ async fn iterm_cmd_main(
         }
         Some(bot) => {
             let text = format!("@{} t {}", bot.trim_start_matches('@'), args.trim());
+            let mut input = InputMessage::new()
+                .text(text.trim_end().to_string());
+            if let Some(reply_id) = msg.reply_to_message_id() {
+                input = input.reply_to(Some(reply_id));
+            }
             let sent = client.send_message(
-                cached_message_peer_ref(msg).await,
-                InputMessage::new().text(text.trim_end().to_string())).await;
-            if sent.is_ok() && api_gate("DeleteMessages").is_ok() {
-                let _ = msg.delete().await;
+                cached_message_peer_ref(msg).await, input).await;
+            match sent {
+                Ok(_) => {
+                    if api_gate("DeleteMessages").is_ok() {
+                        let _ = msg.delete().await;
+                    }
+                }
+                Err(_) => {
+                    edit(msg, &format!("{} <i>{}</i>",
+                        tg("5465132703458270101", "🗯"),
+                        system::term_str(lang, "iterm_no_bot"))).await;
+                }
             }
         }
     }
@@ -17845,7 +18295,7 @@ async fn log_setup_cmd(
                 if ru { "Лог-группа настроена" } else { "Log group configured" })).await;
         }
         Err(e) => {
-            eprintln!(" [log_bot] setup failed: {e}");
+            term_warn(&format!("log_bot: setup failed: {e}"));
             edit(msg, if ru {
                 "❌ Не удалось настроить"
             } else {
@@ -20904,7 +21354,7 @@ async fn handle_switch_chosen(
                         }
                     }
                 }
-                match term_spawn(st, chat_id, &slot_name, &cmd, quiet, background, lang).await {
+                match term_spawn(st, chat_id, &slot_name, &cmd, quiet, background, lang, None).await {
                     Ok(slot) => {
                         if let Some(inline_id) = chosen.inline_message_id.clone() {
                             if slot.cfg.rich_mode {
@@ -21281,10 +21731,10 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     + 1;
                 if inline_error_log_due(n) {
-                    eprintln!(" [inline] {e} (transport error x{n})");
+                    term_warn(&format!("inline: {e} (transport error x{n})"));
                 }
             } else {
-                eprintln!(" [inline] {e}");
+                term_warn(&format!("inline: {e}"));
             }
         }
         inline::InlineEvent::ChosenInlineResult(chosen) => {
@@ -21586,7 +22036,7 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                         }
                     }
                 }
-                match term_spawn_guest(st, chat_id, &slot_name, &cmd, quiet, background, &lang, true).await {
+                match term_spawn_guest(st, chat_id, &slot_name, &cmd, quiet, background, &lang, true, None).await {
                     Ok(slot) => {
                         // Guest rich: the bot reply becomes the card
                         // (stop button while running); plain otherwise.
@@ -21921,12 +22371,10 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                                         &st.client, inline_id, rich, &fallback, markup,
                                     ).await {
                                         Ok(()) => done = true,
-                                        Err(e) => eprintln!(
-                                            " [inline] callback edit_rich failed ({e}); plain edit fallback"),
+                                        Err(e) => term_warn(&format!("inline: callback edit_rich failed ({e}); plain edit fallback")),
                                     }
                                 }
-                                Err(e) => eprintln!(
-                                    " [inline] callback edit_rich build failed ({e}); plain edit fallback"),
+                                Err(e) => term_warn(&format!("inline: callback edit_rich build failed ({e}); plain edit fallback")),
                             }
                         }
                         if !done {
@@ -22011,7 +22459,7 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                 // Rich man or an honest "no inline results" --
                 // never the plain blockquote list article.
                 if let Err(e) = answer_empty_inline_man(st, &q.id, &prefix, &lang).await {
-                    eprintln!(" [inline] empty-query rich man failed ({e})");
+                    term_warn(&format!("inline: empty-query rich man failed ({e})"));
                     let menu = inline::article_result(
                         "menu", "MCUB", man_no_inline_text(&lang),
                         None, Some("HTML"), None,
@@ -22115,8 +22563,7 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
             if outputs.iter().take(50).any(|o| rich_of(o).is_some()) {
                 match answer_rich_inline_outputs(st, &q.id, &outputs, &rich_of).await {
                     Ok(()) => return,
-                    Err(e) => eprintln!(
-                        " [inline] rich inline answer failed ({e}); plain article fallback"),
+                    Err(e) => term_warn(&format!("inline: rich inline answer failed ({e}); plain article fallback")),
                 }
             }
             let results: Vec<Json> = outputs
@@ -22472,7 +22919,7 @@ fn main() {
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     if let Err(e) = rt.block_on(async_main()) {
-        eprintln!(" [root]: Error: {e}");
+        term_error(&format!("{e}"));
         std::process::exit(1);
     }
 }
@@ -22819,6 +23266,21 @@ mod integrator_tests {
             ".ping | .y 123", ".", &aliases, "admin", "chat", &[]));
         assert!(guest_command_allowed(
             ".x hello", ".", &aliases, "admin", "chat", &[]));
+    }
+
+    #[test]
+    fn term_emoji_downgrade_and_plain() {
+        let html = "<b><tg-emoji emoji-id=\"5332533929020761310\">☑️</tg-emoji> ok</b>";
+        assert_eq!(
+            term_tg_emoji_to_link(html),
+            "<b><a href=\"tg://emoji?id=5332533929020761310\">☑️</a> ok</b>");
+        assert_eq!(term_plain_emoji(html), "<b>☑️ ok</b>");
+        assert_eq!(
+            term_plain_emoji("<a href=\"tg://emoji?id=1\">☑️</a>"),
+            "☑️");
+        assert!(term_emoji_refused("CUSTOM_EMOJI_INVALID"));
+        assert!(term_emoji_refused("DOCUMENT_INVALID"));
+        assert!(!term_emoji_refused("MESSAGE_NOT_MODIFIED"));
     }
 
     #[test]

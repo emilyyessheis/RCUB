@@ -1,6 +1,6 @@
 # mcub compat — stable
 
-Status: **stable** (v2.4.29). Class + functional module styles,
+Status: **stable** (v2.4.31). Class + functional module styles,
 Register introspection/invoke/watcher gating, ModuleConfig UI items
 (positional args, Group nesting, show_if, owner-resolved callables),
 validator parity with the original, callback arity
@@ -15,6 +15,15 @@ and device behaviour is verified by the owner, not host tests.
 MCUB compat: core.* / core_inline.* / mcub_utils.* + relative-import root.
 
 Loaded by the sidecar from `compats/mcub/compat.py` (written by Rust from `src/compats/mcub/`).
+
+Structure: `compat.py` is a thin entry point; the sidecar execs
+the implementation parts in order into the shared globals (no
+imports between parts): `loader.py` (kernel-proxy/event surface),
+`security.py` (loader.security records), `version.py`
+(core.version + cache purge + removed-TETKO honest module),
+`inline.py` (core_inline builders/callbacks/results),
+`utils.py` (mcub_utils pure helpers), `register.py`
+(`register_mcub_compat` + surface completion, last).
 
 Audit `audit_full/07-mcub-compat.md` P0 status:
 
@@ -59,7 +68,7 @@ gained `reload_packs/get_available_locales`,
 `mcub_utils.utils.get_lang` is real, and
 `mcub_utils.utils.{security,arg_parser,tg_emoji}` are
 honest-missing. `core.version` carries `parse/InvalidVersion`
-(merged back after the tetko compat re-registers it).
+(merged back if another compat re-registers it). `core.tetko` honest-errors: the TETKO compat was removed.
 Residuals: system-module internals, `core_inline.api.*` /
 bot/manager, scheduler and repository/archive remain
 honest-missing (Rust-owned); `get_module_*` never returns the

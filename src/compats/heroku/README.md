@@ -3,7 +3,7 @@
 Heroku compat: heroku.loader/utils/security/validators/types/inline.
 One compat layer with Hikka (original MCUB): heroku.* aliases the
 SAME module objects as hikka.* (identity/monkeypatch parity),
-implementation in `../hikka/compat.py` (audit_full/10 + 08).
+implementation in `../hikka/` (multi-file, see its README) (audit_full/10 + 08).
 Heroku-only names: HerokuReplyMarkup, heroku.libraries,
 main.heroku, log.HerokuException, ftg/tgcalls -> herokutl.
 
@@ -46,3 +46,20 @@ HerokuMessagePacker`, utils submodule specifics
 (args prefixes, entity TAG_RE/TELEGRAM_HTML_TAGS, other
 ALLOWED_IDS_*/_copy_tl, placeholders LazyPlaceholderData,
 messages/grep/rich helpers), validators module-level names.
+
+## File layout
+
+Multi-file compat: `compat.py` is a thin entry that execs the
+parts below in order into the sidecar globals (one shared
+namespace, no imports between parts). Shared tree objects alias
+hikka's; these files carry the heroku-only surface:
+
+- `internal.py` — shallow clones, `_internal` client-id context,
+  rich-html/auth helpers, log formatters, git helpers
+- `event_filters.py` — `_event_filters.find_failed_tag`
+- `inline.py` — `inline.tl` TelethonBot, button/web_document
+- `utils.py` — utils submodule specifics (prefixes, placeholders)
+- `surface.py` — `_heroku_finish_surface`: heroku-only names on
+  the cloned main/log/tl_cache/_internal tree
+- `register.py` — `register_heroku_compat` (hikka aliasing +
+  own-tree registration), loaded last

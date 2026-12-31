@@ -1,7 +1,8 @@
 [package]
 name = "rcub"
-version = "2.4.29"
+version = "2.4.31"
 edition = "2021"
+rust-version = "1.89"
 authors = ["@buthot"]
 description = "RCUB - MCUB-fork (testing) rewritten in Rust, design unchanged"
 license = "MIT"

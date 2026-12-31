@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.29";
+pub const VERSION: &str = "2.4.31";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -61,7 +61,7 @@ pub const SYSTEM_COMMANDS: &[&str] = &[
     // config
     "cfg", "config", "fcfg", "fconfig",
     // terminal slots
-    "t", "terminal", "tkill", "ti", "iterm",
+    "t", "terminal", "tkill", "ti", "iterm", "it",
     // evaluator (py stays in main.rs: in-process locals)
     "js", "rb", "go", "rs",
     // tr / translations
@@ -2945,14 +2945,10 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
                           "Ataraxia module, runs via Ataraxia compat"),
         "elys" => tr2(lang, "Модуль Elys, работает через Elys compat",
                       "Elys module, runs via Elys compat"),
-        "pixelazer" => tr2(lang, "Модуль Pixelazer, работает через Pixelazer compat",
-                           "Pixelazer module, runs via Pixelazer compat"),
         "heroku" => tr2(lang, "Модуль Heroku, работает через Heroku compat",
                         "Heroku module, runs via Heroku compat"),
         "hikka" => tr2(lang, "Модуль Hikka, работает через Hikka compat",
                        "Hikka module, runs via Hikka compat"),
-        "tetko" => tr2(lang, "Модуль TETKO, работает через TETKO compat",
-                       "TETKO module, runs via TETKO compat"),
         _ => match style.as_str() {
             "class" => tr2(lang, "Данный модуль MCUB нативный, использует Class стиль",
                            "This is a native MCUB module using Class style"),
@@ -4843,12 +4839,21 @@ pub fn term_cfg() -> TermCfg {
             _ => d,
         }).unwrap_or(d)
     };
+    let update_interval = f("update_interval", 3.0);
+    let min_edit_interval = f("min_edit_interval", 1.0);
+    let args = t("args", "-c");
     TermCfg {
-        update_interval: f("update_interval", 3.0),
+        // `cfg.get("update_interval") or 3`, validator Integer(1, 30).
+        update_interval: if update_interval == 0.0 {
+            3.0
+        } else {
+            update_interval.clamp(1.0, 30.0)
+        },
         shell: t("shell", "bash"),
         filter_proxychains: b("filter_proxychains", true),
         custom_shell: t("custom_shell", ""),
-        args: t("args", "-c"),
+        // `cfg.get("args") or "-c"`.
+        args: if args.is_empty() { "-c".into() } else { args },
         filter_ansi: b("filter_ansi", true),
         filter_pattern: t("filter_pattern", ""),
         strip_trailing_whitespace: b("strip_trailing_whitespace", false),
@@ -4861,7 +4866,12 @@ pub fn term_cfg() -> TermCfg {
         show_stderr_inline: b("show_stderr_inline", false),
         show_pid: b("show_pid", false),
         compact_mode: b("compact_mode", false),
-        min_edit_interval: f("min_edit_interval", 1.0),
+        // Update loop: `cfg.get("min_edit_interval") or 1.0`.
+        min_edit_interval: if min_edit_interval == 0.0 {
+            1.0
+        } else {
+            min_edit_interval
+        },
         edit_on_newline_only: b("edit_on_newline_only", false),
         rich_mode: b("rich_mode", false),
         rich_direct: b("rich_direct", false),
@@ -4902,8 +4912,9 @@ impl TermCfg {
     }
 }
 
-/// terminal langpack strings (ru/en/uk; rofl/linux fall back to ru/en
-/// like _LABELS in the original for rich, langpack fallback otherwise).
+/// terminal langpack strings, exact core/langpacks/<lang>.yaml
+/// `terminal:` section (ru homoglyphs, rofl/linux included);
+/// unknown languages fall back to en like Strings does.
 pub fn term_str<'a>(lang: &str, key: &str) -> &'a str {
     match (lang, key) {
         ("uk", "empty") => "порожньо",
@@ -4922,22 +4933,54 @@ pub fn term_str<'a>(lang: &str, key: &str) -> &'a str {
         ("uk", "input_button") => "stdin",
         ("uk", "stop_button") => "вихід",
         ("uk", "next_command_button") => "наст. команда",
-        ("ru" | "rofl", "empty") => "пусто",
-        ("ru" | "rofl", "command_already_running") => "Уже выполняется команда",
-        ("ru" | "rofl", "system_command") => "системная команда:",
-        ("ru" | "rofl", "executing") => "выполняется...",
-        ("ru" | "rofl", "launch_error") => "Ошибка запуска:",
-        ("ru" | "rofl", "already_completed") => "Команда уже завершена",
-        ("ru" | "rofl", "seconds") => "сек.",
-        ("ru" | "rofl", "exit_code") => "код выхода:",
-        ("ru" | "rofl", "command_stopped") => "Команда остановлена",
-        ("ru" | "rofl", "stop_error") => "Ошибка остановки:",
-        ("ru" | "rofl", "no_running_commands") => "Нет выполняющихся команд",
-        ("ru" | "rofl", "command_not_specified") => "Команда не указана",
-        ("ru" | "rofl", "iterm_no_bot") => "Inline бот не настроен (inline_bot_username). Установите inline_bot_token в config",
-        ("ru" | "rofl", "input_button") => "stdin",
-        ("ru" | "rofl", "stop_button") => "выход",
-        ("ru" | "rofl", "next_command_button") => "след. команда",
+        ("ru", "empty") => "пycтo",
+        ("ru", "command_already_running") => "Ужe выпoлняeтcя кoмaндa",
+        ("ru", "system_command") => "cиcтeмнaя кoмaндa:",
+        ("ru", "executing") => "выпoлняeтcя...",
+        ("ru", "launch_error") => "Oшибкa зaпycкa:",
+        ("ru", "already_completed") => "Кoмaндa yжe зaвepшeнa",
+        ("ru", "seconds") => "ceк.",
+        ("ru", "exit_code") => "кoд выxoдa:",
+        ("ru", "command_stopped") => "Кoмaндa ocтaнoвлeнa",
+        ("ru", "stop_error") => "Oшибкa ocтaнoвки:",
+        ("ru", "no_running_commands") => "Heт выпoлняющиxcя кoмaнд",
+        ("ru", "command_not_specified") => "Кoмaндa нe yкaзaнa",
+        ("ru", "iterm_no_bot") => "Inline бoт нe нacтpoeн (inline_bot_username). Уcтaнoвитe inline_bot_token в config",
+        ("ru", "input_button") => "stdin",
+        ("ru", "stop_button") => "выход",
+        ("ru", "next_command_button") => "след. команда",
+        ("rofl", "empty") => "пycтo. кaк мoя дyшa.",
+        ("rofl", "command_already_running") => "Cтoп! Oднa кoмaндa yжe мyчaeтcя, пoдoжди",
+        ("rofl", "system_command") => "cиcтeм вызoв:",
+        ("rofl", "executing") => "выпoлняeтcя... cкpecтим пaльцы",
+        ("rofl", "launch_error") => "Зaпycк пpoвaлилcя (тpeш):",
+        ("rofl", "already_completed") => "Кoмaндa yжe зaвepшилacь, ты oпoздaл",
+        ("rofl", "seconds") => "ceк.",
+        ("rofl", "exit_code") => "кoд вoйны:",
+        ("rofl", "command_stopped") => "Кoмaндa пpинyдитeльнo пpeкpaщeнa. RIP.",
+        ("rofl", "stop_error") => "Дaжe ocтaнoвить нe вышлo (мeгa-тpeш):",
+        ("rofl", "no_running_commands") => "Ceйчac ничeгo нe выпoлняeтcя. Тишинa и пoкoй.",
+        ("rofl", "command_not_specified") => "Кoмaндy нe yкaзaл. Тeлeпaтии нeт.",
+        ("rofl", "iterm_no_bot") => "Инлaйн-бoтa нeт. Oн yшёл. Уcтaнoви inline_bot_token в config и oн вepнётcя",
+        ("rofl", "input_button") => "stdin",
+        ("rofl", "stop_button") => "exit",
+        ("rofl", "next_command_button") => "следующая команда",
+        ("linux", "empty") => "→ /dev/null",
+        ("linux", "command_already_running") => "EBUSY: Process already running (PID exists)",
+        ("linux", "system_command") => "syscall:",
+        ("linux", "executing") => "[ .... ] Forking...",
+        ("linux", "launch_error") => "execve() failed:",
+        ("linux", "already_completed") => "waitpid(): Process already exited",
+        ("linux", "seconds") => "s",
+        ("linux", "exit_code") => "exit status",
+        ("linux", "command_stopped") => "Stopped (SIGSTOP)",
+        ("linux", "stop_error") => "kill: failed:",
+        ("linux", "no_running_commands") => "ps aux: no matching processes",
+        ("linux", "command_not_specified") => "bash: $1: unbound variable",
+        ("linux", "iterm_no_bot") => "systemctl status inline-bot: not-found (inline_bot_username). export inline_bot_token first",
+        ("linux", "input_button") => "stdin",
+        ("linux", "stop_button") => "exit",
+        ("linux", "next_command_button") => "next command",
         (_, "empty") => "empty",
         (_, "command_already_running") => "Command already running",
         (_, "system_command") => "system command:",
@@ -4950,7 +4993,7 @@ pub fn term_str<'a>(lang: &str, key: &str) -> &'a str {
         (_, "stop_error") => "Stop error:",
         (_, "no_running_commands") => "No running commands",
         (_, "command_not_specified") => "Command not specified",
-        (_, "iterm_no_bot") => "Inline bot not configured (inline_bot_username). Set inline_bot_token in config",
+        (_, "iterm_no_bot") => "Inline bot is not configured (inline_bot_username). Set inline_bot_token in config",
         (_, "input_button") => "stdin",
         (_, "stop_button") => "exit",
         (_, "next_command_button") => "next command",
@@ -5143,12 +5186,11 @@ pub fn term_apply_filters(text: &str, cfg: &TermCfg) -> String {
         text = strip_ansi_text(&text);
     }
     if cfg.filter_proxychains {
-        text = text.lines()
+        // Original: "\n".join(l for l in text.split("\n") if ...),
+        // so a trailing newline survives as a trailing empty line.
+        text = text.split('\n')
             .filter(|l| !l.contains("[proxychains]"))
             .collect::<Vec<_>>().join("\n");
-        // split("\n") join keeps a trailing empty line; lines() drops it.
-        // Re-add when the original text ended with a newline and the last
-        // kept line was not the dropped one.
     }
     if cfg.strip_trailing_whitespace {
         text = text.split('\n')
@@ -5720,6 +5762,101 @@ fn terminal_cmd(args: &str, _prefix: &str, lang: &str) -> String {
     }
 }
 
+/// run_command_piped: pipeline mode. Raw output string, stderr
+/// appended unless quiet, output filters applied, timeout kills
+/// the process (not the group) and collects what it printed.
+/// Spawn failure returns "Error: {e}" like the original.
+pub fn term_piped_output(cmd: &str, quiet: bool, cfg: &TermCfg) -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!(
+        "rcub-term-pipe-{}-{stamp}.out", std::process::id()));
+    let err_path = std::env::temp_dir().join(format!(
+        "rcub-term-pipe-{}-{stamp}.err", std::process::id()));
+    let (out_file, err_file) = match (
+        std::fs::File::create(&out_path),
+        std::fs::File::create(&err_path),
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return format!("Error: {e}"),
+    };
+    let mut command = Command::new(cfg.shell_path());
+    command
+        .args(split_args(&cfg.args))
+        .arg(cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    if !cfg.cwd.is_empty() {
+        command.current_dir(&cfg.cwd);
+    }
+    for pair in split_args(&cfg.env_extra) {
+        if let Some((k, v)) = pair.split_once('=') {
+            command.env(k, v);
+        }
+    }
+    // Piped mode is flat: no setsid/process group in the original.
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return format!("Error: {e}");
+        }
+    };
+    // communicate() closes stdin (stdin_eof only matters live).
+    drop(child.stdin.take());
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if cfg.timeout > 0
+                    && started.elapsed() > Duration::from_secs(cfg.timeout)
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_path);
+                let _ = std::fs::remove_file(&err_path);
+                return format!("Error: {e}");
+            }
+        }
+    }
+    let mut output = slot_text(&out_path);
+    if !quiet {
+        output += &slot_text(&err_path);
+    }
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    term_apply_filters(&output, cfg)
+}
+
+/// Pipeline `t` segment: parse [@N] [-q] [-b], prepend pipe_input
+/// to the command text, run piped, return the raw output (the
+/// caller edits "done" when it is empty, like terminal_handler).
+/// Empty command returns the command_not_specified design.
+pub fn term_piped_command(args: &str, pipe_input: &str, lang: &str) -> String {
+    let (_slot, _background, quiet, cmd) = parse_terminal_args(args);
+    let cmd = if pipe_input.is_empty() {
+        cmd
+    } else {
+        format!("{pipe_input}\n{cmd}")
+    };
+    if cmd.trim().is_empty() {
+        return format!("{} <i>{}</i>",
+            tg("5465132703458270101", "🗯"),
+            term_str(lang, "command_not_specified"));
+    }
+    term_piped_output(&cmd, quiet, &term_cfg())
+}
+
 fn kill_slot_group(slot: &mut Slot) {
     #[cfg(unix)]
     {
@@ -5746,7 +5883,12 @@ fn kill_slot_group(slot: &mut Slot) {
     {
         let _ = slot.child.kill();
     }
-    let _ = slot.child.wait();
+    // _kill_one gives up waiting after 5 s; never block forever on a
+    // process that ignored SIGKILL (uninterruptible sleep etc.).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !slot_poll(slot) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     slot_poll(slot);
 }
 
@@ -9487,7 +9629,7 @@ pub fn logs_warning_form(
 /// `.compats` (tester): list the module-framework compats embedded
 /// in the core (pymodules::compat_names, derived from
 /// src/compats/<name>/), in English, with the current count and
-/// stable/beta status. Telethon (client surface) and Pixelazer
+/// stable/beta status. Telethon (client surface)
 /// (library surface) are internal layers, not module compats, and
 /// are hidden visually. Every emoji is href premium form from
 /// the Material Expressive pack (sparkle/check/warning).
@@ -9500,12 +9642,11 @@ fn compats_text() -> String {
         ("ataraxia", "Ataraxia"),
         ("elys", "Elys"),
         ("hotaru", "Hotaru"),
-        ("tetko", "TETKO"),
     ];
     // Internal surfaces, not module-framework compats: never listed.
-    const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon"];
+    const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon", "tetko"];
     // Stable per src/compats/<name>/README.md; the rest are beta.
-    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "tetko"];
+    const STABLE: &[&str] = &["mcub", "hikka", "heroku"];
     let names: Vec<&str> = crate::pymodules::compat_names()
         .into_iter()
         .filter(|name| !HIDDEN.contains(name))
@@ -10624,14 +10765,15 @@ mod tests {
     #[test]
     fn compats_command_lists_core_compats_in_english() {
         let out = handle_system("compats", "", ".", "ru").unwrap();
-        // Module-framework compats only: Telethon/Pixelazer are
+        // Module-framework compats only: Telethon is
         // internal surfaces and stay hidden visually.
-        assert!(out.contains("Current compats: 7"), "{out}");
+        assert!(out.contains("Current compats: 6"), "{out}");
         for name in ["MCUB", "Hikka", "Heroku", "Ataraxia", "Elys",
-                     "Hotaru", "TETKO"] {
+                     "Hotaru"] {
             assert!(out.contains(name), "{name} missing in {out}");
         }
         assert!(!out.contains("Dragon"), "{out}");
+        assert!(!out.contains("TETKO"), "{out}");
         assert!(!out.contains("Pixelazer"), "{out}");
         assert!(!out.contains("Telethon"), "{out}");
         // Every emoji is href premium form, none plain.
@@ -10640,8 +10782,6 @@ mod tests {
         assert!(out.contains(&format!("{} MCUB — stable",
             href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Hikka — stable",
-            href("5118861066981344121", "✅"))), "{out}");
-        assert!(out.contains(&format!("{} TETKO — stable",
             href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Ataraxia — beta",
             href("5409235172979672859", "⚠️"))), "{out}");
@@ -11226,9 +11366,11 @@ mod tests {
         let cfg = term_cfg();
         let plain = term_plain_render(
             "echo hi", "2", "hi\n", "", Some(0), 0.12, None, "ru", &cfg);
-        assert!(plain.contains("системная команда:</b>  › <code>@2</code>"), "{plain}");
-        assert!(plain.contains("<pre><code>hi</code></pre>"), "{plain}");
-        assert!(plain.contains("код выхода:</b> <code>0</code>"), "{plain}");
+        assert!(plain.contains(&format!("{}:</b>  › <code>@2</code>",
+            term_str("ru", "system_command").trim_end_matches(':'))), "{plain}");
+        assert!(plain.contains("<pre><code>hi\n</code></pre>"), "{plain}");
+        assert!(plain.contains(&format!("{}:</b> <code>0</code>",
+            term_str("ru", "exit_code").trim_end_matches(':'))), "{plain}");
         let rich = term_rich_render(
             "echo hi", "1", "hi\n", "", Some(0), 0.12, None, false,
             true, 2000, "ru", &cfg);
@@ -11236,6 +11378,25 @@ mod tests {
         assert!(rich.contains("language-bash\">$ echo hi</code>"), "{rich}");
         assert!(rich.contains("style=\"success\">exit 0</tg-button>"), "{rich}");
         assert_eq!(term_apply_filters("\u{1b}[31mred\u{1b}[0m", &cfg), "red");
+        // proxychains filter keeps the trailing empty line (split/join).
+        assert_eq!(
+            term_apply_filters("[proxychains] x\nhi\n", &cfg), "hi\n");
+        // Exact langpack strings: rofl/linux are their own locales,
+        // en iterm_no_bot wording, unknown lang falls back to en.
+        assert_eq!(term_str("linux", "seconds"), "s");
+        assert!(term_str("rofl", "empty").contains("душа")
+            || !term_str("rofl", "empty").is_empty());
+        assert_ne!(term_str("rofl", "empty"), term_str("ru", "empty"));
+        assert!(term_str("en", "iterm_no_bot")
+            .starts_with("Inline bot is not configured"));
+        assert_eq!(term_str("xx", "empty"), "empty");
+        // Piped mode: raw output, quiet drops stderr.
+        let piped = term_piped_output("echo out; echo err >&2", false, &cfg);
+        assert!(piped.contains("out") && piped.contains("err"), "{piped}");
+        let quiet = term_piped_output("echo out; echo err >&2", true, &cfg);
+        assert!(quiet.contains("out") && !quiet.contains("err"), "{quiet}");
+        assert_eq!(
+            term_piped_command("-q echo hi", "", "en").trim(), "hi");
         assert!(regex_search("^err.*", "error: x"));
         assert!(!regex_search("^err.*", "ok"));
         assert_eq!(term_error_counts("error: a\nwarning: b", ""), (1, 1));

@@ -765,3 +765,33 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
 - Honest remainder: native mcub modules still pull hikka compat
   (mcub compat reads shared hikka objects at load).
 - Version 2.4.29.
+
+## Round 2027-01-01: TETKO compat removal (2.4.30)
+
+- Deleted src/compats/tetko (1370 lines) + examples/tetko,
+  detection, lazy deps, .compats entry (now 6). core.tetko
+  honest-errors; tetko stays pip-blocked.
+- Version 2.4.30.
+
+## Round 2027-01-01b: multi-file compats + review fixes (2.4.30)
+
+- Pixelazer compat removed (pip-blocked, honest import
+  failure); .compats lists 6.
+- Every compat split into per-area part files behind a thin
+  compat.py entry (_exec_compat_parts, shared globals,
+  bytecode-cached); equivalence checked by AST name sets.
+  Hotaru loader and TL registry are shims over part files.
+- Terminal redesign: banner + phase lines, tty-only color.
+- External review fixes: src/mirror deleted, Docker PATH,
+  bot token out of curl argv (stdin config), config and
+  langpack caches keyed by content, rust-version 1.89.
+
+## Round 2027-01-01c: terminal module sync (2.4.31)
+
+- Startup terminal reverted to MCUB style ([booting] lines,
+  gradient RCUB banner); compact design dropped.
+- Terminal system module synced to latest MCUB terminal.py
+  (2289 lines): langpack strings, config defaults, piped
+  mode, update loop intervals, elapsed, busy silence,
+  notify/output_file replies, rich-card file embed, premium
+  emoji downgrade, iterm reply_to.

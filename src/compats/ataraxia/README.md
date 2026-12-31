@@ -9,7 +9,30 @@ list,utils,screens,manager,core}`, `ataraxia.utils.*` submodules,
 `ataraxiatl` alias.
 
 Loaded by the sidecar from `compats/ataraxia/compat.py`
-(written by Rust from `src/compats/ataraxia/`).
+(written by Rust from `src/compats/ataraxia/`). The entry file is
+thin: `_exec_compat_parts([...])` execs the parts below in order
+into the shared sidecar globals. Parts do not import each other;
+definition order is the original single-file order, with
+registration last.
+
+Folder structure:
+
+- `compat.py` — entry point / ordered part list
+- `core.py` — identity constants
+- `screens.py` — Screen text/keyboard helpers
+- `loader.py` — Placeholder/hash loader extras
+- `database.py` — Database facade and asset-channel methods
+- `log.py` — exception/log handler helpers
+- `inline_botapi.py` — Bot API object classes
+- `inline_convert.py` — inline errors and conversion helpers
+- `inline_bot.py` — inline bot facade and guest-answer patch
+- `client.py` — client/dispatcher/inline-manager facades
+- `utils.py` — duration/network/entity/platform/git helpers
+- `helpers.py` — honest-error and TL-type helpers
+- `inline_output.py` — output/pages/file-id surface
+- `tree.py` — upstream tree completion builder
+- `surface.py` — import-leak/re-export surface completion
+- `register.py` — `register_ataraxia_compat` (loaded last)
 
 Loader surface is the shared `_register_top_package` one (same as
 hikka/heroku/elys): `Module/Library/tds/command/watcher/

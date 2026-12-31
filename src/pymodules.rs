@@ -1552,19 +1552,81 @@ fn req_eval(code: &str, extra: &Value) -> Value {
 /// to compats/<name>/ next to the sidecar at runtime.
 const COMPAT_FILES: &[(&str, &str)] = &[
     ("telethon/compat.py", include_str!("compats/telethon/compat.py")),
-    (
-        "telethon/tl_registry.py",
-        include_str!("compats/telethon/tl_registry.py"),
-    ),
+    ("telethon/register.py", include_str!("compats/telethon/register.py")),
+    ("telethon/surface.py", include_str!("compats/telethon/surface.py")),
+    ("telethon/tl_functions.py", include_str!("compats/telethon/tl_functions.py")),
+    ("telethon/tl_namespaced.py", include_str!("compats/telethon/tl_namespaced.py")),
+    ("telethon/tl_registry.py", include_str!("compats/telethon/tl_registry.py")),
+    ("telethon/tl_types.py", include_str!("compats/telethon/tl_types.py")),
     ("hikka/compat.py", include_str!("compats/hikka/compat.py")),
+    ("hikka/allmodules.py", include_str!("compats/hikka/allmodules.py")),
+    ("hikka/config.py", include_str!("compats/hikka/config.py")),
+    ("hikka/database.py", include_str!("compats/hikka/database.py")),
+    ("hikka/decorators.py", include_str!("compats/hikka/decorators.py")),
+    ("hikka/inline.py", include_str!("compats/hikka/inline.py")),
+    ("hikka/inline_units.py", include_str!("compats/hikka/inline_units.py")),
+    ("hikka/loader.py", include_str!("compats/hikka/loader.py")),
+    ("hikka/module.py", include_str!("compats/hikka/module.py")),
+    ("hikka/register.py", include_str!("compats/hikka/register.py")),
+    ("hikka/security.py", include_str!("compats/hikka/security.py")),
+    ("hikka/strings.py", include_str!("compats/hikka/strings.py")),
+    ("hikka/translations.py", include_str!("compats/hikka/translations.py")),
+    ("hikka/types.py", include_str!("compats/hikka/types.py")),
+    ("hikka/utils.py", include_str!("compats/hikka/utils.py")),
+    ("hikka/validators.py", include_str!("compats/hikka/validators.py")),
     ("heroku/compat.py", include_str!("compats/heroku/compat.py")),
+    ("heroku/event_filters.py", include_str!("compats/heroku/event_filters.py")),
+    ("heroku/inline.py", include_str!("compats/heroku/inline.py")),
+    ("heroku/internal.py", include_str!("compats/heroku/internal.py")),
+    ("heroku/register.py", include_str!("compats/heroku/register.py")),
+    ("heroku/surface.py", include_str!("compats/heroku/surface.py")),
+    ("heroku/utils.py", include_str!("compats/heroku/utils.py")),
     ("elys/compat.py", include_str!("compats/elys/compat.py")),
-    ("pixelazer/compat.py", include_str!("compats/pixelazer/compat.py")),
+    ("elys/assets.py", include_str!("compats/elys/assets.py")),
+    ("elys/configurator.py", include_str!("compats/elys/configurator.py")),
+    ("elys/database.py", include_str!("compats/elys/database.py")),
+    ("elys/dispatcher.py", include_str!("compats/elys/dispatcher.py")),
+    ("elys/emojis.py", include_str!("compats/elys/emojis.py")),
+    ("elys/inline.py", include_str!("compats/elys/inline.py")),
+    ("elys/inline_tl.py", include_str!("compats/elys/inline_tl.py")),
+    ("elys/internal.py", include_str!("compats/elys/internal.py")),
+    ("elys/log.py", include_str!("compats/elys/log.py")),
+    ("elys/pointers.py", include_str!("compats/elys/pointers.py")),
+    ("elys/register.py", include_str!("compats/elys/register.py")),
+    ("elys/storage.py", include_str!("compats/elys/storage.py")),
     ("mcub/compat.py", include_str!("compats/mcub/compat.py")),
+    ("mcub/inline.py", include_str!("compats/mcub/inline.py")),
+    ("mcub/loader.py", include_str!("compats/mcub/loader.py")),
+    ("mcub/register.py", include_str!("compats/mcub/register.py")),
+    ("mcub/security.py", include_str!("compats/mcub/security.py")),
+    ("mcub/utils.py", include_str!("compats/mcub/utils.py")),
+    ("mcub/version.py", include_str!("compats/mcub/version.py")),
     ("ataraxia/compat.py", include_str!("compats/ataraxia/compat.py")),
+    ("ataraxia/client.py", include_str!("compats/ataraxia/client.py")),
+    ("ataraxia/core.py", include_str!("compats/ataraxia/core.py")),
+    ("ataraxia/database.py", include_str!("compats/ataraxia/database.py")),
+    ("ataraxia/helpers.py", include_str!("compats/ataraxia/helpers.py")),
+    ("ataraxia/inline_bot.py", include_str!("compats/ataraxia/inline_bot.py")),
+    ("ataraxia/inline_botapi.py", include_str!("compats/ataraxia/inline_botapi.py")),
+    ("ataraxia/inline_convert.py", include_str!("compats/ataraxia/inline_convert.py")),
+    ("ataraxia/inline_output.py", include_str!("compats/ataraxia/inline_output.py")),
+    ("ataraxia/loader.py", include_str!("compats/ataraxia/loader.py")),
+    ("ataraxia/log.py", include_str!("compats/ataraxia/log.py")),
+    ("ataraxia/register.py", include_str!("compats/ataraxia/register.py")),
+    ("ataraxia/screens.py", include_str!("compats/ataraxia/screens.py")),
+    ("ataraxia/surface.py", include_str!("compats/ataraxia/surface.py")),
+    ("ataraxia/tree.py", include_str!("compats/ataraxia/tree.py")),
+    ("ataraxia/utils.py", include_str!("compats/ataraxia/utils.py")),
     ("hotaru/compat.py", include_str!("compats/hotaru/compat.py")),
+    ("hotaru/context.py", include_str!("compats/hotaru/context.py")),
+    ("hotaru/dispatch.py", include_str!("compats/hotaru/dispatch.py")),
+    ("hotaru/gateway.py", include_str!("compats/hotaru/gateway.py")),
     ("hotaru/loader.py", include_str!("compats/hotaru/loader.py")),
-    ("tetko/compat.py", include_str!("compats/tetko/compat.py")),
+    ("hotaru/loader_sdk.py", include_str!("compats/hotaru/loader_sdk.py")),
+    ("hotaru/packages.py", include_str!("compats/hotaru/packages.py")),
+    ("hotaru/register.py", include_str!("compats/hotaru/register.py")),
+    ("hotaru/sdk.py", include_str!("compats/hotaru/sdk.py")),
+    ("hotaru/state.py", include_str!("compats/hotaru/state.py")),
 ];
 
 /// Compat names embedded in the core, derived from COMPAT_FILES
@@ -1661,7 +1723,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.29"
+_VERSION = "2.4.31"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -3776,23 +3838,28 @@ class Database:
             os.path.dirname(os.path.abspath(_DB_PATH)), "config.json")
 
     def _kernel_config(self):
-        # mtime-cached: get_config used to re-read+parse the whole
-        # config.json for every module bind at startup.
+        # Content-cached: get_config used to re-parse the whole
+        # config.json for every module bind at startup. The key is
+        # the raw file bytes, not mtime: a same-size edit landing
+        # inside one mtime tick (coarse filesystem granularity)
+        # used to be invisible to an mtime-only cache forever.
+        # config.json is a few KB, so reading it per call is cheap;
+        # the JSON parse is what the cache actually saves.
         path = self._kernel_config_path()
         try:
-            mtime = os.stat(path).st_mtime_ns
+            with open(path, "rb") as f:
+                raw = f.read()
         except Exception:
             return {}
-        if self._kernel_cache and self._kernel_cache[0] == mtime:
+        if self._kernel_cache and self._kernel_cache[0] == raw:
             return self._kernel_cache[1]
         try:
-            with open(path, encoding="utf-8") as f:
-                kernel = json.load(f)
+            kernel = json.loads(raw.decode("utf-8"))
             if not isinstance(kernel, dict):
                 kernel = {}
         except Exception:
             kernel = {}
-        self._kernel_cache = (mtime, kernel)
+        self._kernel_cache = (raw, kernel)
         return kernel
 
     def _kernel_config_fresh(self):
@@ -3802,16 +3869,15 @@ class Database:
         # this way after the base-prefix migration reset it).
         path = self._kernel_config_path()
         try:
-            with open(path, encoding="utf-8") as f:
-                kernel = json.load(f)
+            with open(path, "rb") as f:
+                raw = f.read()
+            kernel = json.loads(raw.decode("utf-8"))
             if not isinstance(kernel, dict):
                 kernel = {}
         except Exception:
+            raw = None
             kernel = {}
-        try:
-            self._kernel_cache = (os.stat(path).st_mtime_ns, kernel)
-        except Exception:
-            self._kernel_cache = None
+        self._kernel_cache = (raw, kernel) if raw is not None else None
         return kernel
 
     def get_config(self, module):
@@ -8306,7 +8372,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.29"})
+        url, headers={"User-Agent": "RCUB/2.4.31"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -8389,7 +8455,7 @@ async def _import_lib_locked(url, name, _did_requirements,
         sys.modules.pop(module_name, None)
         if _did_requirements:
             raise
-        # Shared requires parser: framework names (pixelazer/
+        # Shared requires parser: framework names (hikka/
         # hikka/heroku/elys/ataraxia/hotaru) are filtered inside
         # _pip_install, commas/versions/comments handled there.
         requirements = _parse_requires_text(code)
@@ -11671,8 +11737,7 @@ def _raw_value(value):
             or "herokutl" in type(value).__module__ \
             or "hikkatl" in type(value).__module__ \
             or "ataraxiatl" in type(value).__module__ \
-            or "elystl" in type(value).__module__ \
-            or "pixelazertl" in type(value).__module__:
+            or "elystl" in type(value).__module__:
         return {"__stub__": cls_name,
                 "module": type(value).__module__,
                 "args": [_raw_value(a)
@@ -14060,7 +14125,7 @@ _SYSTEM_MODULE_NAMES = (
 class _KernelConfigDict(dict):
     """kernel.config: live view of config.json (audit P0-3).
 
-    Reads refresh from the file Rust owns (mtime-cached in _DB);
+    Reads refresh from the file Rust owns (content-cached in _DB);
     writes are tracked as dirty and only reach disk on
     kernel.save_config(), which merges them into the fresh file so
     module_configs and Rust-side edits are never clobbered."""
@@ -17822,10 +17887,10 @@ class _Stub(_TLObject, metaclass=_StubMeta):
 
 # --- TL constructor registry (compats/telethon/tl_registry.py) ---
 # One canonical class per constructor across every alias top
-# (telethon/herokutl/hikkatl/ataraxiatl/elystl/pixelazertl) and
+# (telethon/herokutl/hikkatl/ataraxiatl/elystl) and
 # across types/tl.types: identity and isinstance hold in stub mode.
 _TL_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl",
-            "elystl", "pixelazertl")
+            "elystl")
 _TL_REGISTRY = None
 _TL_CLASSES = {}
 _TL_EXPLICIT = {}
@@ -17840,7 +17905,7 @@ def _load_tl_registry():
     try:
         path = os.path.join(_compat_dir(), "telethon",
                             "tl_registry.py")
-        namespace = {}
+        namespace = {"__file__": path}
         try:
             _loader = importlib.machinery.SourceFileLoader(
                 "rcub_tl_registry", path)
@@ -18140,7 +18205,6 @@ class _StubFinder:
     or `from heroku.inline.types import InlineCall`."""
 
     _PREFIXES = ("telethon.", "herokutl.", "hikkatl.", "ataraxiatl.", "elystl.",
-                 "pixelazertl.",
                  "hikka.", "heroku.", "hotaru.")
 
     # Known ataraxia tree (compats/ataraxia): anything else under
@@ -18175,19 +18239,6 @@ class _StubFinder:
         "utils.other utils.placeholders utils.platform utils.rich "
         "loaded".split())
 
-    # Known pixelazer tree (Heroku-line framework surface registered
-    # by compats/pixelazer): anything else under pixelazer. is an
-    # honest ImportError, not an invented stub package.
-    _PIXELAZER_KNOWN = frozenset(
-        "loader utils security validators types inline geek "
-        "translations main version libraries log strings compat "
-        "database pointers client _internal _local_storage "
-        "tl_cache web inline.types inline.core inline.utils "
-        "inline.form inline.gallery inline.list inline.events "
-        "inline.query_gallery inline.bot_pm "
-        "inline.token_obtainment utils.args utils.entity utils.git "
-        "utils.messages utils.network utils.other "
-        "utils.placeholders utils.platform utils.rich".split())
 
     # Known elys tree parts RCUB does NOT implement: honest
     # ImportError on attribute access, never invented classes.
@@ -18221,11 +18272,6 @@ class _StubFinder:
                     return importlib.util.spec_from_loader(
                         fullname, _StubLoader(), is_package=True)
                 return None
-        if fullname.startswith("pixelazer."):
-            if fullname[len("pixelazer."):] in self._PIXELAZER_KNOWN:
-                return importlib.util.spec_from_loader(
-                    fullname, _StubLoader(), is_package=True)
-            return None
         if fullname.startswith("ataraxia."):
             if fullname[len("ataraxia."):] in self._ATARAXIA_KNOWN:
                 return importlib.util.spec_from_loader(
@@ -18957,7 +19003,7 @@ _TELETHON_PROXIES = {}
 _TELETHON_LOADED = None
 _TELETHON_FINDER = None
 _TELETHON_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl",
-                  "elystl", "pixelazertl")
+                  "elystl")
 _TELETHON_SUBS = ("events", "errors", "tl", "tl.types",
                   "tl.functions", "types", "utils", "extensions",
                   "extensions.html", "extensions.richparser")
@@ -19032,8 +19078,7 @@ def _import_real_telethon():
     try:
         import telethon  # noqa: F401
         real = sys.modules["telethon"]
-        for alias in ("herokutl", "hikkatl", "ataraxiatl", "elystl",
-                      "pixelazertl"):
+        for alias in ("herokutl", "hikkatl", "ataraxiatl", "elystl"):
             sys.modules[alias] = real
             for sub in ("events", "errors", "tl", "tl.types",
                         "tl.functions", "types", "utils"):
@@ -20034,24 +20079,63 @@ def _compat_dir():
         os.path.dirname(os.path.abspath(_DB_PATH)), "compats")
 
 
-def _load_compat(name, shared):
-    """Each compat lives in its own folder: compats/<name>/compat.py
-    next to the sidecar (sources: src/compats/<name>/). It is exec'd
-    in the sidecar namespace and must define register_<name>_compat.
-    """
-    path = os.path.join(_compat_dir(), name, "compat.py")
+def _exec_compat_file(path, cache_name):
     # SourceFileLoader.get_code reuses __pycache__ bytecode across
     # restarts; compile(source) re-parsed ~250 KB of compat code on
     # every boot (visible slice of Modules time on a phone).
-    loader = importlib.machinery.SourceFileLoader(
-        "rcub_compat_" + name, path)
+    loader = importlib.machinery.SourceFileLoader(cache_name, path)
     try:
-        code = loader.get_code("rcub_compat_" + name)
+        code = loader.get_code(cache_name)
     except Exception:
         # Cache dir unwritable/corrupt: plain compile, same code.
         with open(path, encoding="utf-8") as f:
             code = compile(f.read(), path, "exec")
     exec(code, globals())
+
+
+def _exec_compat_parts(parts):
+    """Multi-file compat entry point: a compat's compat.py calls
+    _exec_compat_parts(["loader.py", "utils.py", ...]) and each
+    part is exec'd in the sidecar namespace, in order, from the
+    current compat's folder (set by _load_compat). Parts share
+    globals exactly like one big compat.py did, so splitting a
+    compat into real per-area files changes no semantics.
+    """
+    compat_dir = globals().get("_RCUB_CURRENT_COMPAT_DIR")
+    compat_name = globals().get("_RCUB_CURRENT_COMPAT_NAME", "compat")
+    if not compat_dir:
+        raise RuntimeError(
+            "_exec_compat_parts called outside _load_compat")
+    for part in parts:
+        # Parts are named either bare ("loader.py", relative to
+        # the compat folder) or prefixed ("mcub/loader.py",
+        # relative to compats/); accept both spellings.
+        candidates = [os.path.join(compat_dir, part)]
+        prefix = compat_name + "/"
+        if part.startswith(prefix):
+            candidates.append(
+                os.path.join(compat_dir, part[len(prefix):]))
+            candidates.append(
+                os.path.join(os.path.dirname(compat_dir), part))
+        path = next((c for c in candidates if os.path.isfile(c)),
+                    candidates[0])
+        cache_name = "rcub_compat_%s_%s" % (
+            compat_name,
+            os.path.splitext(os.path.basename(part))[0])
+        _exec_compat_file(path, cache_name)
+
+
+def _load_compat(name, shared):
+    """Each compat lives in its own folder: compats/<name>/compat.py
+    next to the sidecar (sources: src/compats/<name>/). It is exec'd
+    in the sidecar namespace and must define register_<name>_compat.
+    Multi-file compats split into per-area parts next to compat.py
+    and pull them in via _exec_compat_parts([...]).
+    """
+    path = os.path.join(_compat_dir(), name, "compat.py")
+    globals()["_RCUB_CURRENT_COMPAT_DIR"] = os.path.dirname(path)
+    globals()["_RCUB_CURRENT_COMPAT_NAME"] = name
+    _exec_compat_file(path, "rcub_compat_" + name)
     globals()["register_%s_compat" % name](shared)
 
 
@@ -20100,27 +20184,25 @@ _SHARED_ALLMODULES_METHODS = {
 # Dependency expansion keeps the original fixed load order for
 # whatever subset loads, so identity/aliasing semantics match the
 # old eager boot. RCUB_LAZY_COMPATS=0 restores eager loading.
-_COMPAT_ORDER = ("telethon", "hikka", "heroku", "elys", "pixelazer",
-                 "mcub", "ataraxia", "hotaru", "tetko")
+_COMPAT_ORDER = ("telethon", "hikka", "heroku", "elys",
+                 "mcub", "ataraxia", "hotaru")
 # mcub needs shared["hikka.loader"]; hotaru loader imports
-# core.lib.types (mcub); heroku/pixelazer alias hikka objects.
+# core.lib.types (mcub); heroku aliases hikka objects.
 _COMPAT_DEPS = {
     "telethon": (),
     "hikka": ("telethon", "mcub"),
     "heroku": ("hikka",),
     "elys": ("hikka", "mcub"),
-    "pixelazer": ("hikka", "mcub"),
     "mcub": ("hikka",),
     "ataraxia": ("hikka", "mcub"),
     "hotaru": ("mcub",),
-    "tetko": ("mcub",),
 }
 # top-level import name -> compat that provides it
 _COMPAT_TOPS = {
     "hikka": "hikka", "ftg": "hikka", "heroku": "heroku",
     "elys": "elys", "ataraxia": "ataraxia",
-    "pixelazer": "pixelazer", "hotaru": "hotaru",
-    "hotaru_sdk": "hotaru", "tetko": "tetko",
+    "hotaru": "hotaru",
+    "hotaru_sdk": "hotaru",
     "core": "mcub", "core_inline": "mcub", "mcub_utils": "mcub",
     "rcub_modules": "mcub",
 }
@@ -20270,7 +20352,7 @@ def _compat_fixups(shared):
         if _mod is None:
             continue
         if _mod_name == "rcub_utils" or _mod_name.split(".")[0] in (
-                "hikka", "heroku", "elys", "ataraxia", "pixelazer",
+                "hikka", "heroku", "elys", "ataraxia",
                 "rcub_modules") and (".utils" in _mod_name):
             for _key, _value in _SHARED_UTILS_ATTRS.items():
                 try:
@@ -20310,7 +20392,7 @@ def _compat_fixups(shared):
     _InlineProxy._bot = _SHARED_INLINE_BOT
     _InlineProxy.answer_guest = _SHARED_ANSWER_GUEST
     # Validators module-level names on every top: hikka compat
-    # sets them only on hikka/heroku; elys/ataraxia/pixelazer/
+    # sets them only on hikka/heroku; elys/ataraxia/
     # rcub_modules validators modules were missing them (late
     # compats overwrite the shared validators module). Same
     # objects everywhere, values from hikka compat.
@@ -20333,7 +20415,7 @@ def _compat_fixups(shared):
         _vm = sys.modules.get("hikka.validators")
         _localized = getattr(_vm, "LocalizedText", None)
     for _top in ("hikka", "heroku", "elys", "ataraxia",
-                 "pixelazer", "rcub_modules"):
+                 "rcub_modules"):
         _vm = sys.modules.get(_top + ".validators")
         if _vm is None:
             continue
@@ -21245,10 +21327,10 @@ async def _run_lifecycle(instance, stem, errors=None):
 # module execs; a ModuleNotFoundError for a third-party import installs
 # and retries. RCUB_NO_PIP=1 disables installs (offline/tests).
 #
-# Framework names are NEVER pip packages here: pixelazer / hikka /
+# Framework names are NEVER pip packages here: hikka /
 # heroku / elys / ataraxia / hotaru (+ their *tl forks, mcub, core
 # shims) are provided by the RCUB compat layer, so a
-# module header like `# requires: pixelazer speedtest-cli` installs
+# module header like `# requires: hikka speedtest-cli` installs
 # only speedtest-cli. Installing the framework name from PyPI would
 # fetch an unrelated package (or fail and poison the negative
 # cache).
@@ -21259,16 +21341,17 @@ _REQUIRES_RE = re.compile(
 _PIP_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-]+(\[[A-Za-z0-9_,.\-]+\])?"
                           r"([<>=!~]=?[^,;\s]+(,[<>=!~]=?[^,;\s]+)*)?$")
 _FRAMEWORK_PACKAGES = frozenset({
-    "pixelazer", "pixelazertl", "hikka", "hikkatl", "heroku",
+    "hikka", "hikkatl", "heroku",
     "herokutl", "elys", "elystl", "ataraxia", "ataraxiatl",
-    "hotaru", "hotaru-sdk", "mcub", "core", "core-inline", "tetko",
-    "tetko-userbot",
+    "hotaru", "hotaru-sdk", "mcub", "core", "core-inline",
     "mcub-utils", "rcub-modules",
-    # Dragon compat was removed, but dragon/pyrogram stay blocked:
-    # pip must not silently install the real Pyrogram for a module
-    # RCUB cannot run; it fails honestly on import instead.
-    "dragon", "dragon-userbot", "pyrogram", "telethon",
-    "pixelazer-tl", "heroku-tl", "hikka-tl", "elys-tl",
+    # Dragon/TETKO/Pixelazer compats were removed, but their
+    # names stay blocked: pip must not silently install the
+    # real Pyrogram or a foreign tetko/pixelazer package for a
+    # module RCUB cannot run; it fails honestly on import.
+    "dragon", "dragon-userbot", "pyrogram", "tetko",
+    "tetko-userbot", "pixelazer", "pixelazertl", "pixelazer-tl",
+    "telethon", "heroku-tl", "hikka-tl", "elys-tl",
     "ataraxia-tl", "hotaru-sdk",
 })
 _IMPORT_TO_PIP = {
@@ -22252,7 +22335,7 @@ def _install_for_missing_import(error):
         return False
     if _is_framework_package(parts[0]) or parts[0] in (
             "telethon", "herokutl", "hikkatl", "elystl",
-            "ataraxiatl", "pixelazertl",
+            "ataraxiatl",
             # pyrogram/utils.* (Dragon-Userbot surface, compat
             # removed): an honest ImportError, never a pip install
             # of the real pyrogram/utils packages.
@@ -22515,8 +22598,8 @@ async def _handle_hotaru_compat(req):
 
 def _detect_framework(path):
     """Framework of a user module by its imports (man type line):
-    hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
-    (Dragon-Userbot compat was removed: pyrogram/utils.misc
+    hotaru/ataraxia/elys/heroku/hikka, else mcub.
+    (Dragon/TETKO/Pixelazer compats were removed: their
     modules detect as mcub/hikka and fail honestly on import.)"""
     cached = _FRAMEWORK_CACHE.get(path)
     if cached:
@@ -22532,20 +22615,14 @@ def _detect_framework(path):
 def _detect_framework_src(src):
     if "heroku_min" in src[:4096]:
         return "heroku"
-    if "pixelazer_min" in src[:4096]:
-        return "pixelazer"
-    if re.search(r"(?m)^\s*(?:from|import)\s+core\.tetko\b", src) \
-            or re.search(r"(?m)^\s*(?:from|import)\s+tetko\b", src):
-        return "tetko"
     # Telethon-fork imports name the framework even with the
     # relative Hikka form (XCdn: ataraxiatl + from .. import loader
     # is Ataraxia, not Hikka).
     for tl, fw in (("ataraxiatl", "ataraxia"), ("elystl", "elys"),
-                   ("hikkatl", "hikka"), ("herokutl", "heroku"),
-                   ("pixelazertl", "pixelazer")):
+                   ("hikkatl", "hikka"), ("herokutl", "heroku")):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + tl + r"\b", src):
             return fw
-    for fw in ("hotaru", "ataraxia", "elys", "pixelazer",
+    for fw in ("hotaru", "ataraxia", "elys",
                "heroku", "hikka"):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + fw + r"\b", src) \
                 or re.search(r"(?m)^\s*from\s+\.\.+\s+import\s+.*\b"
@@ -24531,6 +24608,7 @@ mod tests {
             "register_elys_compat",
             "class InlineCall(InlineMessage):",
             "def _form_snapshot",
+            "def _exec_compat_parts",
             "class InlineQuery(InlineMessage):",
             "def _need_update",
             "def _ratelimit",
@@ -24934,145 +25012,46 @@ class ElysMod(loader.Module):
     }
 
     #[tokio::test]
-    async fn pixelazer_compat_loads_username_color_surface() {
+    async fn pixelazer_removed_and_compat_parts_exec() {
         if !python3_available() {
             return;
         }
-        let base = temp_base("pixelazer");
+        let base = temp_base("pixelazer-removed");
         let modules = base.join("modules_loaded");
-        // UsernameColor (@pixelazer_modules) surface: pixelazer is a
-        // userbot framework, not a pip package.
+        // Pixelazer compat removed: module fails honestly on
+        // import, no compats/pixelazer synced, pip never sees it.
         std::fs::write(
-            modules.join("UsernameColor.py"),
-            r#"
-from herokutl.tl.types import Message
-from pixelazertl.tl.types import Message as PixelMessage
-from pixelazer import loader, utils
-from pixelazer.inline.types import InlineCall
-
-@loader.tds
-class UsernameColor(loader.Module):
-    strings = {"name": "UsernameColor", "hi": "hi {}"}
-    strings_ru = {"hi": "privet {}"}
-
-    def __init__(self):
-        self.config = loader.ModuleConfig(
-            loader.ConfigValue(
-                "show_hash_info", True, lambda: "hash",
-                validator=loader.validators.Boolean()),
-            loader.ConfigValue(
-                "default_min_len", 8, lambda: "min",
-                validator=loader.validators.Integer(minimum=5, maximum=32)))
-
-    @loader.command(alias="uc")
-    async def ucolorcmd(self, message: Message):
-        await utils.answer(message, "ucolor:" + utils.escape_html(
-            " ".join(utils.get_args(message))))
-
-    @loader.command(alias="ucg")
-    async def ucolorgencmd(self, message: Message):
-        value = await utils.run_sync(lambda: self.config["default_min_len"])
-        await utils.answer(message, "ucolorgen:%s" % value)
-
-    @loader.command(alias="ucl")
-    async def ucolorlistcmd(self, message: Message):
-        await utils.answer(message, "ucolorlist")
-"#,
+            modules.join("old_pixel.py"),
+            "from pixelazer import loader, utils\n",
         )
         .unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        assert!(base.join("compats/pixelazer/compat.py").exists());
-        assert!(py.load_errors().is_empty(), "errors: {:?}", py.load_errors());
-        for expected in ["ucolor", "ucolorgen", "ucolorlist",
-                         "uc", "ucg", "ucl"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                    "missing {expected} in {:?}", py.commands());
-        }
-        for (cmd, args, want) in [
-            ("ucolor", "durov", "ucolor:durov"),
-            ("uc", "durov", "ucolor:durov"),
-            ("ucolorgen", "", "ucolorgen:8"),
-            ("ucg", "", "ucolorgen:8"),
-            ("ucolorlist", "", "ucolorlist"),
-            ("ucl", "", "ucolorlist"),
-        ] {
-            let out = py.dispatch(cmd, args, &format!(".{cmd} {args}"), 555, 777)
-                .await.unwrap_or_else(|| panic!("{cmd} dead"));
-            assert!(out.contains(want), "{cmd}: got {out}");
-        }
+        assert!(!base.join("compats/pixelazer").exists(),
+                "compats/pixelazer must not sync");
+        assert!(py.load_errors().iter().any(|e| e.contains("pixelazer")),
+                "errors: {:?}", py.load_errors());
+        // Multi-file compat mechanism: parts exec in order into
+        // sidecar globals from the current compat dir.
+        let parts_dir = base.join("compats/probe");
+        std::fs::create_dir_all(&parts_dir).unwrap();
+        std::fs::write(parts_dir.join("a.py"),
+                       "_RCUB_PARTS_PROBE = ['a']\n").unwrap();
+        std::fs::write(parts_dir.join("b.py"),
+                       "_RCUB_PARTS_PROBE.append('b')\n").unwrap();
+        let outs = py.eval_py(concat!(
+            "import os\n",
+            "g = kernel.__class__.__init__.__globals__\n",
+            "g['_RCUB_CURRENT_COMPAT_DIR'] = os.path.join(",
+            "g['_compat_dir'](), 'probe')\n",
+            "g['_RCUB_CURRENT_COMPAT_NAME'] = 'probe'\n",
+            "g['_exec_compat_parts'](['a.py', 'b.py'])\n",
+            "print('parts:' + ','.join(g['_RCUB_PARTS_PROBE']))"),
+            json!({})).await;
+        let text = join_html(&outs);
+        assert!(text.contains("parts:a,b"), "eval out: {text}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
-
-    #[tokio::test]
-    async fn pixelazer_compat_full_surface() {
-        if !python3_available() {
-            return;
-        }
-        let base = temp_base("pixelazer-full");
-        let modules = base.join("modules_loaded");
-        // Full pixelazer tree: every documented submodule imports,
-        // libraries is real, unknown submodules are honest errors,
-        // watcher + inline handler + config facade all register.
-        std::fs::write(
-            modules.join("PixelFull.py"),
-            r#"
-from pixelazer import loader, utils, security, validators, types
-from pixelazer import inline, geek, translations, main, version
-from pixelazer import libraries
-from pixelazer.inline.types import InlineCall
-from pixelazer.libraries import import_lib, Library
-
-try:
-    import pixelazer.no_such_thing
-    HONEST = "stub"
-except ImportError:
-    HONEST = "import-error"
-
-@loader.tds
-class PixelFull(loader.Module):
-    strings = {"name": "PixelFull"}
-
-    def __init__(self):
-        self.config = loader.ModuleConfig(
-            loader.ConfigValue(
-                "mode", "a", lambda: "mode",
-                validator=loader.validators.Choice(["a", "b"])))
-
-    async def client_ready(self, client, db):
-        self._ready = True
-
-    @loader.command(alias="pf")
-    async def pixelfullcmd(self, message):
-        missing = self.config["nope"]
-        await utils.answer(message, "pf:%s:%s:%s:%s" % (
-            HONEST, missing, self.config["mode"],
-            callable(import_lib) and Library is not None))
-
-    @loader.watcher()
-    async def watcher(self, message):
-        pass
-
-    @loader.inline_handler()
-    async def inline_handler(self, query):
-        pass
-"#,
-        )
-        .unwrap();
-        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        assert!(py.load_errors().is_empty(), "errors: {:?}", py.load_errors());
-        for expected in ["pixelfull", "pf"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                    "missing {expected} in {:?}", py.commands());
-        }
-        let out = py.dispatch("pf", "", ".pf", 555, 777).await
-            .expect("pf dead");
-        assert!(out.contains("pf:import-error:None:a:True"),
-                "got {out}");
-        drop(py);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
 
     #[tokio::test]
     async fn media_caption_never_event_repr() {
@@ -25116,27 +25095,13 @@ class CapAtaraxia(loader.Module):
         await message.reply(message.message,
                             file="https://example.com/cat.gif")
 "#).unwrap();
-        // Tetko: reply with file, text is inner message.
-        std::fs::write(modules.join("cap_tetko.py"), r#"
-from core.tetko import Module, command
-class CapTetko(Module):
-    name = "CapTetko"
-    version = "1.0.0"
-    author = "@tetko"
-    description = "cap"
-    @command(name="captetko", description="cap")
-    async def cmd(self, event):
-        await event.reply(event.message,
-                          file="https://example.com/cat.gif")
-"#).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let py = PyModules::start_with_handler(
             base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
             .await.unwrap();
         assert!(py.load_errors().is_empty(),
                 "errors: {:?}", py.load_errors());
-        for cmd in ["capmcub", "caphikka", "capataraxia",
-                    "captetko"] {
+        for cmd in ["capmcub", "caphikka", "capataraxia"] {
             let outs = py.dispatch_full(
                 cmd, "", &format!(".{cmd}"), -1003716240073, 777, 10)
                 .await.unwrap_or_else(|| panic!("{cmd} dead"));
@@ -25221,30 +25186,6 @@ class DbMod(loader.Module):
         await utils.answer(message, "int=%s blob=%s pop=%s" % (
             chats.get(123), self.db.get("DbMod", "blob"), popped))
 "#).unwrap();
-        std::fs::write(modules.join("tetko_cfg.py"), r#"
-from core.tetko import Module, command, watcher, callback, loop
-class TetkoCfg(Module):
-    name = "TetkoCfg"
-    version = "1.0.0"
-    author = "@tetko"
-    description = "cfg"
-    config = {"greeting": "hi", "n": 1}
-    @command(name="tetcfg", description="cfg")
-    async def cmd(self, event):
-        self.config["n"] = 99
-        self.cfg.delete("greeting")
-        await event.edit("n=%s greet=%s" % (
-            self.cfg.get("n"), self.cfg.get("greeting")))
-    @watcher(only_pm=True)
-    async def watch(self, event):
-        pass
-    @callback(pattern="foo:")
-    async def cb(self, event):
-        pass
-    @loop(5)
-    async def tick(self):
-        pass
-"#).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let py = PyModules::start_with_handler(
             base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
@@ -25255,7 +25196,6 @@ class TetkoCfg(Module):
             ("loopcheck", "mode=a tags=['x', 'y']"),
             ("kernelloop", "kernel=True runs=1 start=True"),
             ("dbcheck", "int=a blob=b'hi' pop=1"),
-            ("tetcfg", "n=99 greet=None"),
         ] {
             let out = py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
                 .await.unwrap_or_else(|| panic!("{cmd} dead"));
@@ -25343,197 +25283,51 @@ class AuditTelethon(ModuleBase):
     }
 
     #[tokio::test]
-    async fn tetko_compat_full_surface() {
+    async fn tetko_removed_module_fails_honestly() {
         if !python3_available() {
             return;
         }
-        let base = temp_base("tetko-full");
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("tetko-removed");
         let modules = base.join("modules_loaded");
-        // Canonical tetko-compat 0.9.1 module (docs/en/modules.md
-        // full example shape) + every documented surface: cfg, db,
-        // watcher, callback, loop, rate_limit both orders,
-        // only_for, inline make_button/edit, kernel/context/
-        // registry, shell/ui, exceptions, honest unknown submodule.
+        // TETKO module: no compat anymore, honest import error,
+        // and pip must not install a foreign tetko package.
         std::fs::write(
-            modules.join("TetkoFull.py"),
+            modules.join("old_tetko.py"),
+            "# requires: tetko\n\
+             from core.tetko import Module, command\n",
+        ).unwrap();
+        std::fs::write(
+            modules.join("plain_mcub.py"),
             r#"
-# requires: tetko
-from core.tetko import Module, command, watcher, callback, loop
-from core.tetko import db_get, db_set, db_del, db_list, db_clear
-from core.tetko import shell, ui, Context, Registry, Command
-from core.tetko import ModuleConfig, Inline, InlineManager
-from core.tetko.decorators import rate_limit
-from core.tetko.exceptions import TetkoError, ModuleLoadError
-from core.tetko.version_utils import check_compat, parse_version
-from core.version import __version__ as kernel_version
-
-try:
-    import core.tetko.no_such_thing
-    HONEST = "stub"
-except ImportError:
-    HONEST = "import-error"
-
-class TetkoFull(Module):
-    name = "TetkoFull"
-    __compat__ = "0.9.1"
-    version = "1.2.3"
-    author = "@tetko"
-    description = {"ru": "Tetko full ru", "en": "Tetko full en"}
-    config = {"greeting": "Hello!", "threshold": 5}
-
-    async def on_load(self):
-        if db_get(self.name, "counter") is None:
-            db_set(self.name, "counter", 0)
-        self._loaded_flag = True
-
-    @command(name="thello", aliases=["thi"], description="Say hi")
-    async def hello_cmd(self, event, args):
-        name = " ".join(args) if args else "world"
-        await event.edit("thello:%s, %s!:%s:%s:%s" % (
-            self.cfg.get("greeting"), name, HONEST,
-            check_compat("0.9.1", "0.9.1"), kernel_version))
-
-    @command(name="tcfg", description={"ru": "Cfg ru", "en": "Cfg en"})
-    async def cfg_cmd(self, event):
-        self.cfg.set("threshold", 10)
-        self.cfg["extra"] = [1, 2]
-        await event.edit("tcfg:%s:%s:%s:%s" % (
-            self.cfg.get("threshold"), self.cfg["extra"],
-            "extra" in self.cfg, self.cfg.all()["greeting"]))
-        self.cfg.delete("extra")
-
-    @command(name="tdb", description="Db")
-    @rate_limit(count=10, seconds=60, ignore_owner=True)
-    async def db_cmd(self, event):
-        count = db_get(self.name, "counter", 0) + 1
-        db_set(self.name, "counter", count)
-        db_set(self.name, "tmp", 1)
-        gone = db_del(self.name, "tmp")
-        await event.edit("tdb:%s:%s:%s" % (
-            count, gone, sorted(db_list(self.name).keys())))
-
-    @rate_limit(count=1, seconds=60, ignore_owner=False)
-    @command(name="trate", description="Rate")
-    async def rate_cmd(self, event):
-        await event.edit("trate:ok")
-
-    @command(name="towner", only_for="owner", description="Owner")
-    async def owner_cmd(self, event):
-        await event.edit("towner:%s:%s:%s" % (
-            self.kernel.context.prefix,
-            self.kernel.registry.find_command("thello").name,
-            self.kernel.registry.modules_count >= 1))
-
-    @command(name="tmenu", description="Menu")
-    async def menu_cmd(self, event, args):
-        buttons = [[
-            self.kernel.inline.make_button("Click", self._on_click),
-            {"label": "edit", "kind": "switch_current",
-             "query": "key "},
-        ]]
-        await self.kernel.inline.edit(event, "Menu", buttons)
-
-    async def _on_click(self, event):
-        await self.kernel.inline.edit(event, "Clicked", [])
-
-    @command(name="tshell", description="Shell")
-    async def shell_cmd(self, event):
-        await event.edit(shell.wrap(["  status     ok"],
-                                    cmd="tshell"), parse_mode="html")
-
-    @watcher()
-    async def on_message(self, event):
-        if (event.raw_text or "") == "tetko-watch":
-            await event.reply("twatch:seen")
-
-    @callback()
-    async def on_button(self, event):
-        data = event.data.decode() if isinstance(event.data, bytes) \
-            else event.data
-        if data == "tetko-btn":
-            await event.answer("tcallback:clicked")
-
-    @loop(interval=3600, autostart=True)
-    async def every_hour(self):
-        self.log.debug("tick")
+from core.lib.loader.module_base import ModuleBase, command
+class Plain(ModuleBase):
+    name = "Plain"
+    @command("plaincmd")
+    async def cmd(self, event):
+        await event.edit("plain ok")
 "#,
-        )
-        .unwrap();
+        ).unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        assert!(base.join("compats/tetko/compat.py").exists());
-        assert!(py.load_errors().is_empty(), "errors: {:?}", py.load_errors());
-        for expected in ["thello", "thi", "tcfg", "tdb", "trate",
-                         "towner", "tmenu", "tshell"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                    "missing {expected} in {:?}", py.commands());
-        }
-        let meta = py.module_meta().into_iter()
-            .find(|m| m.name == "TetkoFull")
-            .expect("TetkoFull meta");
-        assert_eq!(meta.framework, "tetko");
-        assert_eq!(meta.author, "@tetko");
-        assert_eq!(meta.version, "1.2.3");
-        assert!(meta.description.contains("Tetko full"),
-                "desc: {}", meta.description);
-        for (cmd, args, want) in [
-            ("thello", "durov",
-             "thello:Hello!, durov!:import-error:True:0.0.10.0"),
-            ("thi", "", "thello:Hello!, world!"),
-            ("tcfg", "", "tcfg:10:[1, 2]:True:Hello!"),
-            ("tdb", "", "tdb:1:True:['counter']"),
-            ("towner", "", "towner:.:thello:True"),
-        ] {
-            let out = py.dispatch(cmd, args, &format!(".{cmd} {args}"),
-                                  555, 777)
-                .await.unwrap_or_else(|| panic!("{cmd} dead"));
-            assert!(out.contains(want), "{cmd}: got {out}");
-        }
-        // rate_limit above @command: second call in the window is
-        // refused with the TETKO text.
-        let out = py.dispatch("trate", "", ".trate", 555, 777).await
-            .expect("trate dead");
-        assert!(out.contains("trate:ok"), "got {out}");
-        let out = py.dispatch("trate", "", ".trate", 555, 777).await
-            .expect("trate2 dead");
-        assert!(out.contains("Слишком часто"), "got {out}");
-        // Inline menu: make_button token handler + switch button.
-        let outs = py.dispatch_full("tmenu", "", ".tmenu", 555, 777, 0)
-            .await.expect("tmenu dead");
-        let buttons: Vec<_> = outs.iter()
-            .flat_map(|o| o.buttons.iter().flatten()).collect();
-        assert_eq!(buttons.len(), 2, "buttons: {buttons:?}");
-        let token = buttons[0].data.clone()
-            .expect("make_button token");
-        let outs = py.callback(&token, 555, 777, 0, None).await;
-        assert!(outs.iter().any(|o| o.html.contains("Clicked")),
-                "callback outs: {outs:?}");
-        // Watcher + raw-data @callback.
-        let outs = py.watcher("tetko-watch", 555, 888, false).await;
-        assert!(outs.iter().any(|o| o.contains("twatch:seen")),
-                "watcher: {outs:?}");
-        let outs = py.callback("tetko-btn", 555, 777, 0, None).await;
-        assert!(outs.iter().any(|o| o.text.contains("tcallback:clicked")),
-                "raw callback: {outs:?}");
-        // cfg persisted into module_configs (what .cfg edits).
-        drop(py);
-        let cfg_text = std::fs::read_to_string(base.join("config.json"))
-            .unwrap_or_default();
-        assert!(cfg_text.contains("\"threshold\": 10"),
-                "config.json: {cfg_text}");
-        // The shipped example loads and answers too.
-        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("examples/tetko/tetko_example.py");
-        std::fs::copy(&example, modules.join("tetko_example.py"))
-            .expect("copy tetko example");
-        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        assert!(py.load_errors().is_empty(),
-                "example errors: {:?}", py.load_errors());
-        let out = py.dispatch("thello", "durov", ".thello durov",
-                              555, 777).await.expect("example thello");
-        assert!(out.contains("Hello!, durov!"), "got {out}");
-        let out = py.dispatch("tcounter", "", ".tcounter", 555, 777)
-            .await.expect("example tcounter");
-        assert!(out.contains("Counter: 1"), "got {out}");
+        assert!(!base.join("compats/tetko").exists(),
+                "tetko compat must not be synced");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("old_tetko") && e.contains("removed")),
+                "errors: {:?}", py.load_errors());
+        let out = py.dispatch("plaincmd", "", ".plaincmd", 555, 777)
+            .await.expect("plaincmd");
+        assert!(out.contains("plain ok"), "got {out}");
+        // core.tetko stays importable but honest-errors on access.
+        let outs = py.eval_py(
+            "try:\n\
+             \x20   from core.tetko import Module\n\
+             \x20   print('tetko-attr-ok')\n\
+             except ImportError as e:\n\
+             \x20   print('tetko-removed:', 'removed' in str(e))",
+            json!({})).await;
+        let text: String = outs.iter()
+            .map(|o| format!("{} {}", o.text, o.html)).collect();
+        assert!(text.contains("tetko-removed: True"), "eval: {text}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -26082,8 +25876,8 @@ class Z(ModuleBase):
         await event.edit("new")
 "#).unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        for compat in ["telethon", "hikka", "heroku", "elys", "pixelazer", "mcub",
-                       "ataraxia", "hotaru", "tetko"] {
+        for compat in ["telethon", "hikka", "heroku", "elys", "mcub",
+                       "ataraxia", "hotaru"] {
             assert!(base.join("compats").join(compat)
                         .join("compat.py").exists(),
                     "missing compats/{compat}/compat.py");
@@ -26245,7 +26039,7 @@ class Z(ModuleBase):
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples/guest-bot");
         for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "pixelazer", "hotaru"] {
+                   "hotaru"] {
             let src = examples.join(format!("{fw}_guest_bot.py"));
             std::fs::copy(&src, modules.join(format!("{fw}_guest_bot.py")))
                 .unwrap_or_else(|e| panic!("copy {src:?}: {e}"));
@@ -26254,7 +26048,7 @@ class Z(ModuleBase):
         assert!(py.load_errors().is_empty(),
                 "errors: {:?}", py.load_errors());
         for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "pixelazer", "hotaru"] {
+                   "hotaru"] {
             // Owner channel.
             let out = py.dispatch(&format!("{fw}ping"), "",
                                   &format!(".{fw}ping"), 555, 777)
@@ -26592,7 +26386,7 @@ for pkg in pkgs:
             r#"
 # Requires: pixelazer, hikka heroku elys ataraxia hotaru speedtest-cli # comment
 import speedtest
-from pixelazer import loader, utils
+from .. import loader, utils
 
 @loader.tds
 class ReqMod(loader.Module):

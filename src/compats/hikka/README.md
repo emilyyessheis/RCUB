@@ -60,3 +60,26 @@ VERIFICATION_EMOJIES`, `inline.gallery.ListGalleryHelper`,
 `inline.core/types.logger`, `compat.pyroproxy.PROXY/
 REVERSED_PROXY/PYRO_ERRORS/logger` (empty maps: no pyrogram
 raw layer in RCUB).
+
+## File layout
+
+Multi-file compat: `compat.py` is a thin entry that execs the
+parts below in order into the sidecar globals (one shared
+namespace, no imports between parts — same code, split by domain):
+
+- `config.py` — config facade over MCUB classes
+- `validators.py` — validator facades + base patching
+- `loader.py` — safe proxies, reply markup, cache records
+- `types.py` — exceptions, log/internal helpers, pointer types
+- `inline_units.py` — inline mixin units, web/main state
+- `utils.py` — utils semantics (args, placeholders, git, system)
+- `decorators.py` — decorator doc/kwargs mapping, Placeholder
+- `module.py` — Module surface (commands/watchers/ui/translator)
+- `strings.py` — strings external/dict-values/prefix groups
+- `allmodules.py` — allmodules aliases/dispatch/load_module
+- `database.py` — InfiniteLoop, typed pointers, database patch
+- `inline.py` — buttons/markup, inline types and proxy patches
+- `security.py` — live security lists, security module attrs
+- `translations.py` — main/translations attrs patch
+- `register.py` — shared patch, extra submodules,
+  `register_hikka_compat`, completion pass

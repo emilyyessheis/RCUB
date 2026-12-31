@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.29-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.31-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,36 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.31
+
+- **Terminal module updated to the latest MCUB terminal.py**:
+  langpack strings for all locales, config default semantics,
+  piped mode (`t` in pipelines returns raw output),
+  update_interval/min_edit_interval honored in the update
+  loop, elapsed stops at process exit, busy redelivery stays
+  silent, background notify/output_file reply links, output
+  file embedded into the rich card, premium emoji downgrade
+  with plain fallback, iterm reply_to + iterm_no_bot edit.
+
+## What's new in 2.4.30
+
+- **TETKO and Pixelazer compats removed** (like Dragon
+  before them): their modules fail with an honest import
+  error, pip still refuses their packages. `.compats` now
+  lists 6 frameworks.
+- **Compats are real multi-file packages**: every framework
+  folder under `src/compats/` is split by area (loader,
+  utils, inline, security, register, ...) behind a thin
+  `compat.py` entry, instead of one giant file.
+- **Startup terminal is MCUB-style** (as before): `[booting]`
+  lines and the gradient ASCII RCUB banner.
+- **Review fixes**: `src/mirror` stub tree deleted (~900
+  fewer build warnings), Docker runtime PATH fixed
+  (`groupadd: not found`), inline bot token no longer
+  visible in `ps` (curl config via stdin), config/langpack
+  caches keyed by content (no more missed same-tick edits),
+  Rust 1.89+ documented and pinned via `rust-version`.
 
 ## What's new in 2.4.29
 
@@ -144,8 +174,10 @@ and verifies its SHA256 digest.
 
 Clone this repository, build with Cargo (`cargo build --release`), put
 the binary next to `run.sh`, fill `config.json` (see
-`config.example.json`) and start `./run.sh`. Requirements: Python 3 for
-Python modules, `curl` for the Bot API transport.
+`config.example.json`) and start `./run.sh`. Requirements: **Rust
+1.89 or newer** (older toolchains, e.g. Debian's 1.85, cannot build
+the locked dependencies), Python 3 for Python modules, `curl` for the
+Bot API transport.
 
 ## First run
 
@@ -185,7 +217,6 @@ descriptions. A compat has no extra commands of its own.
 | `src/compats/ataraxia` | Ataraxia | 🟡 beta |
 | `src/compats/elys` | Elys | 🟡 beta |
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, via `.im` / `.um`) | 🟡 beta |
-| `src/compats/tetko` | TETKO-UserBot | 🟢 stable |
 
 Each compat lives in its own folder with its own README. The honest
 remainder for the beta compats is in [`PARITY.md`](PARITY.md), the
