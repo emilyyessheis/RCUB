@@ -1252,18 +1252,66 @@ pub fn valid_stem(stem: &str) -> bool {
         && !stem.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true)
         && !FORBIDDEN_STEMS.iter().any(|f| f.eq_ignore_ascii_case(stem))
 }
+/// Make any file/module name installable: a name that is already a
+/// valid stem is kept verbatim (hyphen stems included); anything
+/// else — spaces, dots, parentheses, `+`, Cyrillic, a leading digit
+/// or dash, a forbidden stdlib name — is folded to a valid stem
+/// (`my module (1)` -> `my_module_1`, `123abc` -> `m_123abc`,
+/// `os` -> `os_module`) instead of rejecting the install with
+/// "Reply to a .py file". None only when nothing usable remains.
+pub fn sanitize_stem(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if valid_stem(raw) {
+        return Some(raw.to_string());
+    }
+    let mut out = String::new();
+    let mut last_underscore = true; // trims leading separators
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if out.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        out = format!("m_{out}");
+    }
+    out.truncate(128);
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if FORBIDDEN_STEMS.iter().any(|f| f.eq_ignore_ascii_case(&out)) {
+        out = format!("{out}_module");
+    }
+    if valid_stem(&out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Stem from a URL/file name: strip query/fragment, one `.py` suffix
-/// (case-insensitive), percent-decode the file name.
+/// (case-insensitive), percent-decode the file name, then sanitize
+/// so names with spaces/dashes/etc. install instead of failing.
 pub fn stem_from_url(url: &str) -> String {
     let clean = url.split(['?', '#']).next().unwrap_or(url);
     let fname = clean.rsplit('/').next().unwrap_or("");
     let fname = percent_decode(fname);
     let lower = fname.to_lowercase();
-    if lower.ends_with(".py") {
+    let stem = if lower.ends_with(".py") {
         fname[..fname.len() - 3].to_string()
     } else {
         fname
-    }
+    };
+    sanitize_stem(&stem).unwrap_or(stem)
 }
 pub fn is_archive_url(url: &str) -> bool {
     let clean = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
@@ -1308,6 +1356,8 @@ pub fn parse_repo_list(text: &str) -> Vec<String> {
             &line[..line.len() - 3]
         } else { line };
         let name = name.trim().to_string();
+        // Repo list entries are module names, not file names:
+        // traversal junk (../evil) is dropped, never sanitized in.
         if valid_stem(&name)
             && !out.iter().any(|o: &String| o.eq_ignore_ascii_case(&name))
         {
@@ -1868,6 +1918,22 @@ mod tests {
         assert!(!valid_stem("HotaruMCUB"));
         assert!(!valid_stem("os"));
         assert_eq!(stem_from_url("https://e.com/a/Foo.PY?x=1"), "Foo");
+        // .im reply on files with -, spaces, dots, parens, Cyrillic:
+        // sanitize instead of "Reply to a .py file".
+        assert_eq!(sanitize_stem("my-module").as_deref(),
+                   Some("my-module"));
+        assert_eq!(sanitize_stem("my module").as_deref(),
+                   Some("my_module"));
+        assert_eq!(sanitize_stem("my-module v2 (1)").as_deref(),
+                   Some("my_module_v2_1"));
+        assert_eq!(sanitize_stem("-foo bar.py").as_deref(),
+                   Some("foo_bar_py"));
+        assert_eq!(sanitize_stem("123abc").as_deref(), Some("m_123abc"));
+        assert_eq!(sanitize_stem("os").as_deref(), Some("os_module"));
+        assert_eq!(sanitize_stem("модуль test").as_deref(), Some("test"));
+        assert_eq!(sanitize_stem("..."), None);
+        assert_eq!(stem_from_url("https://e.com/a/My%20Module.py"),
+                   "My_Module");
         assert_eq!(parse_repo_list("# c\nFoo.py\nfoo\n../evil\nbar ; n\n"),
                    vec!["Foo", "bar"]);
         assert!(has_scop_flag("# scop: no_unlm x\n", "no_unlm"));

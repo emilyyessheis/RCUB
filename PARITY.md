@@ -667,3 +667,54 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   `update` marker + saved checklist), never the generic
   fully-loaded text. Plain `.restart` unchanged.
 - Version 2.4.13. Tests: 157/157. Device test pending.
+
+## Round 2026-12-31: compats completeness + Open inline form (2.4.26)
+- All compats audited statically against upstream clones and fixed
+  toward completeness: shared sidecar (SecurityManager rules +
+  client.dispatcher.security, allmodules register/unregister/
+  dispatch/aliases/reload_translations/send_config_one/
+  send_ready_one, database asset channel + legacy owner fallback,
+  real censor/relocate_entities/find_caller/platform/git utils,
+  async signatures, framework-aware relative version/main identity,
+  per-compat load isolation so one broken compat no longer kills
+  the sidecar, inline.bot facade + answer_guest kwargs forwarding).
+- Ataraxia/Elys: full package trees, loader.Database/
+  get_module_hash/Placeholder, screen helpers, "Rise"/(0,1,1)
+  identity, scoped sudo/support no-op semantics, real emojis
+  registry, ElysException, pointers middleware, inline mixins,
+  known-tree silent stubs replaced by real facades or honest
+  ImportError.
+- Dragon: utils.* completed, admin client methods, ChatType
+  str-Enum, errors/types/submodule tree, pyrogram.raw bridge via
+  Rust raw arms (incl. new GetAuthorizations/ResetAuthorization/
+  ReportSpam/DeleteParticipantHistory/ReadMentions/ReadReactions/
+  EditChatDefaultBannedRights), ContinuePropagation, async
+  filters.create; all 24 upstream core modules import and register
+  in the harness (was ~9/23).
+- Hotaru: enforcement closed (no ctx.client/kernel, capability
+  checks everywhere, shell env/cwd confined, unknown capabilities
+  rejected, wider AST check, honest consent), SDK dispatcher
+  semantics (checks/cooldown/concurrency/hooks/groups/subcommands/
+  service/subscribe/screen-inline-callback routing, typed args),
+  whole-package preservation (assets/locales/migrations/wheels,
+  ctx.asset), cap() inline/modules/forum, lifecycle unload hooks,
+  upstream .hbk/.hkernel detected and rejected honestly instead of
+  silently mapped. Still impossible in this architecture: real
+  namespace/seccomp sandbox, raw MTProto cap, upstream .hbk
+  restore, microkernel graph execution, Ed25519 verification.
+- Stable/internal: mcub kernel_proxy/EventProxy, hikka/heroku
+  log/_internal/LocalStorage/inline mixins (relative-import probes
+  22 fail -> 0), tetko honest dispatcher, pixelazer full tree,
+  telethon stub gaps closed (11 fail -> 0). False "100%" claims
+  removed from tetko/pixelazer READMEs.
+- Open inline form like the original MCUB: while a form's inline
+  query/click is in flight, a localized placeholder
+  (langpack kernel.open_inline_form, original custom emoji) sits
+  in the chat, is deleted when the form lands, and is edited into
+  kernel.open_inline_form_error on outright failure.
+  RCUB_OPEN_INLINE_FORM=0 disables it.
+- Version 2.4.26.
+- .im reply fix: module files whose names contain -, spaces, dots,
+  parentheses, Cyrillic etc. install under a sanitized stem
+  (loader::sanitize_stem) instead of "Reply to a .py file";
+  dlm/url installs and canonical module names sanitize the same way.
