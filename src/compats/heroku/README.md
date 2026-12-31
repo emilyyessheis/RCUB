@@ -25,3 +25,24 @@ stub inventions. `version.NO_GIT/check_branch`,
 Known limits: same as hikka; `find_failed_tag` and the
 dispatcher internals are not implemented (not module-facing
 in upstream core modules).
+
+Completion pass (2.4.27): probe vs heroku clone — public defs
+398/398, upstream core imports 68/68, 0 missing/honest.
+Heroku-only names live on shallow clones of
+`heroku._internal/main/log/tl_cache` so they do not leak into
+hikka.*; the shared loader/utils/security/validators/types/
+inline tree keeps identity with hikka.*. Implemented:
+`_internal` client-id context (get/set/resolve/override/scope/
+tag_client_id), normalize_rich_html, auth_for_url,
+RedactingFormatter, PrivateRotatingFileHandler,
+install_task_tracking, get_branch_name (git worktree ops
+honest), `_event_filters.find_failed_tag`, `inline.tl`
+TelethonBot/make_button/web_document (was honest),
+`loader.native_import/patched_import` (hikkatl/hikka ->
+herokutl/heroku rewriting), `main.SESSION_LOST_ERRORS/
+generate_random_system_version/raise_auth/run_config`,
+`log.check_branch/rotating_handler`, `tl_cache.hashable/
+HerokuMessagePacker`, utils submodule specifics
+(args prefixes, entity TAG_RE/TELEGRAM_HTML_TAGS, other
+ALLOWED_IDS_*/_copy_tl, placeholders LazyPlaceholderData,
+messages/grep/rich helpers), validators module-level names.

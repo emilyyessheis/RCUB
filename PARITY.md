@@ -734,3 +734,18 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   Checking -> Update found -> Restarting -> Update to vX.Y.Z
   successful with release link.
 - Version 2.4.27.
+
+## Round 2026-12-31: full optimization + ataraxia/mcub/hikka/heroku completion (2.4.28)
+
+- Parallel lifecycle (semaphore 8, 15s timeout, ContextVar state),
+  python3 -S sidecar, lazy heavy imports, deferred inline
+  provisioning, refresh_meta fingerprint no-op, restart 3s->1.2s.
+- Ataraxia: 442/875 -> 874/875 public names; utils.output,
+  Pages, file_id codec, token_obtainment, security masks.
+- MCUB core imports 103/335 -> 287/335 (0 missing, 48 honest),
+  defs 139/139; Hikka defs 258/278 -> 278/278; Heroku imports
+  62/68 -> 68/68, defs 331/398 -> 398/398.
+- Sidecar integration: ataraxia known-tree, validators on all
+  tops, MCUB inline callback dispatch + wait_inline_id resolver,
+  heroku clone identity normalization.
+- Update success 🎉, .compats emoji refreshed. Version 2.4.28.

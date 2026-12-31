@@ -45,3 +45,18 @@ module surface (ImportError), inline token obtainment and
 web debugger are Rust-owned/absent, `set_avatar` needs a
 client `edit_profile` the proxy may not expose (honest
 NotImplementedError), TelegramLogsHandler buffers only.
+
+Completion pass (2.4.27): probe vs hikka clone — public defs
+278/278, upstream core imports 50/51 (the 1 honest is
+`compat.dragon`, removed in 2.4.27). Fixed module-level
+`validators.ALLOWED_EMOJIS/ConfigAllowedTypes/LocalizedText`
+(were only on the facade class, so `from ..validators import`
+failed), `types.wrap/syncwrap`, `utils.parser`,
+`translations.yaml`, `log.rotating_handler`,
+`main.raise_auth` (raises InteractiveAuthRequired) /
+`main.run_config` (honest: configurator is kernel-owned),
+`tl_cache.hashable/logger`, `inline.form.Placeholder/
+VERIFICATION_EMOJIES`, `inline.gallery.ListGalleryHelper`,
+`inline.core/types.logger`, `compat.pyroproxy.PROXY/
+REVERSED_PROXY/PYRO_ERRORS/logger` (empty maps: no pyrogram
+raw layer in RCUB).

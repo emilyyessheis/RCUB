@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.27-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.28-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,26 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.28
+
+- **Full optimization patch**: module lifecycle (`on_load` etc.)
+  runs in parallel with a per-module timeout
+  (`RCUB_LIFECYCLE_PARALLEL`/`RCUB_LIFECYCLE_TIMEOUT`), sidecar
+  spawns with `python3 -S` (`RCUB_PYTHON_S=0` disables), lazy
+  heavy sidecar imports, inline-bot provisioning deferred past
+  boot, no-op `refresh_meta`, restart delay 3s -> 1.2s, `[boot]`
+  line now includes `lifecycle=…ms`.
+- **Ataraxia compat completed**: 874/875 public upstream names,
+  `utils.output`, `inline.list.Pages`, Bot API file_id codec,
+  token obtainment constants/checks, security masks, loader
+  native/patched imports; honest errors where RCUB cannot.
+- **MCUB/Hikka/Heroku compats completed**: MCUB core imports
+  287/335 with 0 missing (48 honest kernel-internal), public
+  defs 139/139; Hikka defs 278/278; Heroku imports 68/68,
+  defs 398/398. MCUB inline callback registry and
+  `wait_inline_id` are wired into the sidecar dispatcher.
+- Update success emoji is now 🎉, `.compats` emoji refreshed.
 
 ## What's new in 2.4.27
 

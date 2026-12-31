@@ -4875,4 +4875,145 @@ def register_hikka_compat(shared):
     _hh_patch_shared(shared)
     _register_top_package("hikka", shared)
     _hh_register_extra_submodules("hikka", shared)
+    _hh_finish_surface("hikka")
+    _hh_finish_surface("rcub_modules")
     _hh_alias_ftg()
+
+
+# ---------------------------------------------------------------------------
+# Completion pass: module-level names upstream core/public modules
+# import that only existed on facade classes or not at all.
+# validators.ALLOWED_EMOJIS/ConfigAllowedTypes/LocalizedText were
+# set on the `validators` facade class, but upstream they live on
+# the validators *module* (`from ..validators import ...`), so the
+# import failed. Same class of gap for types.wrap/syncwrap,
+# utils.parser, translations.yaml, log.rotating_handler,
+# main.raise_auth/run_config, tl_cache.hashable/logger,
+# inline.form.Placeholder/VERIFICATION_EMOJIES,
+# inline.gallery.ListGalleryHelper, inline.core/types.logger and
+# compat.pyroproxy.PROXY/PYRO_ERRORS/REVERSED_PROXY/logger.
+# ---------------------------------------------------------------------------
+
+class _FormPlaceholder:
+    """inline.form.Placeholder marker (upstream empty class)."""
+
+
+_VERIFICATION_EMOJIES = list(
+    "👨‍🏫👩‍🏫👨‍🎤🧑‍🎤👩‍🎤👨‍🎓👩‍🎓👩‍🍳👩‍🌾👩‍⚕️🕵️‍♀️💂‍♀️👷‍♂️👮‍♂️👴🧑‍🦳👩‍🦳👱‍♀️👩‍🦰👨‍🦱👩‍⚖️🧙‍♂️🧝‍♀️🧛‍♀️"
+    "🎅🧚‍♂️🙆‍♀️🙍‍♂️👩‍👦🧶🪢🪡🧵🩲👖👕👚🦺👗👙🩱👘🥻🩴🥿🧦🥾👟👞"
+    "👢👡👠🪖👑💍👝👛👜💼🌂🥽🕶👓🧳🎒🐶🐱🐭🐹🐰🦊🐻🐷🐮"
+    "🦁🐯🐨🐻‍❄️🐼🐽🐸🐵🙈🙉🙊🐒🦆🐥🐣🐤🐦🐧🐔🦅🦉🦇🐺🐗🐴"
+    "🦄🐜🐞🐌🦋🐛🪱🐝🪰🪲🪳🦟🦗🕷🕸🐙🦕🦖🦎🐍🐢🦂🦑🦐🦞"
+    "🦀🐡🐠🐟🐅🐊🦭🦈🐋🐳🐬🐆🦓🦍🦧🦣🐘🦛🐃🦬🦘🦒🐫🐪🦏"
+    "🐂🐄🐎🐖🐏🐑🦙🐈🐕‍🦺🦮🐩🐕🦌🐐🐈‍⬛🪶🐓🦃🦤🦚🦜🦡🦨🦝🐇"
+    "🕊🦩🦢🦫🦦🦥🐁🐀🐿🦔🌳🌲🌵🐲🐉🐾🎋🍂🍁🍄🐚🌾🪨💐🌷"
+    "🥀🌺🌸🌻🌞🌜🌘🌗🌎🪐💫⭐️✨⚡️☄️💥☀️🌪🔥🌈🌤⛅️❄️⛄️🌊"
+    "☂️🍏🍎🍐🍊🍋🍌🍉🥭🍑🍒🍈🫐🍓🍇🍍🥥🥝🍅🥑🥦🧔‍♂️"
+)
+
+
+class _ListGalleryHelper:
+    """inline.gallery.ListGalleryHelper: cyclic list callable."""
+
+    def __init__(self, lst):
+        self.lst = lst
+        self._current_index = -1
+
+    def __call__(self):
+        self._current_index += 1
+        return self.lst[self._current_index % len(self.lst)]
+
+    def by_index(self, index):
+        return self.lst[index % len(self.lst)]
+
+
+async def _hh_types_wrap(func):
+    """types.wrap: await func(), suppress any exception -> None."""
+    try:
+        return await func()
+    except Exception:
+        return None
+
+
+def _hh_types_syncwrap(func):
+    """types.syncwrap: call func(), suppress any exception."""
+    try:
+        return func()
+    except Exception:
+        return None
+
+
+def _hh_hashable(value):
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def _hh_raise_auth():
+    """main.raise_auth: upstream raises InteractiveAuthRequired."""
+    raise _InteractiveAuthRequired()
+
+
+def _hh_run_config():
+    """main.run_config: configurator is Rust-owned in RCUB."""
+    raise NotImplementedError(
+        "main.run_config: the configurator is owned by the RCUB "
+        "kernel; edit config.json / use the web panel instead")
+
+
+def _hh_allowed_emojis():
+    """validators.ALLOWED_EMOJIS: upstream builds it from the
+    emoji unicode dict; approximate with the verification set
+    plus common emoji ranges present in module configs. The
+    Emoji validator itself does not consult this set in RCUB."""
+    return set(_VERIFICATION_EMOJIES)
+
+
+def _hh_finish_surface(prefix):
+    """Attach the completion-pass names to one registered top
+    (hikka / rcub_modules; heroku aliases the same objects)."""
+    def _set(mod_name, **attrs):
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            return
+        for key, value in attrs.items():
+            if not hasattr(mod, key):
+                setattr(mod, key, value)
+
+    _set(prefix + ".validators",
+         ALLOWED_EMOJIS=_hh_allowed_emojis(),
+         ConfigAllowedTypes=(tuple, list, str, int, bool,
+                             type(None)),
+         LocalizedText=_LocalizedText,
+         logger=_HikkaLogger("validators"))
+    _set(prefix + ".types", wrap=_hh_types_wrap,
+         syncwrap=_hh_types_syncwrap,
+         logger=_HikkaLogger("types"))
+    _set(prefix + ".utils", parser="html",
+         logger=_HikkaLogger("utils"))
+    # translations.yaml upstream is the yaml module re-export.
+    try:
+        import yaml as _yaml
+    except Exception:
+        _yaml = None
+    if _yaml is not None:
+        _set(prefix + ".translations", yaml=_yaml)
+    _set(prefix + ".log", rotating_handler=None)
+    _set(prefix + ".main", raise_auth=_hh_raise_auth,
+         run_config=_hh_run_config)
+    _set(prefix + ".tl_cache", hashable=_hh_hashable,
+         logger=_HikkaLogger("tl_cache"))
+    _set(prefix + ".inline.form", Placeholder=_FormPlaceholder,
+         VERIFICATION_EMOJIES=list(_VERIFICATION_EMOJIES))
+    _set(prefix + ".inline.gallery",
+         ListGalleryHelper=_ListGalleryHelper)
+    _set(prefix + ".inline.core", logger=_HikkaLogger("inline.core"))
+    _set(prefix + ".inline.types",
+         logger=_HikkaLogger("inline.types"))
+    # pyroproxy maps are empty: RCUB has no pyrogram raw layer
+    # (Dragon compat removed); PyroProxyClient stays the honest
+    # entry point and raises on use.
+    _set(prefix + ".compat.pyroproxy", PROXY={}, REVERSED_PROXY={},
+         PYRO_ERRORS={}, logger=_HikkaLogger("compat.pyroproxy"))

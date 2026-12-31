@@ -195,6 +195,7 @@ pub struct PyModules {
     event_handler_count: Arc<RwLock<usize>>,
     event_types: Arc<RwLock<Vec<String>>>,
     handler: Arc<RwLock<Option<ActionHandler>>>,
+    meta_fp: Arc<RwLock<String>>,
 }
 
 struct Inner {
@@ -274,6 +275,7 @@ impl PyModules {
             event_handler_count: Arc::new(RwLock::new(0)),
             event_types: Arc::new(RwLock::new(Vec::new())),
             handler: Arc::new(RwLock::new(handler)),
+            meta_fp: Arc::new(RwLock::new(String::new())),
         };
         this.load_all().await?;
         Ok(this)
@@ -787,16 +789,31 @@ impl PyModules {
 
     /// Refresh commands/module meta without reloading modules
     /// (Hotaru install/enable/remove syncs the sidecar registry).
-    pub async fn refresh_meta(&self) {
+    /// Returns true when meta actually changed (callers then
+    /// re-sync man state); unchanged registry is a fingerprint
+    /// round-trip only, no payload rebuild/clone.
+    pub async fn refresh_meta(&self) -> bool {
+        let fp = self.meta_fp.read()
+            .map(|v| v.clone()).unwrap_or_default();
         if let Ok(v) = self.request(
-            &json!({"type": "meta"}), PING_TIMEOUT).await {
+            &json!({"type": "meta", "fp": fp}), PING_TIMEOUT).await {
+            if v.get("unchanged").and_then(Value::as_bool) == Some(true) {
+                return false;
+            }
             if v.get("type").and_then(Value::as_str) == Some("ready") {
                 self.apply_ready(&v);
+                return true;
             }
         }
+        false
     }
 
     fn apply_ready(&self, v: &Value) {
+        if let Some(fp) = v.get("meta_fp").and_then(Value::as_str) {
+            if let Ok(mut f) = self.meta_fp.write() {
+                *f = fp.to_string();
+            }
+        }
         if let Ok(mut c) = self.commands.write() {
             *c = str_array(v, "commands");
         }
@@ -1089,6 +1106,20 @@ async fn spawn_sidecar(
     // bytecode across restarts (441 KB source parse on a phone was
     // a visible slice of Modules time). Cache invalidates itself on
     // mtime/size/python-version change.
+    // -S skips site.py initialization (a visible slice of
+    // interpreter startup on Termux); the sidecar re-adds the
+    // interpreter/venv/user site-packages to sys.path itself in
+    // _refresh_sys_path, so module deps stay importable.
+    // RCUB_PYTHON_S=0 restores the stock startup.
+    let python_s = env.iter()
+        .find(|(k, _)| k == "RCUB_PYTHON_S")
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("RCUB_PYTHON_S").ok())
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    if python_s {
+        command.arg("-S");
+    }
     command
         .arg("-u")
         .arg("-c")
@@ -1557,31 +1588,69 @@ _BOOT_T0 = _boot_time.perf_counter()
 # module_config, register) and hikka_compat surface (fake hikka/heroku
 # packages) so user modules from modules_loaded run under RCUB.
 # Protocol: JSON-lines on stdin/stdout. Module prints become log lines.
-import ast
 import asyncio
-import base64
 import contextlib
 import contextvars
 import datetime
-import html as _html
 import importlib
 import importlib.util
-import inspect
 import io
 import json
-import logging
 import os
-import pathlib
 import random
 import re
 import sys
-import tempfile
 import time
-import traceback
 import types
-import unicodedata
-import uuid
-from urllib.parse import urlparse
+
+
+class _LazyModule:
+    """Import-on-first-attribute proxy for heavy stdlib modules
+    (inspect/logging/ast/...): sidecar definition time no longer
+    pays ~70ms of imports most boots only need later, if at all.
+    Attribute access imports the real module and replaces the
+    global, so steady-state cost is zero."""
+    __slots__ = ("_name", "_mod")
+
+    def __init__(self, name):
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_mod", None)
+
+    def _load(self):
+        mod = self._mod
+        if mod is None:
+            mod = importlib.import_module(self._name)
+            object.__setattr__(self, "_mod", mod)
+            globals()[self._name.split(".")[0]] = mod
+            if self._name == "html":
+                globals()["_html"] = mod
+        return mod
+
+    def __getattr__(self, item):
+        return getattr(self._load(), item)
+
+    def __repr__(self):
+        return repr(self._mod) if self._mod else \
+            "<lazy module %r>" % self._name
+
+
+ast = _LazyModule("ast")
+base64 = _LazyModule("base64")
+_html = _LazyModule("html")
+inspect = _LazyModule("inspect")
+logging = _LazyModule("logging")
+pathlib = _LazyModule("pathlib")
+tempfile = _LazyModule("tempfile")
+traceback = _LazyModule("traceback")
+unicodedata = _LazyModule("unicodedata")
+uuid = _LazyModule("uuid")
+
+
+def urlparse(*args, **kwargs):
+    # urllib.parse is ~14ms; only URL handling needs it.
+    from urllib.parse import urlparse as _real_urlparse
+    globals()["urlparse"] = _real_urlparse
+    return _real_urlparse(*args, **kwargs)
 
 _PROTO = sys.stdout
 _MODULES_DIR = sys.argv[1] if len(sys.argv) > 1 else "modules_loaded"
@@ -1592,7 +1661,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.27"
+_VERSION = "2.4.28"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -1655,8 +1724,21 @@ def _refresh_sys_path():
     try:
         import site
         candidates.append(site.getusersitepackages())
+        # Under `python3 -S` site never ran, so the interpreter's
+        # own site-packages (venv/system dist-packages where pip
+        # put module deps) are missing from sys.path: add them
+        # explicitly or every third-party import breaks.
+        candidates.extend(site.getsitepackages())
     except Exception:
         pass
+    try:
+        import sysconfig
+        _paths = sysconfig.get_paths()
+        candidates.append(_paths.get("purelib"))
+        candidates.append(_paths.get("platlib"))
+    except Exception:
+        pass
+    candidates = [c for c in candidates if c]
     for root in roots:
         candidates.append(os.path.join(root, "lib", ver,
                                        "site-packages"))
@@ -5621,7 +5703,38 @@ class Strings(dict):
 # joined html/text plus the ordered actions list.
 # --------------------------------------------------------------------------
 
+_CURRENT_MODULE = contextvars.ContextVar(
+    "rcub_current_module", default=None)
+_PENDING_REGS = contextvars.ContextVar(
+    "rcub_pending_registrations", default=None)
+
+
 class _State:
+    # current_module / pending_registrations are per-task
+    # (ContextVar): lifecycle of different modules runs in
+    # parallel tasks, and a decorator firing inside one module's
+    # on_load must register against THAT module, not whichever
+    # module a shared attribute last pointed at.
+    @property
+    def current_module(self):
+        return _CURRENT_MODULE.get()
+
+    @current_module.setter
+    def current_module(self, value):
+        _CURRENT_MODULE.set(value)
+
+    @property
+    def pending_registrations(self):
+        pending = _PENDING_REGS.get()
+        if pending is None:
+            pending = []
+            _PENDING_REGS.set(pending)
+        return pending
+
+    @pending_registrations.setter
+    def pending_registrations(self, value):
+        _PENDING_REGS.set(value)
+
     def __init__(self):
         self.instances = []
         self.commands = {}
@@ -5647,12 +5760,10 @@ class _State:
         self.pending_actions = []
         self.pending_outputs = []
         self.config_schemas = {}
-        self.pending_registrations = []
         self.disabled_watchers = set()
         self.registered_methods = {}
         self.functional_loops = []
         self.uninstall_funcs = []
-        self.current_module = None
         self.registration_conflicts = []
         self.registering_compat = False
         self.form_unload = {}
@@ -8167,7 +8278,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.27"})
+        url, headers={"User-Agent": "RCUB/2.4.28"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -18010,7 +18121,8 @@ class _StubFinder:
         "inline.types inline.manager utils.args utils.ataraxia "
         "utils.entity utils.git utils.messages utils.network "
         "utils.other utils.output utils.placeholders "
-        "utils.platform".split())
+        "utils.platform inline.token_obtainment _internal _cache "
+        "_reference_finder".split())
 
     # Known elys tree (ZavozDevs/Elys elys/ + inline/ + utils/);
     # anything else under elys./rcub_modules. is an honest
@@ -20163,6 +20275,124 @@ def _compat_fixups(shared):
     _InlineProxy.bot = _SHARED_INLINE_BOT
     _InlineProxy._bot = _SHARED_INLINE_BOT
     _InlineProxy.answer_guest = _SHARED_ANSWER_GUEST
+    # Validators module-level names on every top: hikka compat
+    # sets them only on hikka/heroku; elys/ataraxia/pixelazer/
+    # rcub_modules validators modules were missing them (late
+    # compats overwrite the shared validators module). Same
+    # objects everywhere, values from hikka compat.
+    _allowed = None
+    _hh_allowed = globals().get("_hh_allowed_emojis")
+    if callable(_hh_allowed):
+        try:
+            _allowed = _hh_allowed()
+        except Exception:
+            _allowed = None
+    if not _allowed:
+        for _top in ("hikka", "heroku"):
+            _vm = sys.modules.get(_top + ".validators")
+            _cand = getattr(_vm, "ALLOWED_EMOJIS", None)
+            if _cand:
+                _allowed = _cand
+                break
+    _localized = globals().get("_LocalizedText")
+    if _localized is None:
+        _vm = sys.modules.get("hikka.validators")
+        _localized = getattr(_vm, "LocalizedText", None)
+    for _top in ("hikka", "heroku", "elys", "ataraxia",
+                 "pixelazer", "rcub_modules"):
+        _vm = sys.modules.get(_top + ".validators")
+        if _vm is None:
+            continue
+        if _allowed is not None:
+            _vm.ALLOWED_EMOJIS = _allowed
+        _vm.ConfigAllowedTypes = (tuple, list, str, int, bool,
+                                  type(None))
+        if _localized is not None:
+            _vm.LocalizedText = _localized
+    # Heroku clones: heroku compat shallow-clones main/log/
+    # tl_cache/_internal so heroku-only names do not pollute
+    # hikka.*, but later compats re-alias sys.modules["heroku.*"]
+    # back to the hikka objects. Re-clone here (idempotent) so
+    # heroku.main is not hikka.main while heroku.loader stays
+    # hikka.loader (shared implementation identity).
+    for _child in ("main", "log", "tl_cache", "_internal",
+                   "translations"):
+        _name = "heroku." + _child
+        _mod = sys.modules.get(_name)
+        if _mod is None:
+            continue
+        if getattr(_mod, "_rcub_heroku_clone", False):
+            # Heroku compat clone inherits __name__="hikka.*" from
+            # the copied dict; normalize so reprs/relative-import
+            # identity read as heroku.*.
+            if getattr(_mod, "__name__", None) != _name:
+                _mod.__name__ = _name
+            _spec = getattr(_mod, "__spec__", None)
+            if _spec is not None and _spec.name != _name:
+                # repr() reads __spec__.name; copy the spec so
+                # hikka.* keeps its own.
+                import copy as _copy_mod
+                _spec = _copy_mod.copy(_spec)
+                _spec.name = _name
+                _mod.__spec__ = _spec
+            _parent = sys.modules.get("heroku")
+            if _parent is not None:
+                setattr(_parent, _child, _mod)
+            continue
+        if _mod is not sys.modules.get("hikka." + _child):
+            continue
+        _clone = types.ModuleType(_name)
+        _clone.__dict__.update(vars(_mod))
+        _clone.__name__ = _name
+        _spec = getattr(_clone, "__spec__", None)
+        if _spec is not None and _spec.name != _name:
+            import copy as _copy_mod
+            _spec = _copy_mod.copy(_spec)
+            _spec.name = _name
+            _clone.__spec__ = _spec
+        _clone._rcub_heroku_clone = True
+        sys.modules[_name] = _clone
+        _parent = sys.modules.get("heroku")
+        if _parent is not None:
+            setattr(_parent, _child, _clone)
+    _heroku_main = sys.modules.get("heroku.main")
+    if _heroku_main is not None:
+        _base = os.path.dirname(os.path.abspath(_DB_PATH))
+        _heroku_main.BASE_PATH = pathlib.Path(_base)
+        _heroku_main.BASE_DIR = _base
+        _heroku_main.CONFIG_PATH = pathlib.Path(_base) / "config.json"
+        if not isinstance(getattr(_heroku_main, "LATIN_MOCK", None),
+                          list):
+            _heroku_main.LATIN_MOCK = list(_LATIN_MOCK_WORDS)
+    _heroku_tr = sys.modules.get("heroku.translations")
+    if _heroku_tr is not None and getattr(
+            _heroku_tr, "_rcub_heroku_clone", False):
+        _heroku_tr.LANGUAGE_ALIASES = dict(LANGUAGE_ALIASES)
+        _heroku_tr.LANGUAGE_COMPAT_ALIASES = dict(
+            LANGUAGE_COMPAT_ALIASES)
+        _heroku_tr.MEME_LANGUAGES = dict(MEME_LANGUAGES)
+        _heroku_tr.normalize_language = _normalize_language
+        _heroku_tr.normalize_language_token = (
+            _normalize_language_token)
+        _heroku_tr.iter_language_codes = _iter_language_codes
+        _heroku_tr.get_language_pack_path = _get_language_pack_path
+        _heroku_tr.fmt = _translations_fmt
+    # Ataraxia utils.entity placeholders for TL types that the
+    # registry now provides canonically: swap field-less
+    # placeholder classes for the real telethon.tl.types classes
+    # so isinstance/identity hold across dialects.
+    _entity_mod = sys.modules.get("ataraxia.utils.entity")
+    if _entity_mod is not None:
+        for _tl_name in ("InputPeerNotifySettings",
+                         "MessageEntityBankCard",
+                         "MessageEntityUnknown"):
+            _cur = getattr(_entity_mod, _tl_name, None)
+            if _cur is None or not getattr(_cur, "_fields", None):
+                try:
+                    setattr(_entity_mod, _tl_name,
+                            _tl_type_class(_tl_name))
+                except Exception:
+                    pass
     _wrap_framework_identity("rcub_modules.version")
     _wrap_framework_identity("rcub_modules.main")
     # Relative imports (from .. import loader) land on
@@ -22314,6 +22544,36 @@ def _hotaru_lexicon_docs(manifest):
     return desc_ru, desc_en, cmds
 
 
+def _meta_fingerprint():
+    """Cheap registry fingerprint: refresh_meta after every
+    callback/hotaru action used to rebuild + serialize the full
+    meta payload (and Rust re-cloned it into man state) even
+    when nothing changed. Handler/instance ids catch reloads;
+    names/aliases catch registry edits."""
+    try:
+        parts = [
+            tuple(sorted(_STATE.commands)),
+            tuple(sorted(_STATE.bot_commands)),
+            tuple(sorted(_STATE.guest_commands)),
+            tuple(sorted(_STATE.aliases.items())),
+            tuple(sorted(_STATE.inline_handlers)),
+            tuple(e.get("name") for e in _STATE.regex_commands),
+            tuple((i.name, id(i)) for i in _STATE.instances),
+            len(_STATE.watchers), len(_STATE.event_handlers),
+            tuple(sorted(getattr(
+                _STATE, "functional_styles", {}) or {})),
+        ]
+        hotaru = getattr(_STATE, "hotaru_compat", None)
+        if hotaru is not None:
+            parts.append(tuple(sorted(
+                (str(k), bool(v.get("enabled")))
+                for k, v in (getattr(hotaru, "_modules", {})
+                             or {}).items())))
+        return str(hash(tuple(parts)))
+    except Exception:
+        return ""
+
+
 def _meta_payload(commands, event_types, errors):
     command_meta = []
     for entry in (list(_STATE.commands.values())
@@ -22432,7 +22692,8 @@ def _meta_payload(commands, event_types, errors):
             "description": _d_ru or _d_en,
             "banner": str(_manifest.get("banner") or ""),
             "framework": "hotaru"})
-    return {"type": "ready", "commands": commands,
+    return {"type": "ready", "meta_fp": _meta_fingerprint(),
+            "commands": commands,
             "command_meta": command_meta,
             "module_meta": module_meta,
             "modules": [i.name for i in _STATE.instances
@@ -22454,11 +22715,15 @@ async def _load_all():
     for task in _STATE.loop_tasks:
         task.cancel()
     _STATE.loop_tasks = []
-    for instance in _STATE.instances:
+    async def _unload_quiet(instance):
         try:
-            await _maybe_await(instance.on_unload())
+            await asyncio.wait_for(
+                _maybe_await(instance.on_unload()), 5)
         except Exception:
             pass
+    if _STATE.instances:
+        await asyncio.gather(*(
+            _unload_quiet(i) for i in list(_STATE.instances)))
     _STATE.instances = []
     _STATE.suspended = []
     _STATE.commands = {}
@@ -22825,9 +23090,31 @@ async def _load_all():
     if _BOOT_TIMING:
         _log("[boot] module exec+register %.0f ms"
              % ((time.perf_counter() - _exec_t0) * 1000))
-    _life_t0 = time.perf_counter() if _BOOT_TIMING else 0
-    for stem, filename, instances, lifecycle, module in \
-            _deferred_lifecycle:
+    _life_t0 = time.perf_counter()
+    # Lifecycle in parallel: exec+register of every module is
+    # already done (two-phase), so on_load/client_ready of
+    # different modules only wait on each other through shared
+    # registries. current_module/pending_registrations are
+    # ContextVars, errors/_DB appends are sync sections between
+    # awaits. One module doing a network call in on_load no
+    # longer serializes every module behind it; a hung module
+    # hits the timeout instead of hanging boot.
+    # RCUB_LIFECYCLE_PARALLEL=1 forces the old sequential order,
+    # RCUB_LIFECYCLE_TIMEOUT=0 disables the timeout.
+    try:
+        _life_timeout = float(
+            os.environ.get("RCUB_LIFECYCLE_TIMEOUT") or 15)
+    except ValueError:
+        _life_timeout = 15.0
+    try:
+        _life_parallel = max(1, int(
+            os.environ.get("RCUB_LIFECYCLE_PARALLEL") or 8))
+    except ValueError:
+        _life_parallel = 8
+    _life_sem = asyncio.Semaphore(_life_parallel)
+
+    async def _lifecycle_one(stem, filename, instances,
+                             lifecycle, module):
         _STATE.current_module = stem
         _STATE.pending_registrations = []
         try:
@@ -22873,13 +23160,44 @@ async def _load_all():
                     _DB.mark_installed(stem)
             if _STATE.pending_registrations:
                 _apply_pending(stem)
+        except asyncio.CancelledError:
+            # Lifecycle timeout (or shutdown): let wait_for see
+            # it instead of recording a bogus module error.
+            raise
         except BaseException as e:
             errors.append("%s: %s: %s" % (filename, type(e).__name__, e))
             _log("lifecycle %s failed:\n%s"
                  % (filename, traceback.format_exc()))
+    async def _lifecycle_guarded(entry):
+        stem, filename = entry[0], entry[1]
+        try:
+            # Semaphore outside the timeout: queueing behind
+            # other modules is not this module hanging.
+            async with _life_sem:
+                if _life_timeout > 0:
+                    await asyncio.wait_for(
+                        _lifecycle_one(*entry), _life_timeout)
+                else:
+                    await _lifecycle_one(*entry)
+        except asyncio.TimeoutError:
+            errors.append(
+                "%s: lifecycle timed out after %.0fs"
+                % (filename, _life_timeout))
+            _log("lifecycle %s timed out after %.0fs, cancelled"
+                 % (filename, _life_timeout))
+        except BaseException as e:
+            errors.append("%s: %s: %s"
+                          % (filename, type(e).__name__, e))
+            _log("lifecycle %s failed:\n%s"
+                 % (filename, traceback.format_exc()))
+
+    if _deferred_lifecycle:
+        await asyncio.gather(*(
+            _lifecycle_guarded(entry)
+            for entry in _deferred_lifecycle))
+    _lifecycle_ms = (time.perf_counter() - _life_t0) * 1000
     if _BOOT_TIMING:
-        _log("[boot] lifecycle %.0f ms"
-             % ((time.perf_counter() - _life_t0) * 1000))
+        _log("[boot] lifecycle %.0f ms" % _lifecycle_ms)
     _STATE.current_module = None
     _hotaru_t0 = time.perf_counter() if _BOOT_TIMING else 0
     if _hotaru_registry_nonempty():
@@ -22914,11 +23232,11 @@ async def _load_all():
             - (_BOOT_COMPAT_MS - _compat_ms_before))
         _sidecar_ms = _BOOT_SIDECAR_MS or 0.0
         _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
-             "modules=%.0fms total=%.0fms"
+             "modules=%.0fms lifecycle=%.0fms total=%.0fms"
              % (_sidecar_ms,
                 ",".join(n for n in _COMPAT_ORDER
                          if n in _LOADED_COMPATS) or "none",
-                _BOOT_COMPAT_MS, _modules_ms,
+                _BOOT_COMPAT_MS, _modules_ms, _lifecycle_ms,
                 _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms))
     return _meta_payload(commands, event_types, errors)
 
@@ -23685,6 +24003,32 @@ async def _fire_bot_update(update_type, event, collector):
                       entry["module"], report_error=False)
 
 
+def _resolve_mcub_inline_id(form_id, inline_id):
+    """MCUB wait_inline_id: hand a freshly learned
+    inline_message_id to the mcub compat waiter registry (lives
+    in sidecar globals after mcub compat loads). Exact form_id
+    match wins; a single pending waiter is resolved as fallback
+    (chosen/callback transports do not always carry the form_id
+    the module waited on)."""
+    if not inline_id:
+        return
+    _fn = globals().get("_mcub_resolve_inline_id_waiter")
+    if not callable(_fn):
+        return
+    _waiters = globals().get("_MCUB_INLINE_ID_WAITERS") or {}
+    if form_id and form_id in _waiters:
+        _keys = [form_id]
+    elif len(_waiters) == 1:
+        _keys = list(_waiters)
+    else:
+        _keys = []
+    for _key in _keys:
+        try:
+            _fn(None, _key, inline_id)
+        except Exception:
+            pass
+
+
 async def _handle_chosen(req):
     """Chosen inline result for Button.input/inline_temp: Rust sends
     {type:"chosen", temp_id|query, typed_text, sender_id, chat_id,
@@ -23697,6 +24041,9 @@ async def _handle_chosen(req):
     if typed is None:
         typed = parts[1] if len(parts) > 1 else ""
     temp = _STATE.inline_temps.get(temp_id)
+    _resolve_mcub_inline_id(
+        (temp or {}).get("form_id") or temp_id,
+        req.get("inline_message_id"))
     collector = Collector()
     if temp is None or temp.get("handler") is None:
         event = BotInlineCall(
@@ -23807,6 +24154,42 @@ async def _handle_callback(req):
                           inline_message_id=req.get(
                               "inline_message_id"))
         return collector.result()
+    _resolve_mcub_inline_id(
+        (entry or {}).get("form_id"), req.get("inline_message_id"))
+    # MCUB CodeInline callbacks: registry lives in mcub compat
+    # state (sidecar globals); button callback_data is the token.
+    _mcub_registry = globals().get("_MCUB_INLINE_CALLBACKS") or {}
+    _mcub_entry = _mcub_registry.get(token)
+    if _mcub_entry is not None:
+        if _mcub_entry.get("expires_at") \
+                and _mcub_entry["expires_at"] < time.time():
+            _mcub_registry.pop(token, None)
+            return toast("⏳ Форма устарела, отправьте команду ещё раз")
+        _handler = _mcub_entry.get("handler")
+        if _handler is not None:
+            event.data = token
+            _m_args = tuple(_mcub_entry.get("args") or ())
+            _m_kwargs = dict(_mcub_entry.get("kwargs") or {})
+
+            async def _mcub_call(ev):
+                if _m_args or _m_kwargs:
+                    result = _handler(ev, *_m_args, **_m_kwargs)
+                else:
+                    result = _call_with_arity(_handler, ev, token)
+                return await _maybe_await(result)
+
+            _before = len(collector.outputs)
+            await _invoke(
+                _mcub_call, event, collector,
+                getattr(_handler, "__module__", None) or "mcub",
+                report_error="alert")
+            await _fire_bot_update("callback_query", event, collector)
+            if len(collector.outputs) == _before \
+                    and not event._answered:
+                collector.add("callback_answer", "", chat_id,
+                              inline_message_id=req.get(
+                                  "inline_message_id"))
+            return collector.result()
     if entry is not None:
         # Long-data wrapper token with no handler: data is the payload.
         event.data = data
@@ -23898,6 +24281,11 @@ async def _main():
             elif req_type == "chosen":
                 _send(await _handle_chosen(req))
             elif req_type == "meta":
+                _fp = _meta_fingerprint()
+                if _fp and req.get("fp") == _fp:
+                    _send({"type": "ready", "unchanged": True,
+                           "meta_fp": _fp})
+                    continue
                 _commands = sorted(set(_STATE.commands)
                                    | set(_STATE.aliases)
                                    | {e["name"] for e in
@@ -25467,6 +25855,69 @@ class Plain(ModuleBase):
             .map(|o| format!("{} {}", o.text, o.html)).collect();
         assert!(text.contains("dragon-removed: True"), "eval: {text}");
         assert!(text.contains("hikka-loader True"), "eval: {text}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_parallel_and_timeout() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("lifecycle-parallel");
+        let modules = base.join("modules_loaded");
+        for n in 0..4 {
+            std::fs::write(
+                modules.join(format!("slow{n}.py")),
+                format!(r#"
+import asyncio
+from core.lib.loader.module_base import ModuleBase, command
+class Slow{n}(ModuleBase):
+    name = "Slow{n}"
+    async def on_load(self):
+        await asyncio.sleep(0.5)
+    @command("slow{n}cmd")
+    async def cmd(self, event):
+        await event.edit("slow{n} ok")
+"#),
+            ).unwrap();
+        }
+        std::fs::write(
+            modules.join("hung.py"),
+            r#"
+import asyncio
+from core.lib.loader.module_base import ModuleBase, command
+class Hung(ModuleBase):
+    name = "Hung"
+    async def on_load(self):
+        await asyncio.sleep(30)
+    @command("hungcmd")
+    async def cmd(self, event):
+        await event.edit("hung ok")
+"#,
+        ).unwrap();
+        let started = std::time::Instant::now();
+        let py = PyModules::start_with_env(
+            base.to_str().unwrap(), None,
+            vec![("RCUB_LIFECYCLE_TIMEOUT".into(), "1".into())],
+        ).await.unwrap();
+        let elapsed = started.elapsed();
+        // Sequential would be 4*0.5 + 30s hung; parallel+timeout
+        // is ~1s of lifecycle plus sidecar/compat startup.
+        assert!(elapsed < std::time::Duration::from_secs(8),
+                "boot took {elapsed:?}");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("hung") && e.contains("timed out")),
+                "errors: {:?}", py.load_errors());
+        for n in 0..4 {
+            assert!(py.commands().contains(
+                        &format!("slow{n}cmd")),
+                    "commands: {:?}", py.commands());
+        }
+        // Meta fingerprint: unchanged registry refresh is a no-op.
+        assert!(!py.refresh_meta().await,
+                "unchanged meta must report no change");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -27300,7 +27751,7 @@ class ProbeP0(ModuleBase):
         # honest imports (P0-1)
         def honest():
             from core_inline.api.inline import make_cb_button
-            return make_cb_button
+            return make_cb_button.__name__
         check("honest_inline", honest)
         def honest2():
             from core.lib.loader.dispatcher import Dispatcher
@@ -27382,7 +27833,7 @@ class ProbeP0(ModuleBase):
             "cfg_lang=en", "cfg_bot=rcubtestbot", "cfg_secret=None",
             "cfg_secret_item=insecure", "bot_user=rcubtestbot",
             "bot_avail=True", "cfg_write=p0_value", "save=True",
-            "honest_inline=err:ImportError",
+            "honest_inline=_mcub_make_cb_button",
             "honest_dispatcher=err:ImportError",
             "rich_buttons=True", "ttl=7", "inline_handlers=2:1:9",
             "normalize_id=2:4242:9",
