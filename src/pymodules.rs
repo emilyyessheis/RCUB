@@ -1102,6 +1102,12 @@ async fn spawn_sidecar(
     for (key, value) in env {
         command.env(key, value);
     }
+    // Boot summary: sidecar phase includes process spawn.
+    let spawn_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    command.env("RCUB_SPAWN_UNIX_MS", spawn_ms.to_string());
     if std::env::var_os("RCUB_LANGPACKS_DIR").is_none() {
         if let Some(dir) = find_langpacks_dir(script, modules_dir) {
             command.env("RCUB_LANGPACKS_DIR", dir);
@@ -1527,7 +1533,6 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("ataraxia/compat.py", include_str!("compats/ataraxia/compat.py")),
     ("hotaru/compat.py", include_str!("compats/hotaru/compat.py")),
     ("hotaru/loader.py", include_str!("compats/hotaru/loader.py")),
-    ("dragon/compat.py", include_str!("compats/dragon/compat.py")),
     ("tetko/compat.py", include_str!("compats/tetko/compat.py")),
 ];
 
@@ -1545,7 +1550,9 @@ pub fn compat_names() -> Vec<&'static str> {
     names
 }
 
-pub(crate) const SIDECAR_PY: &str = r##"# RCUB python sidecar shim (author: @buthot)
+pub(crate) const SIDECAR_PY: &str = r##"import time as _boot_time
+_BOOT_T0 = _boot_time.perf_counter()
+# RCUB python sidecar shim (author: @buthot)
 # Implements the MCUB loader API (core/lib/loader: base, decorators,
 # module_config, register) and hikka_compat surface (fake hikka/heroku
 # packages) so user modules from modules_loaded run under RCUB.
@@ -1585,7 +1592,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.26"
+_VERSION = "2.4.27"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8160,7 +8167,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.26"})
+        url, headers={"User-Agent": "RCUB/2.4.27"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -8209,6 +8216,10 @@ async def _import_lib_locked(url, name, _did_requirements,
     # _download_https SSRF-checks (incl. DNS) in its thread; doing
     # it here too would block the event loop on getaddrinfo.
     code = await asyncio.to_thread(_download_https, url)
+    # Library code does `from .. import loader` against
+    # heroku.libraries: the heroku/hikka dialects must exist
+    # even if no installed module uses them (lazy compats).
+    _ensure_compats(["heroku", "hikka"])
     for pkg_name in ("heroku", "heroku.libraries",
                      "hikka", "hikka.libraries"):
         pkg = sys.modules.get(pkg_name)
@@ -10897,7 +10908,7 @@ def _file_fields(file, kwargs):
                               "kind": file.media.kind if file.media
                               else None},
                 "file_name": name}
-    # Dragon _PyroMedia / Hotaru Attachment / Telethon event.file:
+    # Hotaru Attachment / Telethon event.file / media wrappers:
     # objects wrapping a media_ref or chat/message handle.
     _inner = getattr(file, "_media", None)
     if _inner is not None and not isinstance(file, (str, bytes)):
@@ -17684,10 +17695,14 @@ def _load_tl_registry():
     try:
         path = os.path.join(_compat_dir(), "telethon",
                             "tl_registry.py")
-        with open(path, encoding="utf-8") as f:
-            code = f.read()
         namespace = {}
-        exec(compile(code, path, "exec"), namespace)
+        try:
+            _loader = importlib.machinery.SourceFileLoader(
+                "rcub_tl_registry", path)
+            exec(_loader.get_code("rcub_tl_registry"), namespace)
+        except Exception:
+            with open(path, encoding="utf-8") as f:
+                exec(compile(f.read(), path, "exec"), namespace)
         for line in namespace["TL_REGISTRY"].splitlines():
             parts = line.split(" ")
             if len(parts) < 3:
@@ -19884,7 +19899,13 @@ def _load_compat(name, shared):
     # every boot (visible slice of Modules time on a phone).
     loader = importlib.machinery.SourceFileLoader(
         "rcub_compat_" + name, path)
-    exec(loader.get_code("rcub_compat_" + name), globals())
+    try:
+        code = loader.get_code("rcub_compat_" + name)
+    except Exception:
+        # Cache dir unwritable/corrupt: plain compile, same code.
+        with open(path, encoding="utf-8") as f:
+            code = compile(f.read(), path, "exec")
+    exec(code, globals())
     globals()["register_%s_compat" % name](shared)
 
 
@@ -19921,23 +19942,156 @@ _SHARED_ALLMODULES_METHODS = {
     if _name in _AllModules.__dict__}
 
 
-def _install_fake_packages():
-    shared = {"_attrs": _compat_attrs()}
-    shared["utils_mod"] = _make_module("rcub_utils", **_UTILS_ATTRS)
-    _COMPAT_LOAD_ERRORS.clear()
-    for name in ("telethon", "hikka", "heroku", "elys", "pixelazer",
-                 "mcub", "ataraxia", "hotaru", "dragon", "tetko"):
+# Lazy compats: exec'ing every compat (hikka alone is ~190 KB)
+# taxed every restart even when the installed modules only use
+# one framework. At sidecar start only telethon (the base every
+# dialect builds on) loads; the rest load on demand:
+#   * _load_all ensures the frameworks detected in modules_loaded
+#     (scan cache fills _FRAMEWORK_CACHE before any exec), and
+#   * _LazyCompatFinder ensures a compat on first import of its
+#     top-level package (eval, .im of a new framework, a module
+#     importing another dialect at runtime).
+# Dependency expansion keeps the original fixed load order for
+# whatever subset loads, so identity/aliasing semantics match the
+# old eager boot. RCUB_LAZY_COMPATS=0 restores eager loading.
+_COMPAT_ORDER = ("telethon", "hikka", "heroku", "elys", "pixelazer",
+                 "mcub", "ataraxia", "hotaru", "tetko")
+# mcub needs shared["hikka.loader"]; hotaru loader imports
+# core.lib.types (mcub); heroku/pixelazer alias hikka objects.
+_COMPAT_DEPS = {
+    "telethon": (),
+    "hikka": ("telethon", "mcub"),
+    "heroku": ("hikka",),
+    "elys": ("hikka", "mcub"),
+    "pixelazer": ("hikka", "mcub"),
+    "mcub": ("hikka",),
+    "ataraxia": ("hikka", "mcub"),
+    "hotaru": ("mcub",),
+    "tetko": ("mcub",),
+}
+# top-level import name -> compat that provides it
+_COMPAT_TOPS = {
+    "hikka": "hikka", "ftg": "hikka", "heroku": "heroku",
+    "elys": "elys", "ataraxia": "ataraxia",
+    "pixelazer": "pixelazer", "hotaru": "hotaru",
+    "hotaru_sdk": "hotaru", "tetko": "tetko",
+    "core": "mcub", "core_inline": "mcub", "mcub_utils": "mcub",
+    "rcub_modules": "mcub",
+}
+_LAZY_COMPATS = os.environ.get("RCUB_LAZY_COMPATS", "1") not in (
+    "0", "false", "off", "no")
+_LOADED_COMPATS = set()
+_LOADING_COMPATS = set()
+_COMPAT_SHARED = None
+_BOOT_COMPAT_MS = 0.0
+_BOOT_SIDECAR_MS = None
+_BOOT_SUMMARY_DONE = False
+
+
+def _compat_shared():
+    global _COMPAT_SHARED
+    if _COMPAT_SHARED is None:
+        _COMPAT_SHARED = {"_attrs": _compat_attrs()}
+        _COMPAT_SHARED["utils_mod"] = _make_module(
+            "rcub_utils", **_UTILS_ATTRS)
+        _COMPAT_SHARED["compat_errors"] = {}
+    return _COMPAT_SHARED
+
+
+def _ensure_compats(names):
+    """Load the named compats (+deps, original order) if missing.
+    Unknown names load everything: correctness over speed when
+    detection is unsure. Returns names loaded by this call."""
+    global _BOOT_COMPAT_MS
+    wanted = set()
+    stack = list(names or ())
+    while stack:
+        name = stack.pop()
+        if name not in _COMPAT_DEPS:
+            wanted.update(_COMPAT_ORDER)
+            break
+        if name in wanted:
+            continue
+        wanted.add(name)
+        stack.extend(_COMPAT_DEPS[name])
+    todo = [n for n in _COMPAT_ORDER
+            if n in wanted and n not in _LOADED_COMPATS
+            and n not in _LOADING_COMPATS]
+    if not todo:
+        return []
+    shared = _compat_shared()
+    _t0 = time.perf_counter()
+    for name in todo:
+        _LOADING_COMPATS.add(name)
         try:
             _load_compat(name, shared)
+            _LOADED_COMPATS.add(name)
+            _COMPAT_LOAD_ERRORS.pop(name, None)
         except Exception as e:
             # One broken compat must not kill the whole sidecar:
-            # log loudly, remember it, keep loading the rest in
-            # the same fixed order.
+            # log loudly, remember it, keep loading the rest.
             _COMPAT_LOAD_ERRORS[name] = "%s: %s" % (
                 type(e).__name__, e)
             _log("compat %s failed to load (continuing without it):"
                  "\n%s" % (name, traceback.format_exc()))
+        finally:
+            _LOADING_COMPATS.discard(name)
     shared["compat_errors"] = dict(_COMPAT_LOAD_ERRORS)
+    _compat_fixups(shared)
+    _BOOT_COMPAT_MS += (time.perf_counter() - _t0) * 1000
+    return todo
+
+
+def _ensure_framework(framework):
+    if framework in _COMPAT_DEPS:
+        return _ensure_compats([framework])
+    # Unknown/legacy framework tag: load all, as eager boot did.
+    return _ensure_compats(list(_COMPAT_ORDER))
+
+
+class _LazyCompatFinder:
+    """First import of a framework top (hikka/heroku/elys/core/...)
+    loads its compat, then answers with the real fake package.
+    Installed ahead of the stub finder so a not-yet-loaded dialect
+    is never masked by an invented stub submodule."""
+
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".", 1)[0]
+        compat = _COMPAT_TOPS.get(top)
+        if compat is None or compat in _LOADED_COMPATS \
+                or compat in _LOADING_COMPATS:
+            return None
+        if fullname.startswith("rcub_modules.loaded."):
+            return None
+        _ensure_compats([compat])
+        module = sys.modules.get(fullname)
+        if module is not None:
+            return getattr(module, "__spec__", None)
+        return None
+
+
+def _install_fake_packages():
+    global _BOOT_SIDECAR_MS
+    shared = _compat_shared()
+    if not any(isinstance(f, _LazyCompatFinder)
+               for f in sys.meta_path):
+        sys.meta_path.insert(0, _LazyCompatFinder())
+    if _LAZY_COMPATS:
+        _ensure_compats(["telethon"])
+    else:
+        _ensure_compats(list(_COMPAT_ORDER))
+    # Sidecar phase: process spawn (RCUB_SPAWN_UNIX_MS from Rust)
+    # + interpreter imports + telethon base, until load_all.
+    _spawn_ms = os.environ.get("RCUB_SPAWN_UNIX_MS")
+    try:
+        _BOOT_SIDECAR_MS = max(
+            0.0, time.time() * 1000 - float(_spawn_ms))
+    except Exception:
+        _BOOT_SIDECAR_MS = (time.perf_counter() - _BOOT_T0) * 1000
+    return shared["utils_mod"]
+
+
+def _compat_fixups(shared):
     # Compat patches (hikka) replace several _AllModules methods
     # with weaker versions (register_watchers that registers
     # nothing, dispatch without alias args, check_security on a
@@ -20030,7 +20184,6 @@ def _install_fake_packages():
             for _k, _v in list(vars(_fw_loader).items()):
                 if not hasattr(_rel_loader, _k):
                     setattr(_rel_loader, _k, _v)
-    return shared["utils_mod"]
 
 
 
@@ -20829,9 +20982,8 @@ async def _run_lifecycle(instance, stem, errors=None):
 # and retries. RCUB_NO_PIP=1 disables installs (offline/tests).
 #
 # Framework names are NEVER pip packages here: pixelazer / hikka /
-# heroku / elys / ataraxia / hotaru / dragon (+ their *tl forks,
-# mcub, core shims, and pyrogram -- the Dragon compat adapter, not
-# the real Pyrogram) are provided by the RCUB compat layer, so a
+# heroku / elys / ataraxia / hotaru (+ their *tl forks, mcub, core
+# shims) are provided by the RCUB compat layer, so a
 # module header like `# requires: pixelazer speedtest-cli` installs
 # only speedtest-cli. Installing the framework name from PyPI would
 # fetch an unrelated package (or fail and poison the negative
@@ -20848,6 +21000,9 @@ _FRAMEWORK_PACKAGES = frozenset({
     "hotaru", "hotaru-sdk", "mcub", "core", "core-inline", "tetko",
     "tetko-userbot",
     "mcub-utils", "rcub-modules",
+    # Dragon compat was removed, but dragon/pyrogram stay blocked:
+    # pip must not silently install the real Pyrogram for a module
+    # RCUB cannot run; it fails honestly on import instead.
     "dragon", "dragon-userbot", "pyrogram", "telethon",
     "pixelazer-tl", "heroku-tl", "hikka-tl", "elys-tl",
     "ataraxia-tl", "hotaru-sdk",
@@ -21491,6 +21646,28 @@ def _pip_install(packages, force=False, upgrade=False,
 
 
 _FRAMEWORK_CACHE = {}
+_META_CACHE = {}
+
+
+def _parse_header_meta(text):
+    """author/version/banner from `# meta ...:` header lines
+    (first 8 KB), same rules _meta_payload used to re-read and
+    re-parse for every instance on every load_all/meta request."""
+    meta = {}
+    for line in text[:8192].splitlines():
+        m = re.match(
+            r"#\s*meta\s+(developer|author|version|banner|pic)"
+            r"\s*:\s*(.+)$", line.strip(), re.I)
+        if not m:
+            continue
+        key, value = m.group(1).lower(), m.group(2).strip()
+        if key in ("developer", "author"):
+            meta.setdefault("author", value)
+        elif key == "version":
+            meta.setdefault("version", value)
+        elif key in ("banner", "pic"):
+            meta.setdefault("banner", value)
+    return meta
 
 
 def _scan_cache_path():
@@ -21500,7 +21677,8 @@ def _scan_cache_path():
 
 
 def _scan_module_deps(paths, prune=False):
-    # Deps+framework scan, cached on disk by (mtime_ns, size):
+    # Deps+framework+header-meta scan, cached on disk by
+    # (mtime_ns, size):
     # tokenize+AST over every module file on every restart was
     # the single biggest slice of Modules time (a 1.3 MB module
     # alone cost over a second of scan on a phone). Unchanged
@@ -21513,7 +21691,7 @@ def _scan_module_deps(paths, prune=False):
         with open(_scan_cache_path(), encoding="utf-8") as f:
             raw_cache = json.load(f)
         if isinstance(raw_cache, dict) \
-                and raw_cache.get("v") == 1 \
+                and raw_cache.get("v") == 2 \
                 and isinstance(raw_cache.get("files"), dict):
             cache = raw_cache["files"]
     except Exception:
@@ -21531,11 +21709,13 @@ def _scan_module_deps(paths, prune=False):
             result[path] = []
             continue
         entry = cache.get(key)
-        if isinstance(entry, list) and len(entry) == 4 \
+        if isinstance(entry, list) and len(entry) == 5 \
                 and entry[0] == stamp[0] and entry[1] == stamp[1] \
                 and isinstance(entry[2], list) \
-                and isinstance(entry[3], str):
+                and isinstance(entry[3], str) \
+                and isinstance(entry[4], dict):
             _FRAMEWORK_CACHE[path] = entry[3]
+            _META_CACHE[path] = entry[4]
             result[path] = list(entry[2])
             continue
         try:
@@ -21547,9 +21727,11 @@ def _scan_module_deps(paths, prune=False):
         text = raw.decode("utf-8", "replace")
         framework = _detect_framework_src(text[:65536])
         packages = _parse_requires_text(text)
+        meta = _parse_header_meta(text)
         _FRAMEWORK_CACHE[path] = framework
+        _META_CACHE[path] = meta
         result[path] = packages
-        cache[key] = [stamp[0], stamp[1], packages, framework]
+        cache[key] = [stamp[0], stamp[1], packages, framework, meta]
         dirty = True
     if prune:
         stale = [k for k in cache if k not in seen]
@@ -21561,7 +21743,7 @@ def _scan_module_deps(paths, prune=False):
             cache_path = _scan_cache_path()
             tmp = cache_path + ".tmp.%d" % os.getpid()
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"v": 1, "files": cache}, f)
+                json.dump({"v": 2, "files": cache}, f)
             os.replace(tmp, cache_path)
             os.chmod(cache_path, 0o600)
         except Exception:
@@ -21639,6 +21821,21 @@ def _prune_code_cache():
 def _install_packages(packages):
     """Install declared deps; returns specs still not installed."""
     global _DIST_CACHE_DEFER, _DIST_CACHE_DIRTY
+    # Fast path: every spec already verified installed on a
+    # previous boot (positive dist cache, unversioned, no known
+    # import-visibility check needed) -> no sys.path refresh, no
+    # metadata scans. Anything else takes the full path below,
+    # which re-verifies visibility (Vplay) and installs missing.
+    _specs = [_canonical_spec(pkg) for pkg in packages or ()]
+    if _specs and all(
+            _is_framework_package(pkg)
+            or (not re.search(r"[<>=!~]", pkg)
+                and not _PIP_TO_IMPORTS.get(
+                    _norm_dist(_spec_name(pkg)))
+                and _load_dist_cache().get(
+                    _norm_dist(_spec_name(pkg))) is True)
+            for pkg in _specs):
+        return []
     _refresh_sys_path()
     # One dist-cache write for the whole batch: _dist_installed
     # used to rewrite .rcub_deps.json per package per module.
@@ -21792,10 +21989,9 @@ def _install_for_missing_import(error):
     if _is_framework_package(parts[0]) or parts[0] in (
             "telethon", "herokutl", "hikkatl", "elystl",
             "ataraxiatl", "pixelazertl",
-            # Dragon compat owns top-level pyrogram.* and utils.*
-            # (utils.misc/scripts/db): an unknown submodule is an
-            # honest ImportError, never a pip install of the real
-            # pyrogram/utils packages.
+            # pyrogram/utils.* (Dragon-Userbot surface, compat
+            # removed): an honest ImportError, never a pip install
+            # of the real pyrogram/utils packages.
             "pyrogram", "utils"):
         return False
     # Installed but invisible beats pip: ntgcalls sitting in a
@@ -21855,6 +22051,7 @@ async def _load_hotaru_compat(errors):
     path = os.path.join(_compat_dir(), "hotaru", "loader.py")
     if not os.path.isfile(path):
         return
+    _ensure_compats(["hotaru"])
     try:
         await asyncio.to_thread(_install_module_deps, path)
         _STATE.pending_registrations = []
@@ -22054,9 +22251,9 @@ async def _handle_hotaru_compat(req):
 
 def _detect_framework(path):
     """Framework of a user module by its imports (man type line):
-    dragon/hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
-    Dragon (pyrogram / utils.misc) is checked before hikka: a
-    Dragon module that also mentions loader/utils is still Dragon."""
+    hotaru/ataraxia/elys/pixelazer/heroku/hikka, else mcub.
+    (Dragon-Userbot compat was removed: pyrogram/utils.misc
+    modules detect as mcub/hikka and fail honestly on import.)"""
     cached = _FRAMEWORK_CACHE.get(path)
     if cached:
         return cached
@@ -22076,13 +22273,6 @@ def _detect_framework_src(src):
     if re.search(r"(?m)^\s*(?:from|import)\s+core\.tetko\b", src) \
             or re.search(r"(?m)^\s*(?:from|import)\s+tetko\b", src):
         return "tetko"
-    if re.search(r"(?m)^\s*(?:from|import)\s+pyrogram\b", src) \
-            or re.search(
-                r"(?m)^\s*from\s+utils\.(?:misc|scripts|db)\b", src) \
-            or re.search(
-                r"(?m)^\s*from\s+utils\s+import\s+.*"
-                r"\b(?:misc|scripts|db)\b", src):
-        return "dragon"
     # Telethon-fork imports name the framework even with the
     # relative Hikka form (XCdn: ataraxiatl + from .. import loader
     # is Ataraxia, not Hikka).
@@ -22178,27 +22368,24 @@ def _meta_payload(commands, event_types, errors):
         _banner = str(getattr(_i, "banner", "") or
                       getattr(_i, "banner_url", "") or "")
         if _author in ("", "unknown") or not _ver or not _banner:
-            try:
-                _src = open(os.path.join(
-                    _MODULES_DIR,
-                    (getattr(_i, "_rcub_stem", "") or _i.name) + ".py"),
-                    encoding="utf-8", errors="ignore").read(8192)
-                for _line in _src.splitlines():
-                    _m = re.match(
-                        r"#\s*meta\s+(developer|author|version|banner|pic)"
-                        r"\s*:\s*(.+)$", _line.strip(), re.I)
-                    if not _m:
-                        continue
-                    _k, _v = _m.group(1).lower(), _m.group(2).strip()
-                    if _k in ("developer", "author") and \
-                            _author in ("", "unknown"):
-                        _author = _v
-                    elif _k == "version" and not _ver:
-                        _ver = _v
-                    elif _k in ("banner", "pic") and not _banner:
-                        _banner = _v
-            except Exception:
-                pass
+            _path = os.path.join(
+                _MODULES_DIR,
+                (getattr(_i, "_rcub_stem", "") or _i.name) + ".py")
+            _meta = _META_CACHE.get(_path)
+            if _meta is None:
+                try:
+                    with open(_path, encoding="utf-8",
+                              errors="ignore") as _fh:
+                        _meta = _parse_header_meta(_fh.read(8192))
+                    _META_CACHE[_path] = _meta
+                except Exception:
+                    _meta = {}
+            if _author in ("", "unknown"):
+                _author = _meta.get("author") or _author
+            if not _ver:
+                _ver = _meta.get("version") or _ver
+            if not _banner:
+                _banner = _meta.get("banner") or _banner
         if _author in ("", "unknown"):
             _strings = getattr(type(_i), "strings", None)
             if isinstance(_strings, dict):
@@ -22292,11 +22479,6 @@ async def _load_all():
     _STATE.pending_actions = []
     _STATE.registration_conflicts = []
     _STATE.registering_compat = False
-    # Dragon compat: modules_help/pending handlers are rebuilt by
-    # re-exec below; stale entries of removed modules must go.
-    _dragon_reset_hook = globals().get("_dragon_reset")
-    if _dragon_reset_hook is not None:
-        _dragon_reset_hook()
     errors = []
     _DB.begin_defer()
     global _CALLBACK_DEFER
@@ -22328,9 +22510,25 @@ async def _load_all():
         if filename.lower().endswith(".py")
         and not filename.startswith((".", "_"))
         and filename.lower() != "hotarumcub.py"]
+    _load_t0 = time.perf_counter()
+    _compat_ms_before = _BOOT_COMPAT_MS
     _deps_t0 = time.perf_counter() if _BOOT_TIMING else 0
     dep_packages = await asyncio.to_thread(
         _scan_module_deps, dep_paths, True)
+    # Lazy compats: load exactly the frameworks the installed
+    # modules were detected as (scan filled _FRAMEWORK_CACHE);
+    # a path with no detection loads everything (unsure = eager).
+    _frameworks = set()
+    for _path in dep_paths:
+        _fw = _FRAMEWORK_CACHE.get(_path)
+        if _fw:
+            _frameworks.add(_fw)
+        else:
+            _frameworks.update(_COMPAT_ORDER)
+    if _hotaru_registry_nonempty():
+        _frameworks.add("hotaru")
+    if _frameworks:
+        _ensure_compats(sorted(_frameworks))
     # All declared deps in ONE install pass before any exec:
     # per-module passes paid _refresh_sys_path + dist checks +
     # cache writes serially between modules.
@@ -22387,12 +22585,6 @@ async def _load_all():
         tried_imports = set()
         for attempt in range(5):
             try:
-                # Dragon decorators/modules_help run at exec time;
-                # a missing-import retry re-execs the file, so drop
-                # the previous attempt's registrations first.
-                _dragon_begin = globals().get("_dragon_begin_module")
-                if _dragon_begin is not None:
-                    _dragon_begin(stem)
                 spec = importlib.util.spec_from_file_location(mod_name, path)
                 module = importlib.util.module_from_spec(spec)
                 module.__package__ = "rcub_modules.loaded"
@@ -22448,9 +22640,6 @@ async def _load_all():
                 module = None
                 break
         if module is None:
-            _dragon_discard = globals().get("_dragon_discard")
-            if _dragon_discard is not None:
-                _dragon_discard(stem)
             continue
         instances = []
         _seen_classes = set()
@@ -22600,19 +22789,6 @@ async def _load_all():
                     if instance in _STATE.instances:
                         _STATE.instances.remove(instance)
             _register_module_level_functions(module, stem)
-            # Dragon (class-less Pyrogram) module: register its
-            # @Client.on_message handlers and give it a synthetic
-            # instance so it lands in man/modules like class-style
-            # modules. No-op for non-Dragon files.
-            _dragon_collect = globals().get(
-                "_dragon_collect_module")
-            if _dragon_collect is not None:
-                _dragon_instance = _dragon_collect(module, stem)
-                if _dragon_instance is not None \
-                        and _dragon_instance not in instances:
-                    instances.append(_dragon_instance)
-                    if _dragon_instance not in _STATE.instances:
-                        _STATE.instances.append(_dragon_instance)
             _pending_count = len(_STATE.pending_registrations)
             lifecycle = _apply_pending(stem)
             # Two-phase load: client_ready/on_load run after ALL
@@ -22697,12 +22873,6 @@ async def _load_all():
                     _DB.mark_installed(stem)
             if _STATE.pending_registrations:
                 _apply_pending(stem)
-            _dragon_collect = globals().get("_dragon_collect_module")
-            if _dragon_collect is not None:
-                _dragon_instance = _dragon_collect(module, stem)
-                if _dragon_instance is not None \
-                        and _dragon_instance not in _STATE.instances:
-                    _STATE.instances.append(_dragon_instance)
         except BaseException as e:
             errors.append("%s: %s: %s" % (filename, type(e).__name__, e))
             _log("lifecycle %s failed:\n%s"
@@ -22736,6 +22906,20 @@ async def _load_all():
          "%d event handler(s), %d error(s)"
          % (len(_STATE.instances), len(commands), len(_STATE.watchers),
             len(_STATE.event_handlers), len(errors)))
+    global _BOOT_SUMMARY_DONE
+    if not _BOOT_SUMMARY_DONE:
+        _BOOT_SUMMARY_DONE = True
+        _modules_ms = max(
+            0.0, (time.perf_counter() - _load_t0) * 1000
+            - (_BOOT_COMPAT_MS - _compat_ms_before))
+        _sidecar_ms = _BOOT_SIDECAR_MS or 0.0
+        _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
+             "modules=%.0fms total=%.0fms"
+             % (_sidecar_ms,
+                ",".join(n for n in _COMPAT_ORDER
+                         if n in _LOADED_COMPATS) or "none",
+                _BOOT_COMPAT_MS, _modules_ms,
+                _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms))
     return _meta_payload(commands, event_types, errors)
 
 
@@ -22925,7 +23109,7 @@ async def _invoke(handler, event, collector, module_name, report_error):
             # Real-telethon StopPropagation class (real mode).
             return True
         if type(e).__name__ == "ContinuePropagation":
-            # Pyrogram: continue with the next handler, no error.
+            # ContinuePropagation: next handler, no error.
             return False
         _log("[%s] handler failed:\n%s" % (module_name,
                                            traceback.format_exc()))
@@ -23930,8 +24114,6 @@ mod tests {
             "class ConfigCategory(Group):",
             "ataraxia.loader",
             "ataraxia.inline.screens",
-            "register_dragon_compat",
-            "modules_help",
             "hotaru_sdk",
             "core_inline.handlers",
             "def register_taps",
@@ -24524,17 +24706,6 @@ class CapTetko(Module):
         await event.reply(event.message,
                           file="https://example.com/cat.gif")
 "#).unwrap();
-        // Dragon (pyrogram): reply_animation caption=message.
-        std::fs::write(modules.join("cap_dragon.py"), r#"
-from pyrogram import Client, filters
-from utils.misc import modules_help, prefix
-@Client.on_message(filters.command("capdragon", prefix) & filters.me)
-async def cap_dragon(client, message):
-    await client.send_animation(
-        message.chat.id, "https://example.com/cat.gif",
-        caption=message)
-modules_help["capdragon"] = {"capdragon": "cap"}
-"#).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let py = PyModules::start_with_handler(
             base.to_str().unwrap(), Some(fake_handler(Arc::clone(&seen))))
@@ -24542,7 +24713,7 @@ modules_help["capdragon"] = {"capdragon": "cap"}
         assert!(py.load_errors().is_empty(),
                 "errors: {:?}", py.load_errors());
         for cmd in ["capmcub", "caphikka", "capataraxia",
-                    "captetko", "capdragon"] {
+                    "captetko"] {
             let outs = py.dispatch_full(
                 cmd, "", &format!(".{cmd}"), -1003716240073, 777, 10)
                 .await.unwrap_or_else(|| panic!("{cmd} dead"));
@@ -24714,21 +24885,6 @@ class AuditHikka(loader.Module):
                            parse_mode="markdown")
         await utils.answer(message, "ptr=%s" % list(ptr))
 "#).unwrap();
-        // dragon: InputMedia, video_note filter, copy entities
-        std::fs::write(modules.join("audit_dragon.py"), r#"
-from pyrogram import Client, filters
-from pyrogram.types import InputMediaPhoto, InputMediaDocument
-from utils.misc import modules_help
-modules_help["AuditDragon"] = {"auditdragon": "check"}
-@Client.on_message(filters.command("auditdragon", prefixes=".") & filters.me)
-async def auditdragon(client, message):
-    item = InputMediaPhoto(b"a", caption="cap A", has_spoiler=True)
-    await client.send_media_group(
-        message.chat.id,
-        [item, InputMediaDocument(b"b", caption="cap B")])
-    await message.reply("dragon ok %s %s" % (
-        item.caption, hasattr(filters, "video_note")))
-"#).unwrap();
         // telethon: raw markup buttons, media object resend, ttl
         std::fs::write(modules.join("audit_telethon.py"), r#"
 import datetime
@@ -24751,7 +24907,6 @@ class AuditTelethon(ModuleBase):
         for (cmd, want) in [
             ("auditmcub", "pop=1 a=5 b=2"),
             ("audithikka", "ptr=['z']"),
-            ("auditdragon", "dragon ok cap A True"),
             ("audittelethon", "telethon ok"),
         ] {
             let out = py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
@@ -24959,249 +25114,6 @@ class TetkoFull(Module):
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
-
-    #[tokio::test]
-    async fn dragon_compat_loads_canonical_module() {
-        if !python3_available() {
-            return;
-        }
-        std::env::set_var("RCUB_NO_PIP", "1");
-        let base = temp_base("dragon");
-        let modules = base.join("modules_loaded");
-        // Canonical Dragon-Userbot module: class-less, pyrogram
-        // decorators + utils.misc modules_help/prefix. pyrogram is
-        // the compat adapter, never a pip package.
-        std::fs::write(
-            modules.join("dragon_example.py"),
-            r#"
-# requires: pyrogram
-from pyrogram import Client, filters
-from pyrogram.enums import ChatType, ParseMode
-from pyrogram.errors import FloodWait
-from pyrogram.types import (
-    InlineKeyboardButton, InlineKeyboardMarkup, Message)
-from utils.db import db
-from utils.misc import modules_help, prefix
-from utils.scripts import format_exc, import_library
-
-json = import_library("json")
-
-@Client.on_message(filters.command("example_edit", prefix) & filters.me)
-async def handler(client: Client, message: Message):
-    count = (db.get("example", "edits", 0) or 0) + 1
-    db.set("example", "edits", count)
-    try:
-        from pyrogram.types import NoSuchType
-        honest = "stub"
-    except ImportError:
-        honest = "import-error"
-    await message.edit(
-        "dragon:%s:%s:%s:%s:%s:%s:%s:%s" % (
-            message.command, prefix, message.chat.type.value,
-            message.from_user.id, count, honest,
-            isinstance(message, Message),
-            json.dumps({"ok": True})),
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("site", url="https://example.com")]]))
-
-@Client.on_message(filters.command("example_send", prefix) & filters.me)
-async def example_send(client: Client, message: Message):
-    me = await client.get_me()
-    sent = await client.send_message(message.chat.id, "sent-text")
-    edited = await client.edit_message_text(
-        message.chat.id, sent.id, "edited-sent")
-    deleted = await client.delete_messages(
-        message.chat.id, [sent.id])
-    await message.reply("send:%s:%s:%s:%s" % (
-        sent.id, me.username, edited.text, deleted))
-
-@Client.on_message(filters.command("example_reply", prefix) & filters.me)
-async def example_reply(client: Client, message: Message):
-    reply = message.reply_to_message
-    await message.edit("quoted:%s" % (
-        reply.text if reply is not None else None))
-
-@Client.on_message(filters.command("example_actions", prefix) & filters.me)
-async def example_actions(client: Client, message: Message):
-    pinned = await message.pin()
-    reacted = await message.react("🔥")
-    downloaded = await message.download()
-    deleted = await message.delete()
-    await message.edit("actions:%s:%s:%s:%s" % (
-        pinned, reacted, downloaded, deleted))
-
-@Client.on_message(filters.text & filters.private & ~filters.me)
-async def watcher(client: Client, message: Message):
-    await message.reply("dragon-watch:" + message.text)
-
-@Client.on_edited_message(
-    filters.command("example_edit", prefix) & filters.me)
-async def edited_handler(client: Client, message: Message):
-    await message.reply("dragon-edited:" + " ".join(message.command))
-
-modules_help["example"] = {
-    "example_edit [text]*": "edit doc",
-    "example_send": "send doc",
-    "example_reply [reply]*": "reply doc",
-    "example_actions": "actions doc",
-}
-"#,
-        )
-        .unwrap();
-        // Unknown pyrogram name: honest ImportError at load, and
-        // (RCUB_NO_PIP aside) never a pip install of real pyrogram.
-        std::fs::write(
-            modules.join("dragon_broken.py"),
-            "from pyrogram import NoSuchThing\n",
-        )
-        .unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let py = PyModules::start_with_handler(
-            base.to_str().unwrap(),
-            Some(fake_handler(Arc::clone(&seen))),
-        )
-        .await
-        .unwrap();
-        assert!(base.join("compats/dragon/compat.py").exists());
-        let errors = py.load_errors();
-        assert_eq!(errors.len(), 1, "errors: {errors:?}");
-        assert!(errors[0].contains("NoSuchThing"), "errors: {errors:?}");
-        for expected in ["example_edit", "example_send",
-                         "example_reply", "example_actions"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                    "missing {expected} in {:?}", py.commands());
-        }
-        // Class-less module lands in man/modules via the synthetic
-        // instance named after the modules_help key.
-        assert!(py.modules().contains(&"example".to_string()),
-                "modules: {:?}", py.modules());
-        let meta = py.module_meta();
-        let dragon_meta = meta.iter()
-            .find(|m| m.name == "example")
-            .unwrap_or_else(|| panic!("no example in {meta:?}"));
-        assert_eq!(dragon_meta.framework, "dragon");
-        assert_eq!(dragon_meta.stem, "dragon_example");
-        let cmd_meta = py.command_meta();
-        let edit_meta = cmd_meta.iter()
-            .find(|m| m.name == "example_edit")
-            .unwrap_or_else(|| panic!("no example_edit in {cmd_meta:?}"));
-        assert_eq!(edit_meta.module, "example");
-        assert_eq!(edit_meta.doc, "edit doc");
-
-        let out = py
-            .dispatch("example_edit", "a b", ".example_edit a b", 555, 777)
-            .await
-            .expect("example_edit output");
-        assert!(out.contains(
-            "dragon:['example_edit', 'a', 'b']:.:private:777:1:\
-             import-error:True:{\"ok\": true}"),
-            "got {out}");
-        let outputs = py
-            .dispatch_full("example_edit", "", ".example_edit", 555, 777, 10)
-            .await
-            .expect("example_edit outputs");
-        assert!(outputs.iter().any(|o| o.buttons.iter().flatten()
-            .any(|b| b.url.as_deref() == Some("https://example.com"))),
-            "buttons: {outputs:?}");
-
-        let out = py
-            .dispatch("example_send", "", ".example_send", 555, 777)
-            .await
-            .expect("example_send output");
-        assert!(out.contains("send:99:owner:edited-sent:True"),
-                "got {out}");
-
-        // reply_to_message is prefetched (fake get_messages).
-        let outputs = py
-            .dispatch_full_extra(
-                "example_reply", "", ".example_reply", 555, 777, 10,
-                json!({"reply_to_msg_id": 42}))
-            .await
-            .expect("example_reply outputs");
-        assert!(outputs.iter().any(|o| o.html.contains(
-            "quoted:hello history")), "outputs: {outputs:?}");
-
-        let out = py
-            .dispatch("example_actions", "", ".example_actions", 555, 777)
-            .await
-            .expect("example_actions output");
-        assert!(out.contains("actions:True:True:True:True"),
-                "got {out}");
-        let kinds: Vec<String> = seen.lock().unwrap().iter()
-            .map(|a| a.get("kind").and_then(Value::as_str)
-                .unwrap_or("").to_string())
-            .collect();
-        for kind in ["pin_message", "send_reaction",
-                     "delete_messages", "download_media",
-                     "send_message", "edit_message", "get_me",
-                     "get_messages"] {
-            assert!(kinds.iter().any(|k| k == kind),
-                    "missing RPC {kind} in {kinds:?}");
-        }
-
-        // Non-command handler rides the newmessage event channel.
-        let watched = py.watcher("hi there", 555, 888, false).await;
-        assert_eq!(watched, vec!["dragon-watch:hi there".to_string()]);
-        // Own message does not pass ~filters.me.
-        assert!(py.watcher("hi there", 555, 777, true).await.is_empty());
-
-        // Edited command handler rides messageedited.
-        let edited = py.event("messageedited", json!({
-            "text": ".example_edit x", "chat_id": 555,
-            "sender_id": 777, "outgoing": true, "message_id": 10,
-        })).await;
-        assert!(edited.iter().any(|o| o.html.contains(
-            "dragon-edited:example_edit x")), "edited: {edited:?}");
-
-        // Reload: no duplicate man entry, db counter persists,
-        // broken module still one honest error.
-        py.reload().await.unwrap();
-        assert_eq!(py.module_meta().iter()
-            .filter(|m| m.name == "example").count(), 1);
-        assert_eq!(py.load_errors().len(), 1);
-        let out = py
-            .dispatch("example_edit", "", ".example_edit", 555, 777)
-            .await
-            .expect("example_edit after reload");
-        assert!(out.contains(":3:import-error:"), "got {out}");
-
-        drop(py);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-
-    #[tokio::test]
-    async fn dragon_example_file_loads() {
-        if !python3_available() {
-            return;
-        }
-        let base = temp_base("dragon-example");
-        let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("examples/dragon/dragon_example.py");
-        std::fs::copy(&example,
-            base.join("modules_loaded/dragon_example.py")).unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let py = PyModules::start_with_handler(
-            base.to_str().unwrap(),
-            Some(fake_handler(Arc::clone(&seen))),
-        )
-        .await
-        .unwrap();
-        assert!(py.load_errors().is_empty(),
-                "errors: {:?}", py.load_errors());
-        assert!(py.modules().contains(&"example".to_string()),
-                "modules: {:?}", py.modules());
-        let out = py
-            .dispatch("example_edit", "hi", ".example_edit hi", 555, 777)
-            .await
-            .expect("example_edit output");
-        assert!(out.contains("dragon example"), "got {out}");
-        assert!(out.contains("hi"), "got {out}");
-        drop(py);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
 
     #[tokio::test]
     async fn xcdn_like_ataraxia_module() {
@@ -25506,6 +25418,60 @@ class XCdnLikeMod(loader.Module):
     }
 
     #[tokio::test]
+    async fn dragon_removed_and_lazy_compats_load_on_import() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("lazy-dragon");
+        let modules = base.join("modules_loaded");
+        // Dragon module: no compat anymore, honest import error,
+        // and pip must not install the real Pyrogram for it.
+        std::fs::write(
+            modules.join("old_dragon.py"),
+            "# requires: pyrogram\n\
+             from pyrogram import Client, filters\n",
+        ).unwrap();
+        std::fs::write(
+            modules.join("plain_mcub.py"),
+            r#"
+from core.lib.loader.module_base import ModuleBase, command
+class Plain(ModuleBase):
+    name = "Plain"
+    @command("plaincmd")
+    async def cmd(self, event):
+        await event.edit("plain ok")
+"#,
+        ).unwrap();
+        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
+        assert!(!base.join("compats/dragon").exists(),
+                "dragon compat must not be synced");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("old_dragon") && e.contains("pyrogram")),
+                "errors: {:?}", py.load_errors());
+        let out = py.dispatch("plaincmd", "", ".plaincmd", 555, 777)
+            .await.expect("plaincmd");
+        assert!(out.contains("plain ok"), "got {out}");
+        // Lazy: hikka was not needed at boot (mcub-only modules),
+        // first import loads it; compat.dragon honest-errors.
+        let outs = py.eval_py(
+            "import hikka.loader, sys\n\
+             try:\n\
+             \x20   from hikka.compat.dragon import DRAGON_EMOJI\n\
+             \x20   print('dragon-attr-ok')\n\
+             except ImportError as e:\n\
+             \x20   print('dragon-removed:', 'removed' in str(e))\n\
+             print('hikka-loader', hasattr(hikka.loader, 'Module'))",
+            json!({})).await;
+        let text: String = outs.iter()
+            .map(|o| format!("{} {}", o.text, o.html)).collect();
+        assert!(text.contains("dragon-removed: True"), "eval: {text}");
+        assert!(text.contains("hikka-loader True"), "eval: {text}");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn import_lib_returns_library_instance_and_plain_module() {
         if !python3_available() {
             return;
@@ -25631,7 +25597,7 @@ class Z(ModuleBase):
 "#).unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
         for compat in ["telethon", "hikka", "heroku", "elys", "pixelazer", "mcub",
-                       "ataraxia", "hotaru", "dragon", "tetko"] {
+                       "ataraxia", "hotaru", "tetko"] {
             assert!(base.join("compats").join(compat)
                         .join("compat.py").exists(),
                     "missing compats/{compat}/compat.py");

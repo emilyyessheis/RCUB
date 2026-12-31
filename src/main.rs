@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.26";
+const VERSION: &str = "2.4.27";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2416,7 +2416,7 @@ fn module_loaded_text(
             "hotaru" => "Hotaru", "ataraxia" => "Ataraxia",
             "elys" => "Elys", "pixelazer" => "Pixelazer",
             "tetko" => "TETKO",
-            "heroku" => "Heroku", "dragon" => "Dragon",
+            "heroku" => "Heroku",
             _ => "Hikka",
         };
         if lang.starts_with("ru") || lang.starts_with("uk") {
@@ -9803,8 +9803,8 @@ const RAW_SUPPORTED: &[(&str, &str)] = &[
     ("photos", "GetUserPhotosRequest"),
     ("photos", "UploadProfilePhotoRequest"),
     ("functions", "PingRequest"),
-    // Dragon core raw surface (sessionkiller/antipm/clear_notifs/
-    // admintool): authorizations, spam reports, participant
+    // Account/chat-admin raw surface: authorizations, spam
+    // reports, participant
     // history, mentions/reactions read, default banned rights.
     ("account", "GetAuthorizationsRequest"),
     ("account", "ResetAuthorizationRequest"),
