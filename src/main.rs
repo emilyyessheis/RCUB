@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.28";
+const VERSION: &str = "2.4.29";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -4746,22 +4746,34 @@ async fn update_cmd_main(
     if let Some(text) = final_text {
         pending = Some(text);
     }
-    if let Some(text) = pending.take() {
-        if text != last {
-            edit_no_preview(msg, &text).await;
-            last = text;
-        }
-    }
+    // Restart context FIRST (sync disk write): it is the part that
+    // must survive exit(42). The final edit after it is
+    // best-effort and time-bounded, so schedule_restart only
+    // needs a short grace (400 ms) instead of covering a full
+    // edit roundtrip; a missed final edit is overwritten by the
+    // post-reboot success edit on the same message.
+    let restarting = restart_text.is_some();
     if let Some(checklist) = restart_text {
-        // Persist BEFORE the scheduled exit(42) fires (3 s grace):
-        // after reboot this same message shows the restart result.
         write_update_restart_context(
             msg.peer_id().bot_api_dialog_id().unwrap_or(0),
             msg.id(),
             &checklist,
         );
-        let _ = last;
     }
+    if let Some(text) = pending.take() {
+        if text != last {
+            if restarting {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(350),
+                    edit_no_preview(msg, &text),
+                ).await;
+            } else {
+                edit_no_preview(msg, &text).await;
+            }
+            last = text;
+        }
+    }
+    let _ = last;
 }
 fn unix_now_f64() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -5167,92 +5179,108 @@ async fn async_main() -> R<()> {
                 println!("\x1b[1m\x1b[91m\u{2022} Module load errors: {}\n- {}\x1b[0m", errs.len(), names.join("\n- "));
             }
         }
-        if let Ok(raw) = std::fs::read_to_string("restart.tmp") {
-            let _ = std::fs::remove_file("restart.tmp");
-            let parts: Vec<&str> = raw.trim().split(',').collect();
-            if parts.len() >= 2 {
-                if let (Ok(chat_id), Ok(msg_id)) = (parts[0].parse::<i64>(), parts[1].parse::<i32>()) {
-                    let restart_ts: f64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                    let modules_start = stamp_secs(&MODULES_START_UNIX);
-                    let modules_end = stamp_secs(&MODULES_END_UNIX);
-                    let kernel_s = if restart_ts > 0.0 && modules_start > restart_ts {
-                        ((modules_start - restart_ts) * 100.0).round() / 100.0
-                    } else { 0.0 };
-                    let mod_s = if modules_end > modules_start {
-                        ((modules_end - modules_start) * 100.0).round() / 100.0
-                    } else { 0.0 };
-                    let load_errs: Vec<String> = st.py.as_ref()
-                        .map(|py| py.load_errors()).unwrap_or_default();
-                    // .update restart: the same message keeps its
-                    // update checklist and ends with "Restart
-                    // successful! Current version: ..." -- never
-                    // overwritten by the generic fully-loaded text.
-                    let update_checklist =
-                        if parts.get(3) == Some(&"update") {
-                            let saved = std::fs::read_to_string(
-                                ".rcub-update-restart.html")
-                                .unwrap_or_default();
-                            let _ = std::fs::remove_file(
-                                ".rcub-update-restart.html");
-                            Some(system::update_restart_success_text(
-                                &saved, &lang))
-                        } else {
-                            let _ = std::fs::remove_file(
-                                ".rcub-update-restart.html");
-                            None
-                        };
-                    let text = if let Some(checklist) = update_checklist {
-                        if load_errs.is_empty() {
-                            checklist
+        // Deferred: the restart-message edit is a network
+        // roundtrip that used to block the updates loop (bot
+        // deaf until it landed). Spawn it; commands answer first.
+        {
+            let (client, session, st, lang) = (client.clone(),
+                Arc::clone(&session), Arc::clone(&st), lang.clone());
+            tokio::spawn(async move {
+            if let Ok(raw) = std::fs::read_to_string("restart.tmp") {
+                let _ = std::fs::remove_file("restart.tmp");
+                let parts: Vec<&str> = raw.trim().split(',').collect();
+                if parts.len() >= 2 {
+                    if let (Ok(chat_id), Ok(msg_id)) = (parts[0].parse::<i64>(), parts[1].parse::<i32>()) {
+                        let restart_ts: f64 = parts.get(2).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+                        let modules_start = stamp_secs(&MODULES_START_UNIX);
+                        let modules_end = stamp_secs(&MODULES_END_UNIX);
+                        let kernel_s = if restart_ts > 0.0 && modules_start > restart_ts {
+                            ((modules_start - restart_ts) * 100.0).round() / 100.0
+                        } else { 0.0 };
+                        let mod_s = if modules_end > modules_start {
+                            ((modules_end - modules_start) * 100.0).round() / 100.0
+                        } else { 0.0 };
+                        let load_errs: Vec<String> = st.py.as_ref()
+                            .map(|py| py.load_errors()).unwrap_or_default();
+                        // .update restart: the same message keeps its
+                        // update checklist and ends with "Restart
+                        // successful! Current version: ..." -- never
+                        // overwritten by the generic fully-loaded text.
+                        let update_checklist =
+                            if parts.get(3) == Some(&"update") {
+                                let saved = std::fs::read_to_string(
+                                    ".rcub-update-restart.html")
+                                    .unwrap_or_default();
+                                let _ = std::fs::remove_file(
+                                    ".rcub-update-restart.html");
+                                Some(system::update_restart_success_text(
+                                    &saved, &lang))
+                            } else {
+                                let _ = std::fs::remove_file(
+                                    ".rcub-update-restart.html");
+                                None
+                            };
+                        let text = if let Some(checklist) = update_checklist {
+                            if load_errs.is_empty() {
+                                checklist
+                            } else {
+                                let items = load_errs.iter()
+                                    .map(|e| format!("{} <code>{}</code>",
+                                        tg("5352826511328061481", "✖️"),
+                                        esc(e.split(": ").next().unwrap_or(e))))
+                                    .collect::<Vec<_>>().join("\n");
+                                format!("{checklist}\n<blockquote expandable>{items}</blockquote>")
+                            }
+                        } else if load_errs.is_empty() {
+                            if lang == "ru" {
+                                format!("{} Твой <b>RCUB</b> полностью загружен!\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules:</b><code> {mod_s} </code>s.</blockquote>",
+                                    tg("5350488794988587368", "🎶"))
+                            } else {
+                                format!("{} Your <b>RCUB</b> is fully loaded!\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules:</b><code> {mod_s} </code>s.</blockquote>",
+                                    tg("5350488794988587368", "🎶"))
+                            }
                         } else {
                             let items = load_errs.iter()
                                 .map(|e| format!("{} <code>{}</code>",
                                     tg("5352826511328061481", "✖️"),
                                     esc(e.split(": ").next().unwrap_or(e))))
                                 .collect::<Vec<_>>().join("\n");
-                            format!("{checklist}\n<blockquote expandable>{items}</blockquote>")
-                        }
-                    } else if load_errs.is_empty() {
-                        if lang == "ru" {
-                            format!("{} Твой <b>RCUB</b> полностью загружен!\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules:</b><code> {mod_s} </code>s.</blockquote>",
-                                tg("5350488794988587368", "🎶"))
-                        } else {
-                            format!("{} Your <b>RCUB</b> is fully loaded!\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules:</b><code> {mod_s} </code>s.</blockquote>",
-                                tg("5350488794988587368", "🎶"))
-                        }
-                    } else {
-                        let items = load_errs.iter()
-                            .map(|e| format!("{} <code>{}</code>",
-                                tg("5352826511328061481", "✖️"),
-                                esc(e.split(": ").next().unwrap_or(e))))
-                            .collect::<Vec<_>>().join("\n");
-                        if lang == "ru" {
-                            format!("{} Твой <b>RCUB</b> <b>загружен с ошибками</b> :(\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules Error:</b><code> {}</code></blockquote><b>Модули, которые не загрузились:</b>\n<blockquote expandable>{items}</blockquote>",
-                                tg("5352826511328061481", "✖️"), load_errs.len())
-                        } else {
-                            format!("{} Your <b>RCUB</b> <b>loaded with errors</b> :(\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules Error:</b><code> {}</code></blockquote><b>Modules that did not load:</b>\n<blockquote expandable>{items}</blockquote>",
-                                tg("5352826511328061481", "✖️"), load_errs.len())
-                        }
-                    };
-                    let is_update_restart = parts.get(3) == Some(&"update");
-                    match resolve_peer_ref(&client, &session, &json!({"chat_id": chat_id})).await {
-                        Ok(peer) => {
-                            if let Err(e) = client.edit_message(peer, msg_id,
-                                html_input_preview(&text, !is_update_restart)).await {
-                                if !e.to_string().contains("MESSAGE_NOT_MODIFIED") {
-                                    let _ = client.send_message(peer, html_input(&text)).await;
+                            if lang == "ru" {
+                                format!("{} Твой <b>RCUB</b> <b>загружен с ошибками</b> :(\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules Error:</b><code> {}</code></blockquote><b>Модули, которые не загрузились:</b>\n<blockquote expandable>{items}</blockquote>",
+                                    tg("5352826511328061481", "✖️"), load_errs.len())
+                            } else {
+                                format!("{} Your <b>RCUB</b> <b>loaded with errors</b> :(\n<blockquote><b>Kernel:</b><code> {kernel_s} </code>s. <b>Modules Error:</b><code> {}</code></blockquote><b>Modules that did not load:</b>\n<blockquote expandable>{items}</blockquote>",
+                                    tg("5352826511328061481", "✖️"), load_errs.len())
+                            }
+                        };
+                        let is_update_restart = parts.get(3) == Some(&"update");
+                        match resolve_peer_ref(&client, &session, &json!({"chat_id": chat_id})).await {
+                            Ok(peer) => {
+                                if let Err(e) = client.edit_message(peer, msg_id,
+                                    html_input_preview(&text, !is_update_restart)).await {
+                                    if !e.to_string().contains("MESSAGE_NOT_MODIFIED") {
+                                        let _ = client.send_message(peer, html_input(&text)).await;
+                                    }
                                 }
                             }
+                            Err(_) => {}
                         }
-                        Err(_) => {}
                     }
                 }
             }
+            });
         }
         if let Some(log_chat) = log_chat {
-            let text = log_startup_text(&prefix, &lang, st.py.as_ref().map(|py| py.load_errors().len()).unwrap_or(0));
-            if let Ok(peer) = resolve_peer_ref(&client, &session, &json!({"chat_id": log_chat})).await {
-                let _ = client.send_message(peer, html_input(&text)).await;
+            // Deferred like the restart edit: startup log send is
+            // a roundtrip, not a gate for answering commands.
+            {
+                let text = log_startup_text(&prefix, &lang, st.py.as_ref().map(|py| py.load_errors().len()).unwrap_or(0));
+                let (client, session) = (client.clone(), Arc::clone(&session));
+                tokio::spawn(async move {
+                    if let Ok(peer) = resolve_peer_ref(&client, &session, &json!({"chat_id": log_chat})).await {
+                        let _ = client.send_message(peer, html_input(&text)).await;
+                    }
+                });
             }
             // log_bot.py update_check_loop: every 60 s, only in a
             // git checkout; notify once per newest SHA.
@@ -5301,6 +5329,16 @@ async fn async_main() -> R<()> {
                 }
             });
         }
+    }
+    {
+        let boot = stamp_secs(&BOOT_UNIX);
+        let mstart = stamp_secs(&MODULES_START_UNIX);
+        let mend = stamp_secs(&MODULES_END_UNIX);
+        let now = unix_now_f64();
+        println!(" [boot] rust: config+auth+inline={:.0}ms modules-window={:.0}ms total-to-ready={:.0}ms",
+            ((mstart - boot) * 1000.0).max(0.0),
+            ((mend - mstart) * 1000.0).max(0.0),
+            ((now - boot) * 1000.0).max(0.0));
     }
     let mut updates = client.stream_updates(updates, UpdatesConfiguration { catch_up: false }).await?;
     let mut attempt: u32 = 0;

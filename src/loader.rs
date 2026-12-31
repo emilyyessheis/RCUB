@@ -215,21 +215,62 @@ fn yaml_scalar(raw: &str) -> String {
     fold_lines(raw)
 }
 
-fn pack_section(lang: &str, section: &str) -> HashMap<String, String> {
+fn pack_section(
+    lang: &str, section: &str,
+) -> std::sync::Arc<HashMap<String, String>> {
+    // Cached: this used to re-read + re-parse the whole YAML section
+    // on EVERY loader_str call (install logs, forms, boot texts).
+    // Key carries file mtime+len so a custom pack install still
+    // takes effect without a restart.
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<HashMap<String, String>>>>> =
+        OnceLock::new();
     // Runtime custom pack wins (translations install), then the
     // shipped file next to the binary/cwd, then the embedded copy.
+    let mut source: Option<(String, String)> = None;
     for path in [
         format!("core/langpacks/custom/{lang}.yaml"),
         format!("core/langpacks/{lang}.yaml"),
     ] {
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let map = parse_langpack_section(&text, section);
-            if !map.is_empty() { return map; }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let stamp = meta.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos()).unwrap_or(0);
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                source = Some((format!("{path}:{stamp}:{}", meta.len()), text));
+                break;
+            }
         }
     }
-    embedded_pack(lang)
-        .map(|t| parse_langpack_section(t, section))
-        .unwrap_or_default()
+    let (key, text) = match source {
+        Some((key, text)) => (format!("{key}:{section}"), Some(text)),
+        None => (format!("embedded:{lang}:{section}"),
+                 embedded_pack(lang).map(|t| t.to_string())),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return Arc::clone(hit);
+    }
+    let map = Arc::new(text
+        .map(|t| parse_langpack_section(&t, section))
+        .unwrap_or_default());
+    // Empty file section used to fall through to embedded; keep
+    // that: only cache/return non-empty file results, else parse
+    // embedded (also cached under its own key via recursion guard
+    // on the embedded key prefix).
+    if map.is_empty() && !key.starts_with("embedded:") {
+        if let Some(t) = embedded_pack(lang) {
+            let ekey = format!("embedded:{lang}:{section}");
+            if let Some(hit) = cache.lock().unwrap().get(&ekey) {
+                return Arc::clone(hit);
+            }
+            let emap = Arc::new(parse_langpack_section(t, section));
+            cache.lock().unwrap().insert(ekey, Arc::clone(&emap));
+            return emap;
+        }
+    }
+    cache.lock().unwrap().insert(key, Arc::clone(&map));
+    map
 }
 
 /// Langpack template with {placeholder} substitution. Missing key in
@@ -242,12 +283,12 @@ pub fn loader_section_str(
     lang: &str, section: &str, key: &str, vars: &[(&str, &str)],
 ) -> String {
     let lang = lang.to_lowercase();
-    let mut template = pack_section(&lang, section).remove(key);
+    let mut template = pack_section(&lang, section).get(key).cloned();
     if template.is_none() && !base_lang(&lang).is_empty() {
-        template = pack_section(base_lang(&lang), section).remove(key);
+        template = pack_section(base_lang(&lang), section).get(key).cloned();
     }
     if template.is_none() {
-        template = pack_section("en", section).remove(key);
+        template = pack_section("en", section).get(key).cloned();
     }
     let Some(mut text) = template else { return key.to_string() };
     for (k, v) in vars {
@@ -1567,11 +1608,32 @@ pub async fn fetch_https(
     })?;
     Ok(FetchResult { status: 200, body, final_url: url.to_string() })
 }
+/// Repository text fetch (modules.ini/full.txt/name.ini and
+/// module source from a configured repo): redirects are refused
+/// (upstream repository.py allow_redirects=False), so a repo
+/// cannot bounce the fetch to a host the owner never configured.
 pub async fn fetch_text(
     url: &str, max_bytes: usize, timeout_secs: u64,
 ) -> Result<String, FetchError> {
-    let result = fetch_https(url, max_bytes, timeout_secs).await?;
-    Ok(String::from_utf8_lossy(&result.body).to_string())
+    let body = crate::fetch::fetch_bytes_async(
+        url.to_string(),
+        crate::fetch::FetchOpts::new(max_bytes as u64, timeout_secs)
+            .no_redirects(),
+    ).await.map_err(|e| {
+        if e.contains("redirect") {
+            FetchError::Blocked(e)
+        } else if let Some(code) = e.split("HTTP ").nth(1)
+            .and_then(|t| t.split_whitespace().next())
+            .and_then(|c| c.parse::<u16>().ok())
+        {
+            FetchError::Http(code)
+        } else if e.contains("larger than") {
+            FetchError::TooLarge
+        } else {
+            FetchError::Transport(e)
+        }
+    })?;
+    Ok(String::from_utf8_lossy(&body).to_string())
 }
 
 // ------------------------------------------------------- atomic installs

@@ -1,6 +1,6 @@
 #!/bin/sh
 cd "$(dirname "$0")" || exit 1
-chmod +x ./rcub 2>/dev/null
+[ -x ./rcub ] || chmod +x ./rcub 2>/dev/null
 while true; do
   ./rcub "$@"
   code=$?

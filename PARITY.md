@@ -749,3 +749,19 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   tops, MCUB inline callback dispatch + wait_inline_id resolver,
   heroku clone identity normalization.
 - Update success 🎉, .compats emoji refreshed. Version 2.4.28.
+
+## Round 2027-01-01: MCUB testing port + restart speed (2.4.29)
+
+- Ported from MCUB-fork testing (21 commits): call.form snapshot
+  on InlineCall, answerInlineQuery pre-send connect retry
+  (curl exit 6/7 only), tg-emoji preservation pinned, BotFather
+  limit/prompt gates, repository no-redirect fetch, zip restore
+  quotas/symlink refusal, web X-Frame-Options/Referrer-Policy,
+  RCUB_AUTO_GENERATE_TOKEN, constant-time sha compares.
+  Not applicable: aiogram removal, CI, upstream tests.
+- Restart: langpack section cache, restart edit/log send off
+  boot path (spawn), update restart grace 1.2s -> 400ms,
+  [boot] rust timing line, run.sh chmod only when needed.
+- Honest remainder: native mcub modules still pull hikka compat
+  (mcub compat reads shared hikka objects at load).
+- Version 2.4.29.

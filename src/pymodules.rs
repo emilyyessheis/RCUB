@@ -1661,7 +1661,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.28"
+_VERSION = "2.4.29"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -7906,6 +7906,30 @@ def _messages_from_result(result, collector=None):
                         for m in (result or [])) if e is not None]
 
 
+def _form_snapshot(units, unit_id, message_id=None):
+    """Form metadata exposed identically on InlineMessage, BotMessage
+    and InlineCall (MCUB-fork testing c3dbb75): a copy of the unit
+    dict (text/buttons/chat/message_id/form/...) plus uid/id/message/
+    top_msg_id defaults. Explicit uid in the unit wins; unknown or
+    expired unit -> {} (never a half-filled dict). Mutating the
+    snapshot does not touch the stored unit."""
+    if not unit_id or not isinstance(units, dict) \
+            or unit_id not in units:
+        return {}
+    unit = units.get(unit_id)
+    if not isinstance(unit, dict):
+        return {}
+    form = dict(unit)
+    form.setdefault("uid", unit_id)
+    form.setdefault("id", unit_id)
+    if message_id is None:
+        message_id = form.get("message_id")
+    form.setdefault("message", message_id)
+    if form.get("top_msg_id") is None:
+        form["top_msg_id"] = message_id
+    return form
+
+
 class InlineMessage(Event):
     """Inline form / callback call. answer() is the callback toast,
     edit() edits the form in place, delete() removes it."""
@@ -7923,8 +7947,12 @@ class InlineMessage(Event):
         self._answered = False
         # Elys InlineMessage surface: .form dict, ._units,
         # .inline_manager, .original_call on callback calls.
-        self.form = {"id": unit_id} if unit_id else {}
+        # .form is the full unit snapshot (uid/id/message/top_msg_id
+        # + text/chat/buttons/form) on messages AND callback calls
+        # alike; InlineCall/BotInlineCall inherit this __init__.
         self._units = _INLINE._units if "_INLINE" in globals() else {}
+        self.form = _form_snapshot(
+            self._units, unit_id, self.id or None)
         self.inline_manager = globals().get("_INLINE")
         self._message = None
 
@@ -8278,7 +8306,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.28"})
+        url, headers={"User-Agent": "RCUB/2.4.29"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -9974,6 +10002,9 @@ _FSM_STATES = {}
 
 
 def _sanitise_text(text):
+    # <tg-emoji> is preserved (MCUB-fork testing PR #67 removed the
+    # strip that downgraded premium emoji to the fallback glyph);
+    # only the legacy <emoji> wrapper tags are dropped.
     text = _text_of(text).replace("\x00", "")
     return re.sub(r"</?emoji(?:\s[^>]*)?>", "", text)
 
@@ -10524,7 +10555,9 @@ class _InlineProxy:
             "message_id": getattr(message, "id", None),
             "top_msg_id": getattr(message, "topic_id", None),
             "current_index": 0, "form": form}
-        form_message.form = dict(self._units[form_id])
+        form_message.form = _form_snapshot(
+            self._units, form_id,
+            getattr(message, "id", None))
         on_unload = kwargs.get("on_unload")
         if callable(on_unload):
             _STATE.form_unload[form_id] = on_unload
@@ -17099,6 +17132,7 @@ def _utils_check_url(url):
 
 
 def _utils_sanitise_text(text, **kwargs):
+    # Same as _sanitise_text: tg-emoji survives, <emoji> wrappers go.
     return re.sub(r"</?emoji(?:\s[^>]*)?>", "", str(text or ""))
 
 
@@ -24496,6 +24530,7 @@ mod tests {
             "elys.database",
             "register_elys_compat",
             "class InlineCall(InlineMessage):",
+            "def _form_snapshot",
             "class InlineQuery(InlineMessage):",
             "def _need_update",
             "def _ratelimit",

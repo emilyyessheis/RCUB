@@ -34,6 +34,12 @@ pub struct FetchOpts {
     pub timeout_secs: u64,
     pub headers: Vec<(String, String)>,
     pub user_agent: Option<String>,
+    /// Repository fetches (upstream repository.py
+    /// allow_redirects=False): any 3xx is an error, so a repo URL
+    /// cannot bounce the fetch to a different host than the one
+    /// the owner configured. Direct module/update downloads keep
+    /// manual re-validated redirects.
+    pub no_redirects: bool,
 }
 
 impl Default for FetchOpts {
@@ -44,6 +50,7 @@ impl Default for FetchOpts {
             timeout_secs: 30,
             headers: Vec::new(),
             user_agent: None,
+            no_redirects: false,
         }
     }
 }
@@ -54,6 +61,10 @@ impl FetchOpts {
     }
     pub fn allow_http(mut self) -> Self {
         self.allow_http = true;
+        self
+    }
+    pub fn no_redirects(mut self) -> Self {
+        self.no_redirects = true;
         self
     }
 }
@@ -486,6 +497,12 @@ pub fn fetch_to_file(url: &str, path: &Path, opts: &FetchOpts) -> Result<(), Str
                 return Ok(());
             }
             301 | 302 | 303 | 307 | 308 if !redirect.is_empty() => {
+                if opts.no_redirects {
+                    return Err(format!(
+                        "redirect from {} is not allowed for this fetch",
+                        validated.host
+                    ));
+                }
                 if hop == 5 {
                     return Err("too many redirects".into());
                 }
@@ -635,6 +652,13 @@ mod tests {
 
     fn v4(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    #[test]
+    fn no_redirects_opt_is_opt_in() {
+        assert!(!FetchOpts::default().no_redirects);
+        assert!(FetchOpts::new(1024, 5).no_redirects().no_redirects);
     }
 
     #[test]

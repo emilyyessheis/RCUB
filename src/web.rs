@@ -316,7 +316,7 @@ impl Response {
             503 => "Service Unavailable", _ => "Status",
         };
         let mut out = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nServer: RCUB\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\nServer: RCUB\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n",
             self.status, reason, self.content_type, self.body.len(),
             if keep_alive { "keep-alive" } else { "close" },
         ).into_bytes();
@@ -4076,8 +4076,45 @@ fn panel_auth(token: &Option<String>) -> Auth {
                 .filter(|v| !v.is_empty())
             {
                 Some(token) => Auth::from_token(Some(token)),
-                None => Auth::from_hash(config.get("web_panel_token_hash")
-                    .and_then(|v| v.as_str()).map(|v| v.to_string())),
+                None => {
+                    let auth = Auth::from_hash(
+                        config.get("web_panel_token_hash")
+                            .and_then(|v| v.as_str()).map(|v| v.to_string()));
+                    if auth.enabled() {
+                        return auth;
+                    }
+                    // 0276ad5: opt-in auto-generate a panel token at
+                    // startup instead of serving unauthenticated.
+                    // Only the hash is saved; token printed once.
+                    let auto = ["RCUB_AUTO_GENERATE_TOKEN",
+                                "MCUB_AUTO_GENERATE_TOKEN"]
+                        .iter()
+                        .filter_map(|k| std::env::var(k).ok())
+                        .any(|v| matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"));
+                    if !auto {
+                        return auth;
+                    }
+                    let token = generate_token();
+                    let mut config = read_config_raw();
+                    if let Some(obj) = config.as_object_mut() {
+                        obj.remove("web_panel_token");
+                        obj.insert("web_panel_token_hash".into(),
+                                   json!(hash_token(&token)));
+                    }
+                    match write_config(&config) {
+                        Ok(()) => {
+                            println!("Web panel token: {token}");
+                            Auth::from_token(Some(&token))
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "web panel token auto-generate failed: {e}");
+                            auth
+                        }
+                    }
+                }
             }
         }
     }
@@ -4643,6 +4680,20 @@ mod tests {
         assert!(!by_hash.check_token(hash_token("s3cret").as_str()));
         // No token configured: auth disabled, everything passes (original).
         assert!(Auth::default().check_request(&req("GET /api/status HTTP/1.1\r\n\r\n")));
+    }
+
+    #[test]
+    #[test]
+    fn security_headers_on_every_response() {
+        let out = String::from_utf8(
+            Response::json(200, &json!({"ok": true})).serialize(false, false))
+            .unwrap();
+        for header in ["X-Content-Type-Options: nosniff",
+                       "X-Frame-Options: DENY",
+                       "Referrer-Policy: no-referrer",
+                       "Cache-Control: no-store"] {
+            assert!(out.contains(header), "missing {header}: {out}");
+        }
     }
 
     #[test]

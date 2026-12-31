@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.28";
+pub const VERSION: &str = "2.4.29";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -7411,7 +7411,11 @@ fn verify_sidecar(archive: &Path) -> Option<bool> {
         .or_else(|_| std::fs::read_to_string(archive.with_extension("tar.gz.sha256")))
         .ok()?;
     let expected = text.split_whitespace().next()?;
-    Some(sha256_file(archive).as_deref() == Some(expected))
+    Some(sha256_file(archive)
+        .map(|actual| crate::web::constant_time_eq(
+            &actual.to_ascii_lowercase(),
+            &expected.to_ascii_lowercase()))
+        .unwrap_or(false))
 }
 
 fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
@@ -7509,7 +7513,9 @@ fn restore_cmd(name: &str, args: &str, prefix: &str, lang: &str) -> String {
             std::fs::read_to_string(sidecar)
                 .ok()
                 .and_then(|t| t.split_whitespace().next().map(|s| s.to_string()))
-                .map(|expected| sha256_hex(&plain) == expected)
+                .map(|expected| crate::web::constant_time_eq(
+                    &sha256_hex(&plain),
+                    &expected.to_ascii_lowercase()))
         };
         if sha_ok == Some(false) {
             let _ = std::fs::remove_file(&decrypted);
@@ -7564,6 +7570,44 @@ fn tar_entry_unsafe(names: &str, verbose: &str) -> Option<String> {
     None
 }
 
+/// Zip listing for restore: names plus a quota verdict line.
+/// Upstream archive.py caps module archives at 500 files /
+/// 64 MiB; a userbot backup is bigger, so the same caps as the
+/// tar path apply (20_000 entries / 2 GiB unpacked), plus
+/// symlink rejection (external_attr unix mode).
+const ZIP_LIST_PY: &str = "import sys,zipfile,stat\n\
+zf=zipfile.ZipFile(sys.argv[1])\n\
+infos=zf.infolist()\n\
+total=sum(i.file_size for i in infos)\n\
+bad=[i.filename for i in infos if stat.S_ISLNK(i.external_attr>>16)]\n\
+print('\\n'.join(i.filename for i in infos))\n\
+if len(infos)>20000 or total>2*1024**3 or bad:\n\
+    print('__RCUB_UNSAFE__ '+(bad[0] if bad else 'archive too large'))\n";
+
+/// Zip extraction with the same quotas enforced while writing
+/// (header file_size can lie), traversal and symlink entries
+/// refused. Never extractall().
+const ZIP_EXTRACT_PY: &str = "import sys,zipfile,stat,os\n\
+zf=zipfile.ZipFile(sys.argv[1]); root=os.path.realpath(sys.argv[2])\n\
+infos=zf.infolist()\n\
+assert len(infos)<=20000, 'too many entries'\n\
+total=0\n\
+for i in infos:\n\
+    name=i.filename\n\
+    assert not stat.S_ISLNK(i.external_attr>>16), 'symlink: '+name\n\
+    dest=os.path.realpath(os.path.join(root,name))\n\
+    assert dest==root or dest.startswith(root+os.sep), 'unsafe: '+name\n\
+    if name.endswith('/'):\n\
+        os.makedirs(dest,exist_ok=True); continue\n\
+    os.makedirs(os.path.dirname(dest),exist_ok=True)\n\
+    with zf.open(i) as src, open(dest,'wb') as out:\n\
+        while True:\n\
+            chunk=src.read(65536)\n\
+            if not chunk: break\n\
+            total+=len(chunk)\n\
+            assert total<=2*1024**3, 'archive too large'\n\
+            out.write(chunk)\n";
+
 fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
     if verify_sidecar(archive) == Some(false) {
         return format!(
@@ -7578,7 +7622,7 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
         run_capture_stdin(
             "python3",
             &["-", archive.to_str().unwrap_or("")],
-            Some(b"import sys,zipfile\nprint('\\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))\n"),
+            Some(ZIP_LIST_PY.as_bytes()),
             Duration::from_secs(30),
         )
     } else {
@@ -7602,7 +7646,10 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
                 tr2(lang, "Не удалось проверить состав архива", "Could not inspect archive entries")),
         }
     };
-    if let Some(e) = tar_entry_unsafe(&entries, &verbose) {
+    let zip_unsafe = entries.lines()
+        .find_map(|l| l.strip_prefix("__RCUB_UNSAFE__ "))
+        .map(|s| s.to_string());
+    if let Some(e) = zip_unsafe.or_else(|| tar_entry_unsafe(&entries, &verbose)) {
         return format!(
             "❌ {} <code>{}</code>",
             tr2(lang, "Опасный путь в архиве:", "Unsafe path in archive:"),
@@ -7617,7 +7664,7 @@ fn restore_archive(archive: &Path, apply: bool, lang: &str) -> String {
         run_capture_stdin(
             "python3",
             &["-", archive.to_str().unwrap_or(""), staging.to_str().unwrap_or("")],
-            Some(b"import sys,zipfile\nzipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\n"),
+            Some(ZIP_EXTRACT_PY.as_bytes()),
             Duration::from_secs(60),
         )
     } else {
@@ -7733,11 +7780,14 @@ fn schedule_restart() {
     if std::env::var("RCUB_UPDATE_RESTART").as_deref() == Ok("0") {
         return;
     }
-    // Grace for main.rs: final progress edit + restart-context
-    // write happen after the handler returns (async channel);
-    // 300 ms could exit before the edit lands, 1.2 s is safe.
+    // Grace for main.rs: it now writes the restart context
+    // BEFORE the final progress edit and bounds that edit with a
+    // 350 ms timeout, so the context (the part that must survive)
+    // is on disk synchronously after the handler returns and the
+    // edit is best-effort (the post-reboot success edit overwrites
+    // it anyway). 400 ms covers channel drain + context write.
     std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(400));
         crate::inline::kill_bot_api_children();
         std::process::exit(42);
     });
@@ -8251,7 +8301,9 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, _pinned_rel
     if !expected_sha.trim().is_empty() {
         flow.active("verify");
         let actual = sha256_file(&download).unwrap_or_default();
-        if !actual.eq_ignore_ascii_case(expected_sha.trim()) {
+        if !crate::web::constant_time_eq(
+            &actual.to_ascii_lowercase(),
+            &expected_sha.trim().to_ascii_lowercase()) {
             cleanup(&dir);
             return flow.fail("verify", format!(
                 "{} <b>SHA256 {}</b>\n<code>{}</code>", tg_href("5388785832956016892", "❌"),
@@ -11046,6 +11098,14 @@ mod tests {
             "lrwxrwxrwx 0/0 0 2026-01-01 00:00 evil -> /data/data\n").is_some());
         assert!(tar_entry_unsafe("../evil\n", "").is_some());
         assert!(tar_entry_unsafe("/abs\n", "").is_some());
+        // Zip restore scripts enforce quotas + symlink rejection
+        // and never fall back to extractall().
+        for script in [ZIP_LIST_PY, ZIP_EXTRACT_PY] {
+            assert!(script.contains("20000"), "{script}");
+            assert!(script.contains("2*1024**3"), "{script}");
+            assert!(script.contains("S_ISLNK"), "{script}");
+            assert!(!script.contains("extractall"), "{script}");
+        }
     }
     #[test]
     fn update_flow_single_stage_masked_href_and_restart_text() {

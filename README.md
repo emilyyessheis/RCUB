@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.28-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.29-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,21 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.29
+
+- **MCUB-fork `testing` ported**: `call.form` metadata on inline
+  button callbacks, one safe retry of `answerInlineQuery` on
+  pre-send connection failure, tg-emoji preserved in forms,
+  BotFather limit/prompt gates during inline-bot provisioning,
+  repository fetches refuse redirects, zip backup restore gets
+  quotas + symlink/traversal refusal, web panel security
+  headers, optional auto-generated panel token
+  (`RCUB_AUTO_GENERATE_TOKEN=1`), constant-time digest compares.
+- **Restart even faster**: langpacks cached (no YAML re-parse per
+  string lookup), restart-success edit and log-chat send moved
+  off the boot path, update restart delay 1.2s -> 400ms,
+  `[boot] rust:` timing line next to the Python one.
 
 ## What's new in 2.4.28
 

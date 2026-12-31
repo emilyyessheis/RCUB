@@ -3626,6 +3626,23 @@ pub struct BotApiClient {
     timeout_secs: u64,
 }
 
+/// True when a Bot API transport failure provably happened before
+/// the request was sent, so replaying the POST cannot duplicate it
+/// (MCUB-fork testing c3dbb75 `ClientConnectorError` retry): curl
+/// exit 6 (couldn't resolve host) and 7 (failed to connect).
+/// TLS errors (35/51/60), timeouts (28), empty replies (52) and
+/// receive failures (56) are ambiguous or fatal — never retried.
+pub fn is_pre_send_connect_error(error: &InlineError) -> bool {
+    let InlineError::Transport(message) = error else {
+        return false;
+    };
+    let Some(rest) = message.split("curl exit Some(").nth(1) else {
+        return false;
+    };
+    let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    matches!(code.as_str(), "6" | "7")
+}
+
 /// `editMessageText` params (pure, testable): `keyboard: None` omits
 /// `reply_markup` (buttons stay), `Some(empty)` emits the explicit empty
 /// markup (buttons removed).
@@ -3989,16 +4006,41 @@ impl BotApiClient {
         };
         let results: Vec<Value> =
             results.iter().map(sanitize_inline_results).collect();
-        match self.call("answerInlineQuery", build(results.clone())).await {
-            Err(InlineError::Api { description, .. })
-                if description.to_ascii_lowercase().contains("can't parse")
-                    || description.to_ascii_lowercase().contains("parse entities") =>
-            {
-                let plain: Vec<Value> =
-                    results.iter().map(plainify_inline_results).collect();
-                self.call("answerInlineQuery", build(plain)).await
+        // MCUB-fork testing c3dbb75: one retry after 0.3 s when the
+        // connection failed BEFORE the request could be sent (curl
+        // resolve/connect errors); never replay after an ambiguous
+        // read/timeout error, never retry TLS failures. The
+        // parse-entities fallback (plain texts, no parse_mode)
+        // stays in the same loop, so connect-retry -> parse-error
+        // still lands on the plain payload.
+        let mut payload = build(results.clone());
+        let mut retried_connection = false;
+        let mut plainified = false;
+        loop {
+            match self.call("answerInlineQuery", payload.clone()).await {
+                Err(error) if is_pre_send_connect_error(&error) => {
+                    if retried_connection {
+                        return Err(error);
+                    }
+                    retried_connection = true;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                Err(InlineError::Api { description, .. })
+                    if !plainified
+                        && (description
+                            .to_ascii_lowercase()
+                            .contains("can't parse")
+                            || description
+                                .to_ascii_lowercase()
+                                .contains("parse entities")) =>
+                {
+                    plainified = true;
+                    let plain: Vec<Value> =
+                        results.iter().map(plainify_inline_results).collect();
+                    payload = build(plain);
+                }
+                other => return other,
             }
-            other => other,
         }
     }
 
@@ -7727,16 +7769,68 @@ pub fn parse_botfather_token_reply(text: &str) -> Option<(String, Option<String>
 /// too-many-bots limit (checked before generic sorry/invalid, like the
 /// original), `Some("BOTFATHER_ERROR")` for other rejections.
 pub fn botfather_error_kind(text: &str) -> Option<&'static str> {
-    let lowered = text.to_ascii_lowercase();
+    // MCUB-fork testing 9402bc6 `_botfather_error`: bot-limit
+    // phrasings first (incl. Russian), then generic rejections.
+    // Word-ish matching for the generic set so a "Done!" text
+    // mentioning e.g. "errors" in passing is not a rejection.
+    let lowered = text.to_lowercase().replace('\u{2019}', "'");
     if lowered.contains("can't add more than")
-        || (lowered.contains("sorry") && lowered.contains("delete one of your bots"))
+        || lowered.contains("cannot add more than")
+        || lowered.contains("delete one of your bots")
+        || lowered.contains("too many bots")
+        || lowered.contains("лимит ботов")
     {
         return Some("BOT_LIMIT");
     }
-    if lowered.contains("sorry") || lowered.contains("invalid") || lowered.contains("error") {
+    let generic = [
+        "sorry",
+        "invalid",
+        "error",
+        "already taken",
+        "too many attempts",
+    ];
+    let has_word = |word: &str| {
+        lowered.match_indices(word).any(|(index, _)| {
+            let before_ok = lowered[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after_ok = lowered[index + word.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+            before_ok && after_ok
+        })
+    };
+    if generic.iter().any(|word| has_word(word)) {
         return Some("BOTFATHER_ERROR");
     }
     None
+}
+
+/// Does a BotFather reply look like the expected next prompt?
+/// `kind`: "name" (after /newbot) or "username" (after the display
+/// name). Substring match on the lowered reply, EN + RU phrasings
+/// from MCUB-fork testing 9402bc6; anything else means the dialog
+/// desynced and provisioning must stop instead of sending the next
+/// step into the wrong prompt.
+pub fn botfather_prompt_matches(kind: &str, text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    let needles: &[&str] = match kind {
+        "name" => &[
+            "name for",
+            "call it",
+            "call your bot",
+            "choose a name",
+            "choose name",
+            "назовём",
+            "назовем",
+            "имя для",
+        ],
+        "username" => &["username", "user name", "имя пользователя", "юзернейм"],
+        _ => return true,
+    };
+    needles.iter().any(|needle| lowered.contains(needle))
 }
 
 /// Exact BotFather configure sequence (`_configure_bot_via_botfather`):
@@ -8028,12 +8122,64 @@ pub async fn botfather_wait_reply(
     }
 }
 
+/// One BotFather dialog step (MCUB-fork testing 9402bc6
+/// `_send_botfather_step`): send, then wait for a FRESH incoming
+/// reply (id > sent id, never our own message) before advancing.
+/// A classified rejection (bot limit / invalid / already taken),
+/// an unexpected prompt, or a timeout stops the dialog — the next
+/// step is never sent into the wrong prompt. `Ok(reply_id)` on the
+/// expected prompt; `Err(reason)` where reason is "BOT_LIMIT" or a
+/// human-readable stop reason (reply text itself is not echoed:
+/// it may carry a token).
+async fn botfather_send_step(
+    client: &grammers_client::Client,
+    botfather: grammers_session::types::PeerRef,
+    text: &str,
+    prompt_kind: Option<&str>,
+    timeout_secs: u64,
+) -> Result<i32, String> {
+    let sent_id = botfather_send(client, botfather, text)
+        .await
+        .map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let replies = botfather_replies_since(client, botfather, sent_id, 8)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !replies.is_empty() {
+            let last_id = replies.iter().map(|(id, _)| *id).max().unwrap_or(sent_id);
+            let response = replies
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(kind) = botfather_error_kind(&response) {
+                return Err(if kind == "BOT_LIMIT" {
+                    "BOT_LIMIT".to_string()
+                } else {
+                    "BotFather rejected the request".to_string()
+                });
+            }
+            if let Some(kind) = prompt_kind {
+                if !botfather_prompt_matches(kind, &response) {
+                    return Err("Unexpected BotFather prompt".to_string());
+                }
+            }
+            return Ok(last_id);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Timed out waiting for BotFather response".to_string());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Original `_create_via_botfather`: `/newbot` → display name → username,
 /// then wait for the token reply. Only messages after the username was
 /// sent are considered, so old "Done!" replies are never picked up.
-/// Each step waits for BotFather's reply before sending the next one
-/// (the original slept a blind second; waiting is strictly safer and
-/// still proceeds on a step timeout).
+/// Each step is gated on BotFather's fresh reply matching the
+/// expected prompt (testing 9402bc6); a limit/rejection/desync
+/// stops provisioning instead of blindly continuing.
 pub async fn create_bot_via_botfather(
     client: &grammers_client::Client,
     display_name: &str,
@@ -8050,15 +8196,27 @@ pub async fn create_bot_via_botfather(
         Err(e) => return BotProvisionResult::err(e.to_string(), true),
     };
     let flow: InlineResult<BotProvisionResult> = async {
-        let newbot_msg_id = botfather_send(client, botfather, "/newbot").await?;
-        let _ = botfather_wait_reply(client, botfather, newbot_msg_id, step_timeout_secs).await?;
-        let name_msg_id = botfather_send(client, botfather, display_name).await?;
-        let _ = botfather_wait_reply(client, botfather, name_msg_id, step_timeout_secs).await?;
+        for (message, prompt) in
+            [("/newbot", "name"), (display_name, "username")]
+        {
+            if let Err(reason) = botfather_send_step(
+                client,
+                botfather,
+                message,
+                Some(prompt),
+                step_timeout_secs,
+            )
+            .await
+            {
+                let manual = reason != "BOT_LIMIT";
+                return Ok(BotProvisionResult::err(reason, manual));
+            }
+        }
         let username_msg_id = botfather_send(client, botfather, &username).await?;
         // _wait_for_bot_token: poll fresh replies until token+username,
         // a classified error, or the overall timeout.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-        let mut seen_id = username_msg_id.max(newbot_msg_id);
+        let mut seen_id = username_msg_id;
         loop {
             let replies = botfather_replies_since(client, botfather, seen_id, 8).await?;
             for (id, text) in replies {
@@ -8069,17 +8227,25 @@ pub async fn create_bot_via_botfather(
                     }
                     // A rejection with no token in it ends the flow; a
                     // "Done!" text never contains sorry/invalid/error.
+                    // Reply text is not echoed (may carry a token).
                     if parse_botfather_token_reply(&text).is_none() {
                         return Ok(BotProvisionResult::err(
-                            format!(
-                                "BotFather rejected the request: {}",
-                                text.chars().take(240).collect::<String>()
-                            ),
+                            "BotFather rejected the request",
                             true,
                         ));
                     }
                 }
                 if let Some((token, actual_username)) = parse_botfather_token_reply(&text) {
+                    // A token for a different bot than requested means
+                    // the dialog desynced; never adopt it silently.
+                    if let Some(actual) = &actual_username {
+                        if !actual.eq_ignore_ascii_case(&username) {
+                            return Ok(BotProvisionResult::err(
+                                "BotFather returned a different bot username",
+                                true,
+                            ));
+                        }
+                    }
                     return Ok(BotProvisionResult::ok(
                         token,
                         actual_username.unwrap_or_else(|| username.clone()),
@@ -8105,23 +8271,20 @@ pub async fn create_bot_via_botfather(
 
 /// Original `_configure_bot_via_botfather`: description + `/setinline`
 /// placeholder + `/setinlinefeedback` Enabled, waiting for BotFather's
-/// reply after every step. A step timeout is not fatal (the original
-/// logs and continues); a send failure is.
+/// fresh reply after every step. A rejection or step timeout stops
+/// the sequence (testing 9402bc6) instead of sending the remaining
+/// steps into a desynced dialog; the caller treats configure as
+/// best-effort.
 pub async fn configure_bot_via_botfather(
     client: &grammers_client::Client,
     username: &str,
     step_timeout_secs: u64,
 ) -> InlineResult<()> {
     let botfather = resolve_botfather(client).await?;
-    let mut last_id = 0;
     for step in botfather_configure_steps(username) {
-        let sent_id = botfather_send(client, botfather, &step).await?;
-        let since = sent_id.max(last_id);
-        if let Some((id, _)) =
-            botfather_wait_reply(client, botfather, since, step_timeout_secs).await?
-        {
-            last_id = id;
-        }
+        botfather_send_step(client, botfather, &step, None, step_timeout_secs)
+            .await
+            .map_err(InlineError::Transport)?;
     }
     Ok(())
 }
@@ -9505,6 +9668,67 @@ mod tests {
             Some("BOTFATHER_ERROR")
         );
         assert_eq!(botfather_error_kind("Done!"), None);
+        // testing 9402bc6 phrasings.
+        assert_eq!(
+            botfather_error_kind("Sorry, you cannot add more than 20 bots."),
+            Some("BOT_LIMIT")
+        );
+        assert_eq!(
+            botfather_error_kind("Too many bots. Delete one of your bots first."),
+            Some("BOT_LIMIT")
+        );
+        assert_eq!(
+            botfather_error_kind("Достигнут лимит ботов"),
+            Some("BOT_LIMIT")
+        );
+        assert_eq!(
+            botfather_error_kind("Sorry, this username is already taken."),
+            Some("BOTFATHER_ERROR")
+        );
+        assert_eq!(
+            botfather_error_kind("Too many attempts, try later."),
+            Some("BOTFATHER_ERROR")
+        );
+        // Word boundaries: substrings inside other words don't count.
+        assert_eq!(botfather_error_kind("No errors were found. Done!"), None);
+        // Prompt gates.
+        assert!(botfather_prompt_matches(
+            "name",
+            "Alright, a new bot. How are we going to call it?"
+        ));
+        assert!(botfather_prompt_matches(
+            "username",
+            "Good. Now let's choose a username for your bot."
+        ));
+        assert!(!botfather_prompt_matches(
+            "username",
+            "Alright, a new bot. How are we going to call it?"
+        ));
+        assert!(botfather_prompt_matches("other", "anything"));
+    }
+
+    #[test]
+    fn pre_send_connect_error_classification() {
+        let transport = |code: i32| {
+            InlineError::Transport(format!(
+                "answerInlineQuery: curl exit Some({code}), body:  "
+            ))
+        };
+        // Resolve/connect failures: request never sent, safe retry.
+        assert!(is_pre_send_connect_error(&transport(6)));
+        assert!(is_pre_send_connect_error(&transport(7)));
+        // TLS, timeout, empty reply, recv failure: never replay.
+        for code in [28, 35, 47, 52, 56, 60] {
+            assert!(!is_pre_send_connect_error(&transport(code)), "{code}");
+        }
+        assert!(!is_pre_send_connect_error(&InlineError::Transport(
+            "spawn curl: No such file".into()
+        )));
+        assert!(!is_pre_send_connect_error(&InlineError::Api {
+            error_code: 400,
+            description: "Bad Request: can't parse entities".into(),
+            retry_after: None,
+        }));
     }
 
     #[test]
