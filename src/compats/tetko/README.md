@@ -1,6 +1,7 @@
 # tetko compat
 
-Status: **stable (100%)** — no beta label.
+Status: **stable** — no beta label. Not literal 100%: see
+known limits below (2.4.26 audit vs TETKO-UserBot clone).
 
 TETKO-UserBot (https://github.com/anhedonuya/TETKO-UserBot)
 tetko-compat 0.9.1 modules: `from core.tetko import Module,
@@ -38,3 +39,21 @@ test `tetko_compat_full_surface`.
 
 Loaded by the sidecar from `compats/tetko/compat.py` (written by
 Rust from `src/compats/tetko/`).
+
+2.4.26 audit: submodule re-exports completed
+(`module.ModuleConfig`, registry/loader error classes,
+`loader.is_mcub_module` real detector, kernel/dispatcher
+`Context/Registry/...`, inline `KeyboardButton*` TL types),
+`core.version.bump_version` real, `core.tetko.mcub_compat.*`
+honest tree with real `detector.is_mcub_module`.
+Known limits: `core.tetko.bot` (BotClient) and
+`core.tetko.log_handler` (TelegramLogHandler) are
+honest-missing; `mcub_compat` internals other than the
+detector are honest-missing (RCUB's own mcub compat is the
+implementation); `dispatcher.handle_message/handle_callback`
+and `kernel.start/stop/setup_mcub_inline` honestly raise
+(dispatch/lifecycle are RCUB-owned) instead of silently
+no-oping; `load_mcub_module` raises (install via `.im`).
+`core.version` is the TETKO kernel version, so MCUB modules
+reading `core.version.__version__` see the TETKO value
+(helpers `parse/InvalidVersion` are merged back).

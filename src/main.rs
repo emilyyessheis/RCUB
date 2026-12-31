@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.25";
+const VERSION: &str = "2.4.26";
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2591,7 +2591,7 @@ async fn install_module_source(
                 &[("description", &meta.description_for(lang))]);
     // Canonical name (# name: / class name) wins over file name.
     let canonical = meta.name.clone()
-        .filter(|n| loader::valid_stem(n));
+        .and_then(|n| loader::sanitize_stem(&n));
     if let Some(name) = &meta.name {
         if system::SYSTEM_MODULES.iter()
             .any(|m| m.eq_ignore_ascii_case(name))
@@ -2606,7 +2606,9 @@ async fn install_module_source(
                 "[iload] canonical name {name:?} is not a valid module name"));
         }
     }
-    let stem = canonical.clone().unwrap_or_else(|| stem_hint.to_string());
+    let stem = canonical.clone()
+        .or_else(|| loader::sanitize_stem(stem_hint))
+        .unwrap_or_else(|| stem_hint.to_string());
     if !loader::valid_stem(&stem) {
         log.add_key("log_critical",
                     &[("error", &format!("invalid module name {stem}"))]);
@@ -2910,11 +2912,12 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
         edit(msg, &reply_to_py).await;
         return;
     }
-    let stem = base[..base.len() - 3].to_string();
-    if !loader::valid_stem(&stem) {
+    // Names with -, spaces, dots, parens etc. install under a
+    // sanitized stem instead of failing with "Reply to a .py file".
+    let Some(stem) = loader::sanitize_stem(&base[..base.len() - 3]) else {
         edit(msg, &reply_to_py).await;
         return;
-    }
+    };
     if system::SYSTEM_MODULES.iter().any(|m| m.eq_ignore_ascii_case(&stem))
         && loader_cfg_bool("loader_protect_system")
     {
@@ -9800,6 +9803,17 @@ const RAW_SUPPORTED: &[(&str, &str)] = &[
     ("photos", "GetUserPhotosRequest"),
     ("photos", "UploadProfilePhotoRequest"),
     ("functions", "PingRequest"),
+    // Dragon core raw surface (sessionkiller/antipm/clear_notifs/
+    // admintool): authorizations, spam reports, participant
+    // history, mentions/reactions read, default banned rights.
+    ("account", "GetAuthorizationsRequest"),
+    ("account", "ResetAuthorizationRequest"),
+    ("channels", "DeleteParticipantHistoryRequest"),
+    ("channels", "ReportSpamRequest"),
+    ("messages", "EditChatDefaultBannedRightsRequest"),
+    ("messages", "ReadMentionsRequest"),
+    ("messages", "ReadReactionsRequest"),
+    ("messages", "ReportSpamRequest"),
 ];
 
 /// `_RAW_FIELDS` entries with no Rust arm yet. Empty since the
@@ -12231,6 +12245,119 @@ async fn execute_raw_action(
             }).await.map_err(err)?;
             Ok(raw_affected_history_json(affected))
         }
+        ("account", "GetAuthorizationsRequest") => {
+            let result = client
+                .invoke(&f::account::GetAuthorizations {})
+                .await.map_err(err)?;
+            let grammers_tl_types::enums::account::Authorizations::Authorizations(t) = result;
+            let authorizations: Vec<Json> = t.authorizations.iter().map(|a| {
+                let grammers_tl_types::enums::Authorization::Authorization(a) = a;
+                json!({
+                    "__raw__": true,
+                    "current": a.current,
+                    "official_app": a.official_app,
+                    "password_pending": a.password_pending,
+                    "encrypted_requests_disabled": a.encrypted_requests_disabled,
+                    "call_requests_disabled": a.call_requests_disabled,
+                    "unconfirmed": a.unconfirmed,
+                    "hash": a.hash,
+                    "device_model": a.device_model,
+                    "platform": a.platform,
+                    "system_version": a.system_version,
+                    "api_id": a.api_id,
+                    "app_name": a.app_name,
+                    "app_version": a.app_version,
+                    "date_created": a.date_created,
+                    "date_active": a.date_active,
+                    "ip": a.ip,
+                    "country": a.country,
+                    "region": a.region,
+                })
+            }).collect();
+            Ok(json!({
+                "__raw__": true,
+                "authorization_ttl_days": t.authorization_ttl_days,
+                "authorizations": authorizations,
+            }))
+        }
+        ("account", "ResetAuthorizationRequest") => {
+            let ok = client
+                .invoke(&f::account::ResetAuthorization {
+                    hash: raw_i64(action, "hash", 0),
+                })
+                .await.map_err(err)?;
+            Ok(json!(ok))
+        }
+        ("messages", "ReportSpamRequest") => {
+            let peer_ref = raw_peer(client, session, raw_kw(action, "peer")).await?;
+            let ok = client
+                .invoke(&f::messages::ReportSpam { peer: peer_ref.into() })
+                .await.map_err(err)?;
+            Ok(json!(ok))
+        }
+        ("channels", "ReportSpamRequest") => {
+            let channel_ref = raw_peer(client, session, raw_kw(action, "channel")).await?;
+            let participant_ref = raw_peer(
+                client, session, raw_kw(action, "participant"),
+            ).await?;
+            let ok = client
+                .invoke(&f::channels::ReportSpam {
+                    channel: raw_input_channel(&channel_ref),
+                    participant: participant_ref.into(),
+                    id: raw_int_list(raw_kw(action, "id"))
+                        .into_iter().map(|i| i as i32).collect(),
+                })
+                .await.map_err(err)?;
+            Ok(json!(ok))
+        }
+        ("channels", "DeleteParticipantHistoryRequest") => {
+            let channel_ref = raw_peer(client, session, raw_kw(action, "channel")).await?;
+            let participant_ref = raw_peer(
+                client, session, raw_kw(action, "participant"),
+            ).await?;
+            let affected = client
+                .invoke(&f::channels::DeleteParticipantHistory {
+                    channel: raw_input_channel(&channel_ref),
+                    participant: participant_ref.into(),
+                })
+                .await.map_err(err)?;
+            Ok(raw_affected_history_json(affected))
+        }
+        ("messages", "ReadMentionsRequest") => {
+            let peer_ref = raw_peer(client, session, raw_kw(action, "peer")).await?;
+            let affected = client
+                .invoke(&f::messages::ReadMentions {
+                    peer: peer_ref.into(),
+                    top_msg_id: raw_i64_opt(action, "top_msg_id")
+                        .filter(|i| *i != 0).map(|i| i as i32),
+                })
+                .await.map_err(err)?;
+            Ok(raw_affected_history_json(affected))
+        }
+        ("messages", "ReadReactionsRequest") => {
+            let peer_ref = raw_peer(client, session, raw_kw(action, "peer")).await?;
+            let affected = client
+                .invoke(&f::messages::ReadReactions {
+                    peer: peer_ref.into(),
+                    top_msg_id: raw_i64_opt(action, "top_msg_id")
+                        .filter(|i| *i != 0).map(|i| i as i32),
+                    saved_peer_id: None,
+                })
+                .await.map_err(err)?;
+            Ok(raw_affected_history_json(affected))
+        }
+        ("messages", "EditChatDefaultBannedRightsRequest") => {
+            let peer_ref = raw_peer(client, session, raw_kw(action, "peer")).await?;
+            let updates = client
+                .invoke(&f::messages::EditChatDefaultBannedRights {
+                    peer: peer_ref.into(),
+                    banned_rights: raw_banned_rights(
+                        raw_kw(action, "banned_rights"),
+                    ),
+                })
+                .await.map_err(err)?;
+            Ok(updates_json(client, updates))
+        }
         ("messages", "UnpinAllMessagesRequest") => {
             let peer_ref = raw_peer(client, session, raw_kw(action, "peer")).await?;
             let affected = client.invoke(&f::messages::UnpinAllMessages {
@@ -13218,6 +13345,107 @@ async fn bot_username(st: &State) -> Option<String> {
     st.ctx.bot_username.lock().await.clone()
 }
 
+
+/// Original MCUB "Open inline form..." status: while the inline
+/// query/click is in flight, a placeholder message with the langpack
+/// `kernel.open_inline_form` text (and the original custom emoji)
+/// sits in the chat; it is deleted once the form lands, and edited
+/// into `kernel.open_inline_form_error` when delivery fails outright.
+/// Disable with RCUB_OPEN_INLINE_FORM=0.
+fn open_inline_form_enabled() -> bool {
+    !matches!(
+        std::env::var("RCUB_OPEN_INLINE_FORM").as_deref(),
+        Ok("0") | Ok("false") | Ok("off") | Ok("no")
+    )
+}
+
+fn open_inline_form_html(lang: &str) -> String {
+    format!(
+        "<tg-emoji emoji-id=\"5204110240752110921\">🕳️</tg-emoji> {}",
+        loader::loader_section_str(lang, "kernel", "open_inline_form", &[])
+    )
+}
+
+fn open_inline_form_error_html(lang: &str, err: &str) -> String {
+    format!(
+        "<tg-emoji emoji-id=\"5465665476971471368\">❌</tg-emoji> {}",
+        loader::loader_section_str(
+            lang, "kernel", "open_inline_form_error",
+            &[("raw_tb", &esc(err))],
+        )
+    )
+}
+
+async fn delete_chat_message(
+    client: &Client,
+    st: &State,
+    chat_id: i64,
+    message_id: i32,
+) {
+    use grammers_tl_types::functions as f;
+    if api_gate("DeleteMessages").is_err() {
+        return;
+    }
+    let Ok(peer_ref) = resolve_peer_ref(
+        client, &st.ctx.session, &json!({"chat_id": chat_id}),
+    ).await else { return };
+    if peer_ref.id.kind() == PeerKind::Channel {
+        let channel: grammers_tl_types::enums::InputChannel = peer_ref.into();
+        let _ = client.invoke(&f::channels::DeleteMessages {
+            channel, id: vec![message_id],
+        }).await;
+    } else {
+        let _ = client.invoke(&f::messages::DeleteMessages {
+            revoke: true, id: vec![message_id],
+        }).await;
+    }
+}
+
+/// Send the "Open inline form..." placeholder; returns its message id.
+async fn send_open_inline_placeholder(
+    client: &Client,
+    st: &State,
+    chat_id: i64,
+    silent: bool,
+) -> Option<i32> {
+    if !open_inline_form_enabled() {
+        return None;
+    }
+    let lang = st.cfg.lock().await.language.clone();
+    let html = open_inline_form_html(&lang);
+    let peer_ref = resolve_peer_ref(
+        client, &st.ctx.session, &json!({"chat_id": chat_id}),
+    ).await.ok()?;
+    let mut spec = spec_from_json(
+        &json!({"html": html, "parse_mode": "html"}),
+        st.ctx.premium(), Some(&html),
+    );
+    spec.silent = silent;
+    let sent = send_spec(client, &st.ctx, peer_ref, &spec, None, None)
+        .await.ok()?;
+    sent.get("id").and_then(Json::as_i64).map(|id| id as i32)
+}
+
+async fn edit_open_inline_placeholder_error(
+    client: &Client,
+    st: &State,
+    chat_id: i64,
+    message_id: i32,
+    err: &str,
+) {
+    let lang = st.cfg.lock().await.language.clone();
+    let html = open_inline_form_error_html(&lang, err);
+    let Ok(peer_ref) = resolve_peer_ref(
+        client, &st.ctx.session, &json!({"chat_id": chat_id}),
+    ).await else { return };
+    let spec = spec_from_json(
+        &json!({"html": html, "parse_mode": "html"}),
+        st.ctx.premium(), Some(&html),
+    );
+    let _ = raw_edit(client, peer_ref, message_id, &spec, None, None, true)
+        .await;
+}
+
 /// Register + send a form into a chat. Returns true when the inline
 /// bot path delivered it, false on the plain-message fallback.
 async fn send_form(
@@ -13248,7 +13476,13 @@ async fn send_form_id(
     if !auto_send {
         return (true, form_id);
     }
+    let mut placeholder_id: Option<i32> = None;
+    let mut inline_err: Option<String> = None;
     if let Some(bot_name) = bot_username(st).await {
+        // Original MCUB: "Open inline form..." placeholder while the
+        // inline query/click runs; deleted when the form lands.
+        placeholder_id =
+            send_open_inline_placeholder(client, st, chat_id, silent).await;
         // Right after .restart polling may not be up yet; wait for
         // the first successful getUpdates (up to 20 s) instead of
         // burning the 5 form retries and dropping to plain fallback.
@@ -13320,8 +13554,16 @@ async fn send_form_id(
             Err(last_err)
         }.await;
         match sent {
-            Ok(()) => return (true, form_id),
-            Err(e) => eprintln!(" [inline] form {form_id} inline send failed ({e}); plain fallback"),
+            Ok(()) => {
+                if let Some(mid) = placeholder_id {
+                    delete_chat_message(client, st, chat_id, mid).await;
+                }
+                return (true, form_id);
+            }
+            Err(e) => {
+                eprintln!(" [inline] form {form_id} inline send failed ({e}); plain fallback");
+                inline_err = Some(e);
+            }
         }
     }
     if bot_username(st).await.is_none() {
@@ -13334,6 +13576,12 @@ async fn send_form_id(
         Ok(peer_ref) => peer_ref,
         Err(e) => {
             eprintln!(" [inline] form fallback peer: {e}");
+            if let Some(mid) = placeholder_id {
+                let err = inline_err.as_deref().unwrap_or(&e);
+                edit_open_inline_placeholder_error(
+                    client, st, chat_id, mid, err,
+                ).await;
+            }
             return (false, form_id);
         }
     };
@@ -13389,9 +13637,20 @@ async fn send_form_id(
     };
     match send_spec(client, &st.ctx, peer_ref, &spec, media, None).await {
         // Plain fallback delivered: callers may delete the command.
-        Ok(_) => (true, form_id),
+        Ok(_) => {
+            if let Some(mid) = placeholder_id {
+                delete_chat_message(client, st, chat_id, mid).await;
+            }
+            (true, form_id)
+        }
         Err(e) => {
             eprintln!(" [inline] form fallback send: {e}");
+            if let Some(mid) = placeholder_id {
+                let err = inline_err.as_deref().unwrap_or(&e);
+                edit_open_inline_placeholder_error(
+                    client, st, chat_id, mid, err,
+                ).await;
+            }
             (false, form_id)
         }
     }

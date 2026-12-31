@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.25-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.26-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,24 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.26
+
+- **Compats completed against upstream**: ataraxia/elys package
+  trees and identity, dragon `utils.*`/admin/raw bridge (all 24
+  upstream core modules import), hotaru enforcement + SDK
+  dispatcher semantics + whole-package assets, shared
+  allmodules/SecurityManager/database-assets, silent stubs replaced
+  by real implementations or honest errors, one broken compat no
+  longer kills the sidecar. Details and honest remainders:
+  [`PARITY.md`](PARITY.md).
+- **`.im` reply** installs modules whose file names contain `-`,
+  spaces, dots, parentheses etc. (sanitized stem) instead of
+  failing with "Reply to a .py file".
+- **Open inline form** like the original MCUB: a localized
+  "Open inline form..." placeholder while the form opens, removed
+  on delivery, edited into the error text on failure
+  (`RCUB_OPEN_INLINE_FORM=0` disables it).
 
 ## Install
 
