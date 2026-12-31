@@ -967,9 +967,10 @@ class NoContentChannel(Exception):
 
 
 class DragonModule:
-    """types.DragonModule marker (hikka/types.py): a module class
-    also inherits this to declare Dragon-compat mode. Carries the
-    localized class docs upstream defines."""
+    """types.DragonModule marker (hikka/types.py): upstream
+    marker class, kept so modules inheriting it still import.
+    RCUB no longer ships a Dragon-Userbot compat; this is only
+    the marker, it does not enable pyrogram modules."""
 
     strings = {"_cls_doc": "Module is running in compatibility "
                            "mode with Dragon, so it might be "
@@ -4647,6 +4648,20 @@ def _hh_inline_utils_attrs():
     }
 
 
+class _DragonCompatRemoved(types.ModuleType):
+    """hikka.compat.dragon after Dragon compat removal: import
+    works (upstream tree), touching anything raises ImportError
+    saying why, instead of a fake pyrogram surface."""
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        raise ImportError(
+            "Dragon-Userbot compat was removed from RCUB: "
+            "pyrogram modules no longer load (%s.%s)"
+            % (self.__name__, name))
+
+
 def _hh_register_extra_submodules(top, shared):
     """Honest submodules for one top (also mirrored under
     rcub_modules for relative imports)."""
@@ -4737,11 +4752,17 @@ def _hh_register_extra_submodules(top, shared):
         _make_module(prefix + ".web.core", Web=_HikkaWeb)
         _make_module(prefix + ".web.debugger",
                      WebDebugger=_WebDebugger)
-        _make_module(
-            prefix + ".compat.dragon",
-            DRAGON_EMOJI=(
-                "<emoji document_id=5375360100196163660>"
-                "🐲</emoji>"))
+        # Dragon-Userbot compat was removed from RCUB: keep the
+        # upstream module path importable, but any attribute
+        # access fails honestly instead of faking a pyrogram
+        # surface that is not there.
+        _dragon_mod = _DragonCompatRemoved(prefix + ".compat.dragon")
+        _dragon_mod.__file__ = "<rcub_sidecar %s>" % _dragon_mod.__name__
+        _dragon_mod.__package__ = prefix + ".compat"
+        sys.modules[_dragon_mod.__name__] = _dragon_mod
+        _compat_pkg = sys.modules.get(prefix + ".compat")
+        if _compat_pkg is not None:
+            _compat_pkg.dragon = _dragon_mod
         _make_module(prefix + ".compat.pyroproxy",
                      PyroProxyClient=_PyroProxyClient)
         _make_module(prefix + ".inline.form",

@@ -31,8 +31,10 @@ IS_*`, `main.CONFIG_PATH/SuperList/InteractiveAuthRequired/
 gen_port/IS_*`, `validators.ALLOWED_EMOJIS/
 ConfigAllowedTypes/LocalizedText`, database/pointers
 middleware + nested pointer classes + `NoAssetsChannel/
-NoContentChannel`, `compat.dragon.DRAGON_EMOJI`,
-`compat.pyroproxy.PyroProxyClient`, `web.debugger.
+NoContentChannel`, `compat.pyroproxy.PyroProxyClient`
+(`compat.dragon` stays importable but honest-errors on access:
+the Dragon-Userbot compat was removed from RCUB,
+`types.DragonModule` remains only as the upstream marker), `web.debugger.
 WebDebugger` (honest: no server), and the inline mixin
 submodules `inline.{form,gallery,list,query_gallery,events,
 bot_pm,token_obtainment}` delegating to the live inline
