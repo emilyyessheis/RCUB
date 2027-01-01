@@ -181,6 +181,11 @@ restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
 
+## What's new in 2.4.44
+
+- Ready in about a second: lifecycle ceiling 0.3s, module
+  top-level imports pre-imported in parallel.
+
 ## What's new in 2.4.43
 
 - Inline forms fixed: bot username no longer wiped at boot,

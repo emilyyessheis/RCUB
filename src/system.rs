@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.43";
+pub const VERSION: &str = "2.4.44";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -1320,9 +1320,6 @@ pub fn is_allow(role: &str, target: &str, chat_kind: &str, rules: &[Rule], now: 
             _ => matches!(role, "owner" | "sudo"),
         };
     }
-    if role == "admin" {
-        return true;
-    }
     let mut granted = false;
     for rule in rules {
         if rule.kind != "command" {
@@ -1338,7 +1335,7 @@ pub fn is_allow(role: &str, target: &str, chat_kind: &str, rules: &[Rule], now: 
             }
         }
     }
-    if matches!(role, "owner" | "sudo") {
+    if matches!(role, "owner" | "sudo" | "admin") {
         return true;
     }
     // Guests without a grant get nothing (original is_allow); the bot
@@ -11472,6 +11469,10 @@ mod tests {
         assert!(is_allow("owner", "guest:t", "chat", &[block], 1000));
         assert!(!is_allow("admin", "userbot:tsec", "chat", &[], 1000));
         assert!(is_allow("admin", "userbot:ping", "chat", &[], 1000));
+        let block_t = parse_rule(
+            &["userbot:t".into(), "--block".into()], false, 1000).unwrap();
+        assert!(!is_allow("admin", "userbot:t", "chat", &[block_t.clone()], 1000));
+        assert!(is_allow("owner", "userbot:t", "chat", &[block_t], 1000));
         assert!(!is_allow("sudo", "userbot:sec", "chat", &[], 1000));
         assert!(is_allow("owner", "userbot:sec", "chat", &[], 1000));
         // Scope + temp expiry.

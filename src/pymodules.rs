@@ -1913,7 +1913,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.43"
+_VERSION = "2.4.44"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8769,7 +8769,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.43"})
+        url, headers={"User-Agent": "RCUB/2.4.44"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -23578,13 +23578,42 @@ def _meta_payload(commands, event_types, errors):
 
 
 
+def _top_level_imports(code):
+    """Absolute top-level import roots of a module code object,
+    from IMPORT_NAME instructions (level is the LOAD_CONST two
+    instructions earlier; relative imports are skipped)."""
+    roots = []
+    try:
+        import dis
+        instrs = list(dis.get_instructions(code))
+    except Exception:
+        return roots
+    for i, ins in enumerate(instrs):
+        if ins.opname != "IMPORT_NAME" or not ins.argval:
+            continue
+        level = instrs[i - 2].argval if i >= 2 else 0
+        if level:
+            continue
+        root = str(ins.argval).split(".")[0]
+        if root and root not in roots:
+            roots.append(root)
+    return roots
+
+
 def _prefetch_module_codes(paths):
     """Read+compile every module file in parallel threads while
-    the main thread execs compats / waits on pip checks. Exec
+    the main thread execs compats / waits on pip checks, then
+    pre-import the modules' top-level imports in the same pool:
+    a heavy undeclared import (requests/PIL/aiohttp) otherwise
+    pays its whole import serially inside the exec loop, while
+    here imports overlap each other (IO-bound on Termux
+    storage) and the compat exec on the main thread. Exec
     itself stays sequential in file order (shared registries,
-    last-registration-wins); only IO+compile overlap. A failure
-    yields None and the exec loop re-reads, surfacing the real
-    error there."""
+    last-registration-wins). Import failures are swallowed:
+    the exec loop surfaces the real error with its
+    missing-import install retry. RCUB_PREIMPORT=0 disables.
+    A compile failure yields None and the exec loop re-reads,
+    surfacing the real error there."""
     def _one(path):
         try:
             with open(path, "rb") as fh:
@@ -23595,7 +23624,34 @@ def _prefetch_module_codes(paths):
         return dict(_one(path) for path in paths)
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
-        return dict(pool.map(_one, paths))
+        codes = dict(pool.map(_one, paths))
+        if os.environ.get("RCUB_PREIMPORT") != "0":
+            stems = {os.path.splitext(os.path.basename(p))[0]
+                     for p in paths}
+            roots = []
+            for code in codes.values():
+                if code is None:
+                    continue
+                for root in _top_level_imports(code):
+                    if root in stems or root in sys.modules \
+                            or root in _COMPAT_TOPS \
+                            or _is_framework_package(root):
+                        continue
+                    if root not in roots:
+                        roots.append(root)
+            def _imp(root):
+                try:
+                    importlib.import_module(root)
+                except Exception:
+                    pass
+            if roots:
+                # Imports are IO-bound (many small files on
+                # Termux storage); more workers than the
+                # compile pool overlap more of that IO.
+                with ThreadPoolExecutor(
+                        max_workers=min(8, len(roots))) as ipool:
+                    list(ipool.map(_imp, roots))
+        return codes
 
 
 def _preimport_packages(packages, skip_names=()):
@@ -24107,17 +24163,21 @@ async def _load_all():
     # whole "fully loaded" (and every command behind it) hostage
     # even though its commands were already registered. The wait
     # is adaptive: grace is the ceiling, but once no lifecycle
-    # has completed for a quiet window (0.12 s) the rest are
+    # has completed for a quiet window (0.04 s) the rest are
     # long-runners (network/sleep) and finish in the background
-    # instead of taxing every restart the full grace. Completion
-    # + slow modules are logged, and Rust refreshes meta on a
-    # delay so late registrations dispatch.
+    # instead of taxing every restart. The ceiling itself is
+    # 0.3 s: with completions trickling in (staggered network
+    # on_loads) the old 2 s ceiling was paid in full on every
+    # restart even though every command was already registered
+    # and dispatchable. Completion + slow modules are logged,
+    # and Rust refreshes meta early and often so late
+    # registrations dispatch.
     # RCUB_LIFECYCLE_GRACE=0 restores wait-for-all.
     try:
         _life_grace = float(
-            os.environ.get("RCUB_LIFECYCLE_GRACE") or 2)
+            os.environ.get("RCUB_LIFECYCLE_GRACE") or 0.3)
     except ValueError:
-        _life_grace = 2.0
+        _life_grace = 0.3
     _life_times = []
     _life_sem = asyncio.Semaphore(_life_parallel)
 
@@ -24210,7 +24270,7 @@ async def _load_all():
             _lifecycle_guarded(entry))
             for entry in _deferred_lifecycle]
         if _life_grace > 0:
-            _quiet = min(_life_grace, 0.12)
+            _quiet = min(_life_grace, 0.04)
             _start = time.perf_counter()
             _deadline = _start + _life_grace
             _last_done = _start
@@ -26734,6 +26794,52 @@ class Hung(ModuleBase):
         // Meta fingerprint: unchanged registry refresh is a no-op.
         assert!(!py.refresh_meta().await,
                 "unchanged meta must report no change");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_trickle_does_not_hold_ready() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("lifecycle-trickle");
+        let modules = base.join("modules_loaded");
+        // Staggered on_load completions: each completion used
+        // to reset the quiet window and the 2 s grace ceiling
+        // was paid in full. Default ceiling is now 0.3 s.
+        for n in 0..10 {
+            std::fs::write(
+                modules.join(format!("trickle{n}.py")),
+                format!(r#"
+import asyncio
+from core.lib.loader.module_base import ModuleBase, command
+class Trickle{n}(ModuleBase):
+    name = "Trickle{n}"
+    async def on_load(self):
+        await asyncio.sleep({:.2})
+    @command("trickle{n}cmd")
+    async def cmd(self, event):
+        await event.edit("ok{n}")
+"#, 0.15 * (n as f64 + 1.0)),
+            ).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let py = PyModules::start(base.to_str().unwrap())
+            .await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(2500),
+                "trickle boot took {elapsed:?}");
+        for n in 0..10 {
+            assert!(py.commands().contains(
+                        &format!("trickle{n}cmd")),
+                    "commands: {:?}", py.commands());
+        }
+        let out = py.dispatch("trickle9cmd", "", ".trickle9cmd",
+                              555, 777)
+            .await.expect("trickle9cmd output");
+        assert!(out.contains("ok9"), "got {out}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

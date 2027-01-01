@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.43";
+const VERSION: &str = "2.4.44";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -5605,8 +5605,15 @@ async fn async_main() -> R<()> {
     if st.py.is_some() {
         let st_meta = Arc::clone(&st);
         tokio::spawn(async move {
-            for secs in [4u64, 10, 20] {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
+            for secs in [0u64, 1, 2, 4, 8, 16] {
+                // Early and often: background lifecycle (0.3 s
+                // grace ceiling) registers late; fingerprint
+                // makes the unchanged refresh a no-op.
+                tokio::time::sleep(if secs == 0 {
+                    Duration::from_millis(400)
+                } else {
+                    Duration::from_secs(secs)
+                }).await;
                 if let Some(py) = &st_meta.py {
                     if py.refresh_meta().await {
                         sync_man_meta(&st_meta);
