@@ -1,0 +1,15 @@
+{
+  "hotfixes": [
+    {
+      "id": "2027-01-01-test",
+      "min_core_version": "2.4.33",
+      "channel": "fast",
+      "files": [
+        {
+          "path": "compats/mcub/version.py",
+          "sha256": "a2ec75127b838a6410eb37d0e61b651d4159457f07b50a4d74fc4f963f57f0e1"
+        }
+      ]
+    }
+  ]
+}
