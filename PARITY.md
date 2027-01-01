@@ -795,3 +795,15 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   mode, update loop intervals, elapsed, busy silence,
   notify/output_file replies, rich-card file embed, premium
   emoji downgrade, iterm reply_to.
+
+## Round 2027-01-01d: terminal double form + boot speed (2.4.32)
+
+- Rich terminal sent both rich and plain forms: rich form
+  delivered but inline id wait timed out at 5s, caller then
+  opened plain. FormDelivery states now forbid duplicate
+  fallback; late chosen_inline_result binds in background.
+- Module load: pip checks + code prefetch parallel with
+  compats, versioned specs dist-cached, prune after ready,
+  [boot] phase breakdown always.
+- Inline: spawned form answers, 4s+4s rich/plain budgets,
+  5s curl budget for answer calls.

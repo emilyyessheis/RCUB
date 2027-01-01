@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.31-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.32-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,23 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.32
+
+- **Terminal rich mode no longer sends two forms**: a
+  delivered (or possibly delivered) rich form is never
+  followed by a plain one; the inline id binds in the
+  background when chosen_inline_result arrives late, and
+  BOT_RESPONSE_TIMEOUT on the query retries instead of
+  dropping straight to plain.
+- **Faster module loading**: pip checks and module code
+  prefetch run in parallel with compat loading, versioned
+  dependency specs hit the dist cache, cache prune moved
+  after ready, and the [boot] line always shows the phase
+  breakdown (deps/exec/lifecycle/hotaru).
+- **Faster inline fallback**: form answers are spawned,
+  rich/plain budgets fit the query window, Bot API answer
+  calls get a 5s curl budget.
 
 ## What's new in 2.4.31
 

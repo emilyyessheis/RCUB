@@ -3669,12 +3669,16 @@ pub fn edit_message_text_params(
 /// Fixed curl argv for Bot API calls: no URL, no token, no payload
 /// (all three go through the stdin config below).
 fn bot_api_curl_args(timeout_secs: u64) -> Vec<String> {
+    // Connect gets a slice of the call budget, not a flat 10 s:
+    // a 5 s answerInlineQuery used to be able to burn its whole
+    // Telegram answer window (~10 s) in connect alone.
+    let connect_secs = (timeout_secs / 4).clamp(2, 10);
     vec![
         "-q".into(),
         "-sS".into(),
         "--http1.1".into(),
         "--connect-timeout".into(),
-        "10".into(),
+        connect_secs.to_string(),
         "--max-time".into(),
         timeout_secs.to_string(),
         "--config".into(),
@@ -3755,12 +3759,19 @@ impl BotApiClient {
         let mut attempt = 0;
         loop {
             attempt += 1;
+            let attempt_t0 = tokio::time::Instant::now();
             match self
                 .call_once(method, params.clone(), timeout_secs)
                 .await
             {
+                // Retry only fast failures (TLS EOF / connect
+                // reset): retrying a call that already burned
+                // its full timeout just multiplies the stall
+                // (getUpdates: 3 x 40 s blind before backoff).
                 Err(InlineError::Transport(_))
-                    if idempotent && attempt < 3 =>
+                    if idempotent && attempt < 3
+                        && attempt_t0.elapsed()
+                            < Duration::from_secs(5) =>
                 {
                     tokio::time::sleep(Duration::from_millis(
                         300 * attempt as u64,
@@ -3876,7 +3887,7 @@ impl BotApiClient {
             "allowed_updates": allowed_updates,
         });
         let result = self
-            .call_with_timeout("getUpdates", params, timeout_secs.saturating_add(15))
+            .call_with_timeout("getUpdates", params, timeout_secs.saturating_add(5))
             .await?;
         Ok(result.as_array().cloned().unwrap_or_default())
     }
@@ -3992,10 +4003,11 @@ impl BotApiClient {
         guest_query_id: &str,
         result: Value,
     ) -> InlineResult<Value> {
-        self.call(
+        self.call_with_timeout(
             "answerGuestQuery",
             json!({"guest_query_id": guest_query_id,
                    "result": sanitize_inline_results(&result)}),
+            5,
         )
         .await
     }
@@ -4057,7 +4069,11 @@ impl BotApiClient {
         let mut retried_connection = false;
         let mut plainified = false;
         loop {
-            match self.call("answerInlineQuery", payload.clone()).await {
+            match self
+                .call_with_timeout(
+                    "answerInlineQuery", payload.clone(), 5)
+                .await
+            {
                 Err(error) if is_pre_send_connect_error(&error) => {
                     if retried_connection {
                         return Err(error);
@@ -4097,7 +4113,8 @@ impl BotApiClient {
         if let Some(text) = text {
             params["text"] = json!(text.chars().take(200).collect::<String>());
         }
-        self.call("answerCallbackQuery", params).await
+        self.call_with_timeout("answerCallbackQuery", params, 5)
+            .await
     }
 
     pub async fn set_my_commands(&self, commands: &[(&str, &str)]) -> InlineResult<Value> {
@@ -4922,50 +4939,71 @@ async fn run_inline_bot_inner(
                 match shared.form_query_answer(&q.query, q.from_id) {
                     FormQueryAnswer::NotForm => {}
                     FormQueryAnswer::Allowed(result, Some(session)) => {
-                        // Rich form: MTProto answer as the bot account.
-                        // Plain Bot API article only as a logged
-                        // fallback when that really fails.
-                        // Bounded: a wedged MTProto bot session must
-                        // not hang the polling loop (see poll_bounded).
-                        // Inline queries expire in ~10 s anyway.
-                        let rich = poll_bounded(
-                            Duration::from_secs(8),
-                            shared.answer_rich_form_query(&q.id, &session),
-                        )
-                        .await;
-                        match rich {
-                            Some(Ok(())) => {}
-                            other => {
-                                let why = match other {
-                                    Some(Err(e)) => e.to_string(),
-                                    _ => "MTProto answer timed out after 8s".into(),
-                                };
-                                eprintln!(
-                                    " [inline] rich form {} MTProto answer failed ({why}); plain article fallback",
-                                    session.id
-                                );
-                                let _ = poll_bounded(
-                                    Duration::from_secs(10),
-                                    client.answer_inline_query(
-                                        &q.id, vec![result], 0, true, None,
-                                    ),
-                                )
-                                .await;
+                        // Answer in a spawned task: a slow rich
+                        // answer (file upload, wedged MTProto
+                        // session) must not stall getUpdates for
+                        // every later query/callback behind it —
+                        // that stall is what turned one slow form
+                        // into BOT_RESPONSE_TIMEOUT for the next.
+                        let shared = shared.clone();
+                        let client = client.clone();
+                        let query_id = q.id.clone();
+                        tokio::spawn(async move {
+                            // Rich form: MTProto answer as the bot
+                            // account. Plain Bot API article only
+                            // as a logged fallback when that really
+                            // fails. Bounded well inside the ~10 s
+                            // inline-query window: rich 4 s, then
+                            // plain 4 s, never 8+10 past expiry.
+                            let rich = poll_bounded(
+                                Duration::from_secs(4),
+                                shared.answer_rich_form_query(
+                                    &query_id, &session),
+                            )
+                            .await;
+                            match rich {
+                                Some(Ok(())) => {}
+                                other => {
+                                    let why = match other {
+                                        Some(Err(e)) => e.to_string(),
+                                        _ => "MTProto answer timed out after 4s".into(),
+                                    };
+                                    eprintln!(
+                                        " [inline] rich form {} MTProto answer failed ({why}); plain article fallback",
+                                        session.id
+                                    );
+                                    let _ = poll_bounded(
+                                        Duration::from_secs(4),
+                                        client.answer_inline_query(
+                                            &query_id, vec![result],
+                                            0, true, None,
+                                        ),
+                                    )
+                                    .await;
+                                }
                             }
-                        }
+                        });
                         continue;
                     }
                     answer => {
                         if let Some(result) = answer.result() {
-                            // Personal + uncached: a form result must never
-                            // be served from cache to a different user.
-                            let _ = poll_bounded(
-                                Duration::from_secs(10),
-                                client.answer_inline_query(
-                                    &q.id, vec![result.clone()], 0, true, None,
-                                ),
-                            )
-                            .await;
+                            // Personal + uncached: a form result must
+                            // never be served from cache to a
+                            // different user. Spawned like the rich
+                            // path so polling never waits on it.
+                            let client = client.clone();
+                            let query_id = q.id.clone();
+                            let result = result.clone();
+                            tokio::spawn(async move {
+                                let _ = poll_bounded(
+                                    Duration::from_secs(5),
+                                    client.answer_inline_query(
+                                        &query_id, vec![result],
+                                        0, true, None,
+                                    ),
+                                )
+                                .await;
+                            });
                         }
                         continue;
                     }
@@ -5000,7 +5038,7 @@ async fn run_inline_bot_inner(
                 };
                 if denied {
                     let _ = poll_bounded(
-                        Duration::from_secs(10),
+                        Duration::from_secs(5),
                         client.answer_callback_query(
                             &c.id, Some(NO_ACCESS_TEXT), false,
                         ),
@@ -9783,6 +9821,17 @@ mod tests {
             assert!(!arg.contains("offset"), "payload in argv: {arg}");
         }
         assert!(args.iter().any(|a| a == "--config"));
+        // Connect timeout scales with the call budget: a 5 s
+        // answerInlineQuery must not spend 10 s connecting.
+        let connect_of = |args: &[String]| {
+            args.windows(2)
+                .find(|w| w[0] == "--connect-timeout")
+                .map(|w| w[1].clone())
+        };
+        assert_eq!(connect_of(&bot_api_curl_args(5)).as_deref(),
+                   Some("2"));
+        assert_eq!(connect_of(&bot_api_curl_args(35)).as_deref(),
+                   Some("8"));
         // Token and payload live only in the stdin config, escaped
         // so curl's config parser restores them byte-for-byte.
         let config = bot_api_curl_config(&url, payload);

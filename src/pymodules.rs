@@ -1723,7 +1723,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.31"
+_VERSION = "2.4.32"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8372,7 +8372,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.31"})
+        url, headers={"User-Agent": "RCUB/2.4.32"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -21602,6 +21602,17 @@ def _deps_cache_path():
         os.path.dirname(os.path.abspath(_DB_PATH)), ".rcub_deps.json")
 
 
+def _dist_cache_entry(name):
+    """(positive, version-or-None) for a dist-cache entry:
+    legacy True, or {"version": v} from a versioned check."""
+    entry = _load_dist_cache().get(_norm_dist(name))
+    if entry is True:
+        return True, None
+    if isinstance(entry, dict) and entry.get("version"):
+        return True, str(entry["version"])
+    return False, None
+
+
 def _load_dist_cache():
     global _DIST_CACHE
     if _DIST_CACHE is None:
@@ -21731,21 +21742,27 @@ def _dist_installed(spec):
         # ALL known imports, not any: py-tgcalls with pytgcalls
         # present but ntgcalls missing (Vplay) is not installed.
         if all(_find_spec_safe(imp) for imp in imports):
-            if cache.get(_norm_dist(name)) is not True:
+            if not _dist_cache_entry(name)[0]:
                 cache[_norm_dist(name)] = True
                 _save_dist_cache()
             return True
-        if cache.get(_norm_dist(name)) is True:
+        if _dist_cache_entry(name)[0]:
             cache.pop(_norm_dist(name), None)
             _save_dist_cache()
         return False
-    if cache.get(_norm_dist(name)) is True and not versioned:
+    _positive, _cached_version = _dist_cache_entry(name)
+    if _positive and not versioned:
+        return True
+    if _positive and _cached_version \
+            and _spec_satisfied(spec, _cached_version) \
+            and (not imports
+                 or all(_find_spec_safe(imp) for imp in imports)):
         return True
     try:
         import importlib.metadata
         dist = importlib.metadata.distribution(name)
     except Exception:
-        if cache.get(_norm_dist(name)) is True:
+        if _dist_cache_entry(name)[0]:
             cache.pop(_norm_dist(name), None)
             _save_dist_cache()
         return False
@@ -21755,12 +21772,15 @@ def _dist_installed(spec):
         # Metadata present, import invisible: partial install or
         # installed for another interpreter. Not installed here;
         # pip (force-reinstall after a no-op success) heals it.
-        if cache.get(_norm_dist(name)) is True:
+        if _dist_cache_entry(name)[0]:
             cache.pop(_norm_dist(name), None)
             _save_dist_cache()
         return False
-    if cache.get(_norm_dist(name)) is not True:
-        cache[_norm_dist(name)] = True
+    if not _dist_cache_entry(name)[0] or versioned:
+        # Remember the verified version: the next restart's
+        # fast path can satisfy `pkg>=x` from the cache instead
+        # of scanning importlib.metadata again.
+        cache[_norm_dist(name)] = {"version": str(dist.version)}
         _save_dist_cache()
     return True
 
@@ -22149,13 +22169,17 @@ def _compile_module_cached(src, path):
     return code
 
 
-def _prune_code_cache():
+def _prune_code_cache(used=None):
     # Entries this load did not use belong to removed/updated
     # modules; drop them so the cache stays one generation deep.
+    # Runs in a thread after ready (listdir+unlinks are not boot
+    # critical); an entry a newer load already reused is kept.
+    keep = set(_CODE_CACHE_USED if used is None else used)
     try:
         for name in os.listdir(_code_cache_dir()):
             full = os.path.join(_code_cache_dir(), name)
             if name.endswith(".marshal") \
+                    and full not in keep \
                     and full not in _CODE_CACHE_USED:
                 try:
                     os.remove(full)
@@ -22174,14 +22198,21 @@ def _install_packages(packages):
     # metadata scans. Anything else takes the full path below,
     # which re-verifies visibility (Vplay) and installs missing.
     _specs = [_canonical_spec(pkg) for pkg in packages or ()]
-    if _specs and all(
-            _is_framework_package(pkg)
-            or (not re.search(r"[<>=!~]", pkg)
-                and not _PIP_TO_IMPORTS.get(
-                    _norm_dist(_spec_name(pkg)))
-                and _load_dist_cache().get(
-                    _norm_dist(_spec_name(pkg))) is True)
-            for pkg in _specs):
+    def _verified_before(pkg):
+        if _is_framework_package(pkg):
+            return True
+        _positive, _cached_version = _dist_cache_entry(
+            _spec_name(pkg))
+        if not _positive:
+            return False
+        if re.search(r"[<>=!~]", pkg) and not (
+                _cached_version
+                and _spec_satisfied(pkg, _cached_version)):
+            return False
+        _imports = _PIP_TO_IMPORTS.get(
+            _norm_dist(_spec_name(pkg))) or ()
+        return all(_find_spec_safe(imp) for imp in _imports)
+    if _specs and all(_verified_before(pkg) for pkg in _specs):
         return []
     _refresh_sys_path()
     # One dist-cache write for the whole batch: _dist_installed
@@ -22190,6 +22221,7 @@ def _install_packages(packages):
     try:
         missing = []
         seen = set()
+        _check = []
         for pkg in packages or []:
             pkg = _canonical_spec(pkg)
             if pkg in seen:
@@ -22198,8 +22230,19 @@ def _install_packages(packages):
             if _is_framework_package(pkg):
                 _log("[deps] %s is a framework provided by RCUB compat, "
                      "not a pip package; skipped" % _spec_name(pkg))
-            elif not _dist_installed(pkg):
-                missing.append(pkg)
+            else:
+                _check.append(pkg)
+        if len(_check) > 1:
+            # importlib.metadata scans are filesystem IO; checking
+            # serially on Termux storage taxed every restart.
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(
+                    max_workers=min(4, len(_check))) as _pool:
+                _installed = list(_pool.map(_dist_installed, _check))
+            missing = [pkg for pkg, ok in zip(_check, _installed)
+                       if not ok]
+        elif _check and not _dist_installed(_check[0]):
+            missing = list(_check)
         if missing:
             _pip_install(missing)
         return [pkg for pkg in missing if not _dist_installed(pkg)]
@@ -22820,6 +22863,26 @@ def _meta_payload(commands, event_types, errors):
 
 
 
+def _prefetch_module_codes(paths):
+    """Read+compile every module file in parallel threads while
+    the main thread execs compats / waits on pip checks. Exec
+    itself stays sequential in file order (shared registries,
+    last-registration-wins); only IO+compile overlap. A failure
+    yields None and the exec loop re-reads, surfacing the real
+    error there."""
+    def _one(path):
+        try:
+            with open(path, "rb") as fh:
+                return path, _compile_module_cached(fh.read(), path)
+        except Exception:
+            return path, None
+    if len(paths) <= 1:
+        return dict(_one(path) for path in paths)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(paths))) as pool:
+        return dict(pool.map(_one, paths))
+
+
 async def _load_all():
     _PIP_TRIED.clear()
     _CODE_CACHE_USED.clear()
@@ -22888,7 +22951,7 @@ async def _load_all():
         and filename.lower() != "hotarumcub.py"]
     _load_t0 = time.perf_counter()
     _compat_ms_before = _BOOT_COMPAT_MS
-    _deps_t0 = time.perf_counter() if _BOOT_TIMING else 0
+    _deps_t0 = time.perf_counter()
     dep_packages = await asyncio.to_thread(
         _scan_module_deps, dep_paths, True)
     # Lazy compats: load exactly the frameworks the installed
@@ -22903,28 +22966,40 @@ async def _load_all():
             _frameworks.update(_COMPAT_ORDER)
     if _hotaru_registry_nonempty():
         _frameworks.add("hotaru")
-    if _frameworks:
-        _ensure_compats(sorted(_frameworks))
     # All declared deps in ONE install pass before any exec:
     # per-module passes paid _refresh_sys_path + dist checks +
-    # cache writes serially between modules.
+    # cache writes serially between modules. The install checks
+    # and the module-code prefetch run in threads WHILE the main
+    # thread execs the compats: three independent phases that
+    # used to serialize inside the modules window.
     _all_packages = []
     for _pkgs in dep_packages.values():
         for _pkg in _pkgs:
             if _pkg not in _all_packages:
                 _all_packages.append(_pkg)
+    _install_task = asyncio.create_task(asyncio.to_thread(
+        _install_packages, _all_packages)) if _all_packages else None
+    _prefetch_task = asyncio.create_task(asyncio.to_thread(
+        _prefetch_module_codes, dep_paths)) if dep_paths else None
+    if _frameworks:
+        _ensure_compats(sorted(_frameworks))
     _still_missing_all = set()
-    if _all_packages:
+    if _install_task is not None:
         try:
-            _still_missing_all = set(await asyncio.to_thread(
-                _install_packages, _all_packages))
+            _still_missing_all = set(await _install_task)
         except Exception as e:
             _still_missing_all = set(_all_packages)
             _log("[deps] install failed: %s" % e)
+    _prefetched = {}
+    if _prefetch_task is not None:
+        try:
+            _prefetched = await _prefetch_task
+        except Exception:
+            _prefetched = {}
+    _deps_ms = (time.perf_counter() - _deps_t0) * 1000
     if _BOOT_TIMING:
-        _log("[boot] deps scan+install %.0f ms"
-             % ((time.perf_counter() - _deps_t0) * 1000))
-    _exec_t0 = time.perf_counter() if _BOOT_TIMING else 0
+        _log("[boot] deps scan+install %.0f ms" % _deps_ms)
+    _exec_t0 = time.perf_counter()
     _deferred_lifecycle = []
     for filename in files:
         if not filename.lower().endswith(".py") or filename.startswith((".", "_")):
@@ -22981,10 +23056,12 @@ async def _load_all():
                 # and the new module silently did not register.
                 # _compile_module_cached keys its marshal cache by
                 # sha256 of the source, so it cannot go stale.
-                with open(path, "rb") as _fh:
-                    _src = _fh.read()
-                exec(_compile_module_cached(_src, path),
-                     module.__dict__)
+                _code = _prefetched.get(path)
+                if _code is None:
+                    with open(path, "rb") as _fh:
+                        _src = _fh.read()
+                    _code = _compile_module_cached(_src, path)
+                exec(_code, module.__dict__)
                 break
             except ImportError as e:
                 # Up to 4 missing-import installs per module (a
@@ -23198,9 +23275,9 @@ async def _load_all():
                 _ms = (time.perf_counter() - _mod_t0) * 1000
                 if _ms >= 30:
                     _log("[boot] module %s %.0f ms" % (filename, _ms))
+    _exec_ms = (time.perf_counter() - _exec_t0) * 1000
     if _BOOT_TIMING:
-        _log("[boot] module exec+register %.0f ms"
-             % ((time.perf_counter() - _exec_t0) * 1000))
+        _log("[boot] module exec+register %.0f ms" % _exec_ms)
     _life_t0 = time.perf_counter()
     # Lifecycle in parallel: exec+register of every module is
     # already done (two-phase), so on_load/client_ready of
@@ -23310,16 +23387,18 @@ async def _load_all():
     if _BOOT_TIMING:
         _log("[boot] lifecycle %.0f ms" % _lifecycle_ms)
     _STATE.current_module = None
-    _hotaru_t0 = time.perf_counter() if _BOOT_TIMING else 0
+    _hotaru_t0 = time.perf_counter()
     if _hotaru_registry_nonempty():
         await _load_hotaru_compat(errors)
     elif _BOOT_TIMING:
         _log("[boot] hotaru compat deferred: no installed modules")
+    _hotaru_ms = (time.perf_counter() - _hotaru_t0) * 1000
     if _BOOT_TIMING:
-        _log("[boot] hotaru compat %.0f ms"
-             % ((time.perf_counter() - _hotaru_t0) * 1000))
+        _log("[boot] hotaru compat %.0f ms" % _hotaru_ms)
     _restore_callbacks()
-    _prune_code_cache()
+    # Cache pruning is housekeeping, not readiness: thread it.
+    asyncio.create_task(asyncio.to_thread(
+        _prune_code_cache, set(_CODE_CACHE_USED)))
     _CALLBACK_DEFER -= 1
     _flush_callbacks()
     _DB.flush_deferred()
@@ -23343,11 +23422,13 @@ async def _load_all():
             - (_BOOT_COMPAT_MS - _compat_ms_before))
         _sidecar_ms = _BOOT_SIDECAR_MS or 0.0
         _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
-             "modules=%.0fms lifecycle=%.0fms total=%.0fms"
+             "deps=%.0fms exec=%.0fms lifecycle=%.0fms "
+             "hotaru=%.0fms modules=%.0fms total=%.0fms"
              % (_sidecar_ms,
                 ",".join(n for n in _COMPAT_ORDER
                          if n in _LOADED_COMPATS) or "none",
-                _BOOT_COMPAT_MS, _modules_ms, _lifecycle_ms,
+                _BOOT_COMPAT_MS, _deps_ms, _exec_ms,
+                _lifecycle_ms, _hotaru_ms, _modules_ms,
                 _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms))
     return _meta_payload(commands, event_types, errors)
 

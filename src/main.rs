@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.31";
+const VERSION: &str = "2.4.32";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -13580,9 +13580,40 @@ async fn send_form(
     send_form_id(client, st, chat_id, session, reply, silent, auto_send).await.0
 }
 
+/// How a form actually landed. `Ambiguous`: SendInlineBotResult
+/// errored after the request went out — the form may already be
+/// in the chat, so callers must not send a second one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FormDelivery {
+    Inline,
+    PlainFallback,
+    Ambiguous,
+    Failed,
+}
+
 /// Like send_form, also returns the registered form id (terminal
 /// streaming waits on its inline_message_id to edit the form).
 async fn send_form_id(
+    client: &Client,
+    st: &State,
+    chat_id: i64,
+    session: inline::FormSession,
+    reply: Option<ReplySpec>,
+    silent: bool,
+    auto_send: bool,
+) -> (bool, String) {
+    let (delivery, form_id) = send_form_delivery(
+        client, st, chat_id, session, reply, silent, auto_send, true,
+    ).await;
+    (delivery != FormDelivery::Failed, form_id)
+}
+
+/// send_form_id with the delivery outcome exposed.
+/// `plain_fallback=false`: on inline failure nothing is sent and
+/// Failed is returned, so the caller can open exactly one other
+/// form/message itself (terminal rich -> plain) instead of the
+/// fallback message plus the caller's form both landing.
+async fn send_form_delivery(
     client: &Client,
     st: &State,
     chat_id: i64,
@@ -13590,11 +13621,12 @@ async fn send_form_id(
     reply: Option<ReplySpec>,
     silent: bool,
     auto_send: bool,
-) -> (bool, String) {
+    plain_fallback: bool,
+) -> (FormDelivery, String) {
     session.chat_id = Some(chat_id);
     let form_id = st.inline_shared.forms.create(session.clone());
     if !auto_send {
-        return (true, form_id);
+        return (FormDelivery::Inline, form_id);
     }
     let mut placeholder_id: Option<i32> = None;
     let mut inline_err: Option<String> = None;
@@ -13617,11 +13649,15 @@ async fn send_form_id(
                 term_warn(&format!("inline: form {form_id}: getUpdates polling not ready after 20s (409/other poller?); trying anyway"));
             }
         }
+        // Err((ambiguous, msg)): ambiguous only when the send
+        // itself failed after going out (form may be delivered).
         let sent = async {
             let bot_ref = resolve_peer_ref(client, &st.ctx.session,
-                &json!({"username": bot_name.trim_start_matches('@')})).await?;
+                &json!({"username": bot_name.trim_start_matches('@')})).await
+                .map_err(|e| (false, e))?;
             let peer_ref = resolve_peer_ref(client, &st.ctx.session,
-                &json!({"chat_id": chat_id})).await?;
+                &json!({"chat_id": chat_id})).await
+                .map_err(|e| (false, e))?;
             let bot_input: grammers_tl_types::enums::InputUser = bot_ref.into();
             let peer_input: grammers_tl_types::enums::InputPeer = peer_ref.into();
             // Another poller on the same inline bot (a still-running
@@ -13638,10 +13674,21 @@ async fn send_form_id(
                     tokio::time::sleep(Duration::from_millis(
                         300 * (1u64 << (attempt - 1)))).await;
                 }
-                api_gate("GetInlineBotResults")?;
-                let results = inline::mtproto_get_inline_bot_results(
+                api_gate("GetInlineBotResults")
+                    .map_err(|e| (false, e))?;
+                // BOT_RESPONSE_TIMEOUT (poller busy/slow, e.g.
+                // right after boot): the query was never answered,
+                // nothing was delivered — retrying is safe and
+                // beats dropping straight to the plain fallback.
+                let results = match inline::mtproto_get_inline_bot_results(
                     client, bot_input.clone(), peer_input.clone(), &form_id, "",
-                ).await.map_err(|e| e.to_string())?;
+                ).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        last_err = e.to_string();
+                        continue;
+                    }
+                };
                 let grammers_tl_types::enums::messages::BotResults::Results(results) = results;
                 // Accept only our own form article: id == form_id
                 // and title from FormSession::to_inline_result. A
@@ -13663,22 +13710,33 @@ async fn send_form_id(
                     last_err = "inline form query answered by another poller (Form not found); stop the other MCUB/RCUB polling this bot".into();
                     continue;
                 };
-                api_gate("SendInlineBotResult")?;
+                api_gate("SendInlineBotResult")
+                    .map_err(|e| (false, e))?;
                 inline::mtproto_send_inline_bot_result(
                     client, peer_input.clone(), results.query_id, &result_id, false,
-                ).await.map_err(|e| e.to_string())?;
-                return Ok::<(), String>(());
+                ).await.map_err(|e| (true, e.to_string()))?;
+                return Ok::<(), (bool, String)>(());
             }
-            Err(last_err)
+            Err((false, last_err))
         }.await;
         match sent {
             Ok(()) => {
                 if let Some(mid) = placeholder_id {
                     delete_chat_message(client, st, chat_id, mid).await;
                 }
-                return (true, form_id);
+                return (FormDelivery::Inline, form_id);
             }
-            Err(e) => {
+            Err((true, e)) => {
+                // Send went out, answer lost: the form may be in
+                // the chat already. Never fall back to a second
+                // message on top of it.
+                term_warn(&format!("inline: form {form_id} inline send ambiguous ({e}); not duplicating"));
+                if let Some(mid) = placeholder_id {
+                    delete_chat_message(client, st, chat_id, mid).await;
+                }
+                return (FormDelivery::Ambiguous, form_id);
+            }
+            Err((false, e)) => {
                 term_warn(&format!("inline: form {form_id} inline send failed ({e}); plain fallback"));
                 inline_err = Some(e);
             }
@@ -13686,6 +13744,12 @@ async fn send_form_id(
     }
     if bot_username(st).await.is_none() {
         term_warn(&format!("inline: form {form_id}: no inline bot configured; plain fallback"));
+    }
+    if !plain_fallback {
+        if let Some(mid) = placeholder_id {
+            delete_chat_message(client, st, chat_id, mid).await;
+        }
+        return (FormDelivery::Failed, form_id);
     }
     // Fallback: plain userbot message, buttons as rich rows. Media
     // forms with a URL keep the media; local-file media was already
@@ -13700,7 +13764,7 @@ async fn send_form_id(
                     client, st, chat_id, mid, err,
                 ).await;
             }
-            return (false, form_id);
+            return (FormDelivery::Failed, form_id);
         }
     };
     // session.text already has tg-button rows extracted into the
@@ -13759,7 +13823,7 @@ async fn send_form_id(
             if let Some(mid) = placeholder_id {
                 delete_chat_message(client, st, chat_id, mid).await;
             }
-            (true, form_id)
+            (FormDelivery::PlainFallback, form_id)
         }
         Err(e) => {
             term_warn(&format!("inline: form fallback send: {e}"));
@@ -13769,7 +13833,7 @@ async fn send_form_id(
                     client, st, chat_id, mid, err,
                 ).await;
             }
-            (false, form_id)
+            (FormDelivery::Failed, form_id)
         }
     }
 }
@@ -16875,6 +16939,134 @@ async fn term_kill_group(pid: u32, slot: &TermSlot) {
         .args(["-KILL", &format!("-{pid}")]).output().await;
 }
 
+/// What terminal does after a form-open attempt. Exactly one
+/// message may land: a delivered (or possibly delivered) form is
+/// never followed by a second plain form / edited command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TermFormNext {
+    /// Inline id known: bind target, delete command, edit.
+    Bind,
+    /// Form delivered, inline id not known yet: bind later when
+    /// chosen_inline_result arrives; send nothing else.
+    BindLater,
+    /// Nothing delivered: caller may open the plain form or edit
+    /// the command message itself.
+    Fallback,
+}
+
+fn term_form_next(delivery: FormDelivery, inline_id_known: bool)
+    -> TermFormNext
+{
+    match delivery {
+        FormDelivery::Failed => TermFormNext::Fallback,
+        FormDelivery::Inline | FormDelivery::Ambiguous
+            if inline_id_known => TermFormNext::Bind,
+        FormDelivery::Inline | FormDelivery::Ambiguous =>
+            TermFormNext::BindLater,
+        // Terminal opens forms with plain_fallback=false, so this
+        // is unreachable; the fallback message is already in the
+        // chat, so still never send another one.
+        FormDelivery::PlainFallback => TermFormNext::BindLater,
+    }
+}
+
+/// Open the plain (stdin/exit/next buttons) or rich card form for
+/// a slot. Returns true when a form is (or may be) in the chat —
+/// the caller must not open another one. False only when nothing
+/// was delivered.
+async fn term_open_form(
+    client: &Client,
+    msg: &Message,
+    st: &Arc<State>,
+    slot: &Arc<TermSlot>,
+    lang: &str,
+    rich: bool,
+) -> bool {
+    let token = st.cfg.lock().await.inline_bot_token.clone();
+    if !rich && token.is_none() {
+        return false;
+    }
+    if bot_username(st).await.is_none() {
+        return false;
+    }
+    let mut session = if rich {
+        inline::FormSession::rich(term_rich_render(slot, lang, true))
+            .with_keyboard(term_rich_keyboard(slot, lang))
+    } else {
+        inline::FormSession::new(term_render(slot, lang))
+            .with_keyboard(term_keyboard(slot, lang))
+    }
+    .with_owner(st.ctx.owner_id())
+    .with_allow(inline::AllowUser::only(st.ctx.owner_id()))
+    .with_ttl(3600);
+    session.data = json!({"system": "terminal", "chat_id": slot.chat_id,
+                          "slot": slot.slot});
+    // No plain-message fallback inside send: on a clean inline
+    // failure the caller opens the plain form / edits the command
+    // message, and only that one lands.
+    let (delivery, form_id) = send_form_delivery(
+        client, st, slot.chat_id, session, None, false, true, false).await;
+    if delivery == FormDelivery::Failed {
+        return false;
+    }
+    let rx = st.inline_shared.forms.wait_inline_id(&form_id);
+    let inline_id = match tokio::time::timeout(Duration::from_secs(5), rx).await {
+        Ok(Ok(inline_id)) => Some(inline_id),
+        _ => None,
+    };
+    let bind = move |inline_id: String| {
+        if rich {
+            TermTarget::RichForm { inline_id }
+        } else {
+            TermTarget::Form {
+                token: token.clone().unwrap_or_default(),
+                inline_id,
+            }
+        }
+    };
+    match term_form_next(delivery, inline_id.is_some()) {
+        TermFormNext::Bind => {
+            *slot.target.lock().await = Some(bind(inline_id.unwrap()));
+            if api_gate("DeleteMessages").is_ok() {
+                let _ = msg.delete().await;
+            }
+            term_edit(st, slot, lang).await;
+            true
+        }
+        TermFormNext::BindLater => {
+            // Form is in the chat but chosen_inline_result has not
+            // arrived (slow poller / feedback lag). Opening the
+            // plain form here is what sent two forms. Bind the
+            // target when the id shows up and re-render then;
+            // until that, edits are no-ops and nothing else sends.
+            term_warn(&format!(
+                "inline: terminal form {form_id} delivered, inline id pending; not opening a second form"));
+            let st2 = Arc::clone(st);
+            let slot2 = Arc::clone(slot);
+            let msg2 = msg.clone();
+            let lang2 = lang.to_string();
+            tokio::spawn(async move {
+                let rx = st2.inline_shared.forms.wait_inline_id(&form_id);
+                if let Ok(Ok(inline_id)) = tokio::time::timeout(
+                    Duration::from_secs(120), rx).await
+                {
+                    let mut target = slot2.target.lock().await;
+                    if target.is_none() {
+                        *target = Some(bind(inline_id));
+                        drop(target);
+                        if api_gate("DeleteMessages").is_ok() {
+                            let _ = msg2.delete().await;
+                        }
+                        term_edit(&st2, &slot2, &lang2).await;
+                    }
+                }
+            });
+            true
+        }
+        TermFormNext::Fallback => false,
+    }
+}
+
 /// Open the plain inline form (stdin/exit/next buttons) for a slot.
 async fn term_open_plain_form(
     client: &Client,
@@ -16883,37 +17075,7 @@ async fn term_open_plain_form(
     slot: &Arc<TermSlot>,
     lang: &str,
 ) -> bool {
-    let Some(token) = st.cfg.lock().await.inline_bot_token.clone() else {
-        return false;
-    };
-    if bot_username(st).await.is_none() {
-        return false;
-    }
-    let mut session = inline::FormSession::new(term_render(slot, lang))
-        .with_owner(st.ctx.owner_id())
-        .with_allow(inline::AllowUser::only(st.ctx.owner_id()))
-        .with_ttl(3600)
-        .with_keyboard(term_keyboard(slot, lang));
-    session.data = json!({"system": "terminal", "chat_id": slot.chat_id,
-                          "slot": slot.slot});
-    let (sent, form_id) = send_form_id(
-        client, st, slot.chat_id, session, None, false, true).await;
-    if !sent {
-        return false;
-    }
-    let rx = st.inline_shared.forms.wait_inline_id(&form_id);
-    if let Ok(Ok(inline_id)) =
-        tokio::time::timeout(Duration::from_secs(5), rx).await
-    {
-        *slot.target.lock().await =
-            Some(TermTarget::Form { token, inline_id });
-        if api_gate("DeleteMessages").is_ok() {
-            let _ = msg.delete().await;
-        }
-        term_edit(st, slot, lang).await;
-        return true;
-    }
-    false
+    term_open_form(client, msg, st, slot, lang, false).await
 }
 
 /// Open the rich card form (stop button while running, none final).
@@ -16924,33 +17086,7 @@ async fn term_open_rich_form(
     slot: &Arc<TermSlot>,
     lang: &str,
 ) -> bool {
-    if bot_username(st).await.is_none() {
-        return false;
-    }
-    let mut session = inline::FormSession::rich(term_rich_render(slot, lang, true))
-        .with_owner(st.ctx.owner_id())
-        .with_allow(inline::AllowUser::only(st.ctx.owner_id()))
-        .with_ttl(3600)
-        .with_keyboard(term_rich_keyboard(slot, lang));
-    session.data = json!({"system": "terminal", "chat_id": slot.chat_id,
-                          "slot": slot.slot});
-    let (sent, form_id) = send_form_id(
-        client, st, slot.chat_id, session, None, false, true).await;
-    if !sent {
-        return false;
-    }
-    let rx = st.inline_shared.forms.wait_inline_id(&form_id);
-    if let Ok(Ok(inline_id)) =
-        tokio::time::timeout(Duration::from_secs(5), rx).await
-    {
-        *slot.target.lock().await = Some(TermTarget::RichForm { inline_id });
-        if api_gate("DeleteMessages").is_ok() {
-            let _ = msg.delete().await;
-        }
-        term_edit(st, slot, lang).await;
-        return true;
-    }
-    false
+    term_open_form(client, msg, st, slot, lang, true).await
 }
 
 async fn terminal_cmd_main(
@@ -23266,6 +23402,26 @@ mod integrator_tests {
             ".ping | .y 123", ".", &aliases, "admin", "chat", &[]));
         assert!(guest_command_allowed(
             ".x hello", ".", &aliases, "admin", "chat", &[]));
+    }
+
+    #[test]
+    fn term_form_next_never_duplicates() {
+        // Delivered rich form, inline id not yet known (slow
+        // chosen_inline_result): bind later, never open plain.
+        assert_eq!(term_form_next(FormDelivery::Inline, false),
+                   TermFormNext::BindLater);
+        assert_eq!(term_form_next(FormDelivery::Inline, true),
+                   TermFormNext::Bind);
+        // Ambiguous send (answer lost): form may be in chat.
+        assert_eq!(term_form_next(FormDelivery::Ambiguous, false),
+                   TermFormNext::BindLater);
+        assert_eq!(term_form_next(FormDelivery::Ambiguous, true),
+                   TermFormNext::Bind);
+        // Nothing delivered: exactly one fallback may land.
+        assert_eq!(term_form_next(FormDelivery::Failed, false),
+                   TermFormNext::Fallback);
+        assert_eq!(term_form_next(FormDelivery::PlainFallback, false),
+                   TermFormNext::BindLater);
     }
 
     #[test]
