@@ -478,32 +478,6 @@ impl PyModules {
                                    message_id, extra).await
     }
 
-    /// Offer a message to every Python watcher whose tags match.
-    /// Returns one HTML string per watcher output (edit/reply/send).
-    /// Direct Hotaru compat dispatch for `.im` (.hmod/.hkernel/.hbk):
-    /// bypasses the command registry so a user module that happens to
-    /// define `ld`/`hbackup` cannot steal package installation.
-    pub async fn hotaru_compat(
-        &self,
-        name: &str,
-        args: &str,
-        text: &str,
-        chat_id: i64,
-        sender_id: i64,
-        message_id: i64,
-        extra: Value,
-    ) -> Option<Vec<PyOutput>> {
-        let mut req = req_command_extra(name, args, text, chat_id, sender_id, message_id, &extra);
-        req["type"] = json!("hotaru_compat");
-        match self.request(&req, CALL_TIMEOUT).await {
-            Ok(v) => Some(result_outputs(&v)),
-            Err(e) => {
-                eprintln!("[pymodules] hotaru_compat {name}: {e}");
-                None
-            }
-        }
-    }
-
     /// Install an Ataraxia Ethene .atx package from a local file
     /// path via the ataraxia compat (pack.install): unpacks to
     /// modules_loaded/.ataraxia/<id>/ and writes the <id>.py shim.
@@ -811,8 +785,7 @@ impl PyModules {
         Ok(())
     }
 
-    /// Refresh commands/module meta without reloading modules
-    /// (Hotaru install/enable/remove syncs the sidecar registry).
+    /// Refresh commands/module meta without reloading modules.
     /// Returns true when meta actually changed (callers then
     /// re-sync man state); unchanged registry is a fingerprint
     /// round-trip only, no payload rebuild/clone.
@@ -978,8 +951,7 @@ impl PyModules {
 /// Write the embedded sidecar + compat files when changed (so
 /// bytecode caches stay valid), create base/modules dirs, return
 /// the modules dir. Each compat is its own folder: compats/<name>/
-/// next to the sidecar (sources src/compats/<name>/). Hotaru compat
-/// lives there too, never as a HotaruMCUB.py user module.
+/// next to the sidecar (sources src/compats/<name>/).
 fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(base_dir).map_err(|e| {
         format!("pymodules: cannot create {}: {e}", base_dir.display())
@@ -1807,16 +1779,19 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("ataraxia/surface.py", include_str!("compats/ataraxia/surface.py")),
     ("ataraxia/tree.py", include_str!("compats/ataraxia/tree.py")),
     ("ataraxia/utils.py", include_str!("compats/ataraxia/utils.py")),
-    ("hotaru/compat.py", include_str!("compats/hotaru/compat.py")),
-    ("hotaru/context.py", include_str!("compats/hotaru/context.py")),
-    ("hotaru/dispatch.py", include_str!("compats/hotaru/dispatch.py")),
-    ("hotaru/gateway.py", include_str!("compats/hotaru/gateway.py")),
-    ("hotaru/loader.py", include_str!("compats/hotaru/loader.py")),
-    ("hotaru/loader_sdk.py", include_str!("compats/hotaru/loader_sdk.py")),
-    ("hotaru/packages.py", include_str!("compats/hotaru/packages.py")),
-    ("hotaru/register.py", include_str!("compats/hotaru/register.py")),
-    ("hotaru/sdk.py", include_str!("compats/hotaru/sdk.py")),
-    ("hotaru/state.py", include_str!("compats/hotaru/state.py")),
+    ("ftg/compat.py", include_str!("compats/ftg/compat.py")),
+    ("ftg/types.py", include_str!("compats/ftg/types.py")),
+    ("ftg/config.py", include_str!("compats/ftg/config.py")),
+    ("ftg/strings.py", include_str!("compats/ftg/strings.py")),
+    ("ftg/security.py", include_str!("compats/ftg/security.py")),
+    ("ftg/database.py", include_str!("compats/ftg/database.py")),
+    ("ftg/utils.py", include_str!("compats/ftg/utils.py")),
+    ("ftg/inline.py", include_str!("compats/ftg/inline.py")),
+    ("ftg/module.py", include_str!("compats/ftg/module.py")),
+    ("ftg/loader.py", include_str!("compats/ftg/loader.py")),
+    ("ftg/translations.py", include_str!("compats/ftg/translations.py")),
+    ("ftg/compat_layers.py", include_str!("compats/ftg/compat_layers.py")),
+    ("ftg/register.py", include_str!("compats/ftg/register.py")),
 ];
 
 /// Compat names embedded in the core, derived from COMPAT_FILES
@@ -1913,7 +1888,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.44"
+_VERSION = "2.4.45"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -4158,7 +4133,7 @@ class Database:
     def get_config(self, module):
         # Merge kernel config.json module_configs (what .cfg edits)
         # over the sidecar copy: they used to be separate stores, so
-        # .cfg changes never reached modules (incl. Hotaru password).
+        # .cfg changes never reached modules.
         merged = dict(self._data["config"].get(module) or {})
         stored = ((self._kernel_config().get("module_configs") or {})
                   .get(module) or {})
@@ -6084,7 +6059,6 @@ class _State:
         self.aliases = {}
         self.bot_aliases = {}
         self.guest_aliases = {}
-        self.hotaru_compat = None
         self.regex_commands = []
         self.watchers = []
         self.event_handlers = []
@@ -6341,8 +6315,6 @@ def _resolve_handler(desc):
         return None
     if desc.get("kind") == "method":
         candidates = list(_STATE.instances)
-        if _STATE.hotaru_compat is not None:
-            candidates.append(_STATE.hotaru_compat)
         # Strict identity: (stem|instance name) AND class. The old
         # or-chain matched any instance whose class was "Module"
         # (half the modules), so a restored button could invoke
@@ -8769,7 +8741,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.44"})
+        url, headers={"User-Agent": "RCUB/2.4.45"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -8853,7 +8825,7 @@ async def _import_lib_locked(url, name, _did_requirements,
         if _did_requirements:
             raise
         # Shared requires parser: framework names (hikka/
-        # hikka/heroku/elys/ataraxia/hotaru) are filtered inside
+        # hikka/heroku/elys/ataraxia/ftg) are filtered inside
         # _pip_install, commas/versions/comments handled there.
         requirements = _parse_requires_text(code)
         if requirements:
@@ -11544,7 +11516,7 @@ def _file_fields(file, kwargs):
                               "kind": file.media.kind if file.media
                               else None},
                 "file_name": name}
-    # Hotaru Attachment / Telethon event.file / media wrappers:
+    # Telethon event.file / media wrappers:
     # objects wrapping a media_ref or chat/message handle.
     _inner = getattr(file, "_media", None)
     if _inner is not None and not isinstance(file, (str, bytes)):
@@ -18716,7 +18688,7 @@ class _StubFinder:
     or `from heroku.inline.types import InlineCall`."""
 
     _PREFIXES = ("telethon.", "herokutl.", "hikkatl.", "ataraxiatl.", "elystl.",
-                 "hikka.", "heroku.", "hotaru.")
+                 "hikka.", "heroku.", "friendly_telegram.", "ftg.")
 
     # Known ataraxia tree (compats/ataraxia): anything else under
     # ataraxia. is an honest ImportError, not a silent stub
@@ -20700,9 +20672,9 @@ _SHARED_ALLMODULES_METHODS = {
 # whatever subset loads, so identity/aliasing semantics match the
 # old eager boot. RCUB_LAZY_COMPATS=0 restores eager loading.
 _COMPAT_ORDER = ("telethon", "hikka", "heroku", "elys",
-                 "mcub", "ataraxia", "hotaru")
-# mcub needs shared["hikka.loader"]; hotaru loader imports
-# core.lib.types (mcub); heroku aliases hikka objects.
+                 "mcub", "ataraxia", "ftg")
+# mcub needs shared["hikka.loader"]; heroku aliases hikka
+# objects; ftg reuses hikka classes + the ftg.tl alias.
 _COMPAT_DEPS = {
     "telethon": (),
     "hikka": ("telethon", "mcub"),
@@ -20710,14 +20682,13 @@ _COMPAT_DEPS = {
     "elys": ("hikka", "mcub"),
     "mcub": ("hikka",),
     "ataraxia": ("hikka", "mcub"),
-    "hotaru": ("mcub",),
+    "ftg": ("telethon", "hikka", "mcub"),
 }
 # top-level import name -> compat that provides it
 _COMPAT_TOPS = {
-    "hikka": "hikka", "ftg": "hikka", "heroku": "heroku",
+    "hikka": "hikka", "ftg": "ftg", "heroku": "heroku",
     "elys": "elys", "ataraxia": "ataraxia",
-    "hotaru": "hotaru",
-    "hotaru_sdk": "hotaru",
+    "friendly_telegram": "ftg",
     "core": "mcub", "core_inline": "mcub", "mcub_utils": "mcub",
     "rcub_modules": "mcub",
 }
@@ -21087,7 +21058,7 @@ def _compat_fixups(shared):
                 setattr(_rel_utils, _name.rpartition(".")[2], _mod)
     _rel_loader = sys.modules.get("rcub_modules.loader")
     if _rel_loader is not None:
-        for _fw in ("elys", "ataraxia", "hikka", "heroku", "hotaru"):
+        for _fw in ("elys", "ataraxia", "hikka", "heroku", "ftg"):
             _fw_loader = sys.modules.get(_fw + ".loader")
             if _fw_loader is None:
                 continue
@@ -21906,7 +21877,7 @@ async def _run_lifecycle(instance, stem, errors=None):
 # and retries. RCUB_NO_PIP=1 disables installs (offline/tests).
 #
 # Framework names are NEVER pip packages here: hikka /
-# heroku / elys / ataraxia / hotaru (+ their *tl forks, mcub, core
+# heroku / elys / ataraxia / ftg (+ their *tl forks, mcub, core
 # shims) are provided by the RCUB compat layer, so a
 # module header like `# requires: hikka speedtest-cli` installs
 # only speedtest-cli. Installing the framework name from PyPI would
@@ -21921,7 +21892,8 @@ _PIP_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-]+(\[[A-Za-z0-9_,.\-]+\])?"
 _FRAMEWORK_PACKAGES = frozenset({
     "hikka", "hikkatl", "heroku",
     "herokutl", "elys", "elystl", "ataraxia", "ataraxiatl",
-    "hotaru", "hotaru-sdk", "mcub", "core", "core-inline",
+    "ftg", "friendly-telegram", "friendly_telegram",
+    "mcub", "core", "core-inline",
     "mcub-utils", "rcub-modules",
     # Dragon/TETKO/Pixelazer compats were removed, but their
     # names stay blocked: pip must not silently install the
@@ -21930,7 +21902,7 @@ _FRAMEWORK_PACKAGES = frozenset({
     "dragon", "dragon-userbot", "pyrogram", "tetko",
     "tetko-userbot", "pixelazer", "pixelazertl", "pixelazer-tl",
     "telethon", "heroku-tl", "hikka-tl", "elys-tl",
-    "ataraxia-tl", "hotaru-sdk",
+    "ataraxia-tl", "hotaru", "hotaru-sdk",
 })
 _IMPORT_TO_PIP = {
     "PIL": "Pillow", "cv2": "opencv-python", "sklearn": "scikit-learn",
@@ -22994,229 +22966,6 @@ def _install_for_missing_import(error):
     return _pip_install([parts[0]], force=True)
 
 
-def _hotaru_registry_nonempty():
-    # Installed .hmod registry lives in the db; with none
-    # installed, exec'ing the 128 KB loader + lifecycle on every
-    # restart is pure tax. Unknown/corrupt registry loads the
-    # compat as before: never lose installed modules to a guess.
-    try:
-        raw = _DB.get("Hotaru", "registry")
-        if not raw:
-            return False
-        data = json.loads(raw) if isinstance(raw, str) else raw
-        return bool(data)
-    except Exception:
-        return True
-
-
-async def _load_hotaru_compat(errors):
-    """Register Hotaru compat inside the loader (.hmod/.hkernel/.hbk
-    handling for .im, unload via .um; no exposed Hotaru commands).
-    Not a user module: no file
-    in modules_loaded, not in the modules list. Registered after user
-    modules, so a user command of the same name still wins in the
-    registry; .im package install bypasses the registry entirely."""
-    path = os.path.join(_compat_dir(), "hotaru", "loader.py")
-    if not os.path.isfile(path):
-        return
-    _ensure_compats(["hotaru"])
-    try:
-        await asyncio.to_thread(_install_module_deps, path)
-        _STATE.pending_registrations = []
-        _STATE.current_module = "Hotaru"
-        spec = importlib.util.spec_from_file_location(
-            "rcub_hotaru_compat", path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["rcub_hotaru_compat"] = module
-        spec.loader.exec_module(module)
-        module._rcub_install_packages = _install_packages
-        instance = module.Hotaru()
-        if not getattr(instance, "_rcub_setup", False):
-            _BaseModule.__init__(instance)
-        instance._rcub_compat = True
-        instance._me_id = _STATE.owner_id
-        instance._bind_config()
-        _STATE.instances.append(instance)
-        _STATE.hotaru_compat = instance
-        before = set(_STATE.commands)
-        _STATE.registering_compat = True
-        try:
-            _register_instance(instance)
-        finally:
-            _STATE.registering_compat = False
-        # No exposed Hotaru commands: install is .im, unload is
-        # .um, list is .man. Control handlers stay reachable only
-        # through the internal hotaru_compat request from Rust.
-        for _ctl in ("hotaru", "ht", "ld", "hmods", "hkernel",
-                     "hbackup", "hdash", "botfather", "hupdate",
-                     "hcatalog"):
-            _e = _STATE.commands.get(_ctl)
-            if _e is not None and _e.get("module") == instance.name:
-                del _STATE.commands[_ctl]
-            if _STATE.aliases.get(_ctl) in ("hotaru", "ld", "hmods"):
-                _STATE.aliases.pop(_ctl, None)
-        for cmd, entry in _STATE.commands.items():
-            if cmd not in before:
-                entry["compat"] = True
-        for registry in (_STATE.bot_commands, _STATE.guest_commands):
-            for entry in registry.values():
-                if entry.get("module") == instance.name:
-                    entry["compat"] = True
-        await _run_lifecycle(instance, "Hotaru", errors)
-        # register.command() calls made from Hotaru lifecycle hooks.
-        _STATE.registering_compat = True
-        try:
-            _apply_pending("Hotaru")
-        finally:
-            _STATE.registering_compat = False
-        # Installed .hmod modules are user modules: register their
-        # commands in the main registry (man/cfg/py-first dispatch),
-        # not only via the compat watcher.
-        for module_id, entry in list(
-                getattr(instance, "_modules", {}).items()):
-            if not entry.get("enabled"):
-                continue
-            manifest = entry.get("manifest") or {}
-            display = str(manifest.get("name") or module_id)
-            try:
-                cfg_values = await instance._module_config(module_id)
-                if cfg_values:
-                    _DB.set_config(display, cfg_values)
-            except Exception:
-                pass
-            for cmd in manifest.get("commands") or []:
-                def _make_handler(mid=module_id, c=str(cmd).lower()):
-                    async def _handler(event, _mid=mid, _cmd=c):
-                        args = (event.args or "").split()
-                        await instance._dispatch(event, _mid, _cmd, args)
-                    return _handler
-                aliases = [a for a, t in
-                           (manifest.get("aliases") or {}).items()
-                           if str(t).lower() == str(cmd).lower()]
-                _d_ru, _d_en, _cmd_docs = _hotaru_lexicon_docs(manifest)
-                _c_ru, _c_en = _cmd_docs.get(str(cmd).lower(), ["", ""])
-                _register_command(
-                    str(cmd), _make_handler(), display,
-                    {"alias": aliases,
-                     "doc": _c_en or _c_ru,
-                     "doc_ru": _c_ru, "doc_en": _c_en},
-                    replace_compat_only=True, stem=display)
-            # Hotaru manifest bot_commands/guest_commands: same
-            # handler closure, bot/guest channel registries.
-            for _channel, _key in (("bot", "bot_commands"),
-                                   ("guest", "guest_commands")):
-                for cmd in manifest.get(_key) or []:
-                    def _make_handler(mid=module_id, c=str(cmd).lower()):
-                        async def _handler(event, _mid=mid, _cmd=c):
-                            args = (event.args or "").split()
-                            await instance._dispatch(event, _mid, _cmd, args)
-                        return _handler
-                    _d_ru, _d_en, _cmd_docs = \
-                        _hotaru_lexicon_docs(manifest)
-                    _c_ru, _c_en = _cmd_docs.get(
-                        str(cmd).lower(), ["", ""])
-                    _register_command(
-                        str(cmd), _make_handler(), display,
-                        {"doc": _c_en or _c_ru,
-                         "doc_ru": _c_ru, "doc_en": _c_en},
-                        replace_compat_only=True, stem=display,
-                        channel=_channel)
-        def _sync_hotaru_module(manifest, enabled):
-            display = str(manifest.get("name") or manifest.get("id") or "")
-            module_id = str(manifest.get("id") or "")
-            for registry in (_STATE.commands, _STATE.bot_commands,
-                             _STATE.guest_commands):
-                for name in [n for n, e in registry.items()
-                             if e.get("module") == display
-                             and e.get("stem") == display]:
-                    del registry[name]
-            for alias in [a for a, target in _STATE.aliases.items()
-                          if target in (manifest.get("commands") or [])]:
-                _STATE.aliases.pop(alias, None)
-            names = [str((e.get("manifest") or {}).get("name") or mid)
-                     for mid, e in getattr(instance, "_modules", {}).items()
-                     if e.get("enabled")]
-            instance._rcub_user_module_names = names
-            if not enabled:
-                return
-            for cmd in manifest.get("commands") or []:
-                def _make_handler(mid=module_id, c=str(cmd).lower()):
-                    async def _handler(event, _mid=mid, _cmd=c):
-                        args = (event.args or "").split()
-                        await instance._dispatch(event, _mid, _cmd, args)
-                    return _handler
-                aliases = [a for a, tg in
-                           (manifest.get("aliases") or {}).items()
-                           if str(tg).lower() == str(cmd).lower()]
-                _d_ru, _d_en, _cmd_docs = _hotaru_lexicon_docs(manifest)
-                _c_ru, _c_en = _cmd_docs.get(str(cmd).lower(), ["", ""])
-                _register_command(
-                    str(cmd), _make_handler(), display,
-                    {"alias": aliases, "doc": _c_en or _c_ru,
-                     "doc_ru": _c_ru, "doc_en": _c_en},
-                    replace_compat_only=True, stem=display)
-            for _channel, _key in (("bot", "bot_commands"),
-                                   ("guest", "guest_commands"),
-                                   ("inline", "inline_commands")):
-                for cmd in manifest.get(_key) or []:
-                    def _make_handler(mid=module_id, c=str(cmd).lower()):
-                        async def _handler(event, _mid=mid, _cmd=c):
-                            args = (event.args or "").split()
-                            await instance._dispatch(event, _mid, _cmd, args)
-                        return _handler
-                    _register_command(
-                        str(cmd), _make_handler(), display, {},
-                        replace_compat_only=True, stem=display,
-                        channel=_channel)
-        instance._rcub_sync_hotaru_module = _sync_hotaru_module
-        instance._rcub_user_module_names = [
-            str((e.get("manifest") or {}).get("name") or mid)
-            for mid, e in getattr(instance, "_modules", {}).items()
-            if e.get("enabled")]
-    except Exception as e:
-        errors.append("hotaru_compat: %s: %s" % (type(e).__name__, e))
-        _log("hotaru compat load failed:\n%s" % traceback.format_exc())
-    finally:
-        _STATE.current_module = None
-
-
-async def _handle_hotaru_compat(req):
-    instance = _STATE.hotaru_compat
-    if instance is None:
-        # Deferred at startup (no installed .hmod modules): the
-        # first .im/.um touching Hotaru loads the compat now and
-        # registers its commands; Rust refreshes meta after .im.
-        await _load_hotaru_compat([])
-        instance = _STATE.hotaru_compat
-    if instance is None:
-        return _empty_result(found=False)
-    name = _normalize_command_name(req.get("name") or "")
-    handler = None
-    for attr_name in dir(instance):
-        func = getattr(type(instance), attr_name, None)
-        for pattern, _meta in getattr(func, "_mcub_commands", []):
-            if _normalize_command_name(pattern) == name:
-                handler = getattr(instance, attr_name)
-                break
-        if handler is not None:
-            break
-    if handler is None:
-        return _empty_result(found=False)
-    _learn_owner(req)
-    args = req.get("args") or ""
-    text = req.get("text") or (_PREFIX + name)
-    collector = Collector()
-    event = Event(text=text, args=args,
-                  chat_id=int(req.get("chat_id") or 0),
-                  sender_id=int(req.get("sender_id") or 0),
-                  outgoing=bool(req.get("outgoing", True)),
-                  collector=collector, name=name,
-                  message_id=int(req.get("message_id") or 0), extra=req)
-    await _invoke(handler, event, collector, "Hotaru",
-                  report_error=True)
-    return collector.result()
-
-
 async def _handle_atx_install(req):
     """Rust .im/.dlm on a .atx file: install via the ataraxia
     compat pack.install, honest error instead of a crash."""
@@ -23315,7 +23064,7 @@ async def _handle_atx_install(req):
 
 def _detect_framework(path):
     """Framework of a user module by its imports (man type line):
-    hotaru/ataraxia/elys/heroku/hikka, else mcub.
+    ftg/ataraxia/elys/heroku/hikka, else mcub.
     (Dragon/TETKO/Pixelazer compats were removed: their
     modules detect as mcub/hikka and fail honestly on import.)"""
     cached = _FRAMEWORK_CACHE.get(path)
@@ -23339,42 +23088,21 @@ def _detect_framework_src(src):
                    ("hikkatl", "hikka"), ("herokutl", "heroku")):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + tl + r"\b", src):
             return fw
-    for fw in ("hotaru", "ataraxia", "elys",
+    for fw in ("friendly_telegram", "ftg", "ataraxia", "elys",
                "heroku", "hikka"):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + fw + r"\b", src) \
                 or re.search(r"(?m)^\s*from\s+\.\.+\s+import\s+.*\b"
                              + fw + r"\b", src):
-            return fw
-    if "HOTARU" in src[:4096]:
-        return "hotaru"
+            return "ftg" if fw in ("friendly_telegram", "ftg") else fw
     if re.search(r"(?m)^\s*from\s+\.\.+\s+import\s+.*"
                  r"\b(loader|utils)\b", src):
         return "hikka"
     return "mcub"
 
 
-def _hotaru_lexicon_docs(manifest):
-    """(module_desc_ru, module_desc_en, {cmd: (ru, en)}) from the
-    manifest lexicon (SamFiles: description only in lexicon)."""
-    lex = manifest.get("lexicon") or {}
-    def _loc(lang):
-        table = lex.get(lang) if isinstance(lex, dict) else None
-        return table if isinstance(table, dict) else {}
-    ru, en = _loc("ru"), _loc("en")
-    desc_ru = str(ru.get("description") or manifest.get("description") or "")
-    desc_en = str(en.get("description") or manifest.get("description") or "")
-    cmds = {}
-    for lang, table in (("ru", ru), ("en", en)):
-        for cmd, spec in (table.get("commands") or {}).items():
-            text = spec.get("description") if isinstance(spec, dict) else spec
-            slot = cmds.setdefault(str(cmd).lower(), ["", ""])
-            slot[0 if lang == "ru" else 1] = str(text or "")
-    return desc_ru, desc_en, cmds
-
-
 def _meta_fingerprint():
     """Cheap registry fingerprint: refresh_meta after every
-    callback/hotaru action used to rebuild + serialize the full
+    callback action used to rebuild + serialize the full
     meta payload (and Rust re-cloned it into man state) even
     when nothing changed. Handler/instance ids catch reloads;
     names/aliases catch registry edits."""
@@ -23392,12 +23120,6 @@ def _meta_fingerprint():
             tuple(sorted(getattr(
                 _STATE, "functional_styles", {}) or {})),
         ]
-        hotaru = getattr(_STATE, "hotaru_compat", None)
-        if hotaru is not None:
-            parts.append(tuple(sorted(
-                (str(k), bool(v.get("enabled")))
-                for k, v in (getattr(hotaru, "_modules", {})
-                             or {}).items())))
         return str(hash(tuple(parts)))
     except Exception:
         return ""
@@ -23546,30 +23268,12 @@ def _meta_payload(commands, event_types, errors):
                 "name": _stem, "stem": _stem, "author": "",
                 "version": "", "description": "", "banner": "",
                 "framework": "mcub", "style": _style})
-    _hotaru = getattr(_STATE, "hotaru_compat", None)
-    for _mid, _entry in list(
-            getattr(_hotaru, "_modules", {}).items() if _hotaru else []):
-        if not _entry.get("enabled"):
-            continue
-        _manifest = _entry.get("manifest") or {}
-        _d_ru, _d_en, _ = _hotaru_lexicon_docs(_manifest)
-        module_meta.append({
-            "name": str(_manifest.get("name") or _mid),
-            "stem": str(_manifest.get("name") or _mid),
-            "author": str(_manifest.get("developer") or ""),
-            "version": str(_manifest.get("version") or ""),
-            "description": _d_ru or _d_en,
-            "banner": str(_manifest.get("banner") or ""),
-            "framework": "hotaru"})
     return {"type": "ready", "meta_fp": _meta_fingerprint(),
             "commands": commands,
             "command_meta": command_meta,
             "module_meta": module_meta,
             "modules": [i.name for i in _STATE.instances
-                        if not getattr(i, "_rcub_compat", False)]
-                       + list(getattr(_STATE.hotaru_compat,
-                                      "_rcub_user_module_names", [])
-                              or []),
+                        if not getattr(i, "_rcub_compat", False)],
             "events": event_types,
             "watchers": len(_STATE.watchers),
             "event_handlers": len(_STATE.event_handlers),
@@ -23748,7 +23452,6 @@ async def _load_all():
     _STATE.aliases = {}
     _STATE.bot_aliases = {}
     _STATE.guest_aliases = {}
-    _STATE.hotaru_compat = None
     _STATE.regex_commands = []
     _STATE.watchers = []
     _STATE.event_handlers = []
@@ -23790,7 +23493,7 @@ async def _load_all():
         os.path.join(_MODULES_DIR, filename) for filename in files
         if filename.lower().endswith(".py")
         and not filename.startswith((".", "_"))
-        and filename.lower() != "hotarumcub.py"]
+]
     _load_t0 = time.perf_counter()
     _compat_ms_before = _BOOT_COMPAT_MS
     _deps_t0 = time.perf_counter()
@@ -23806,11 +23509,11 @@ async def _load_all():
             _preimport_packages, _cached_packages))
     _scan_task = asyncio.create_task(asyncio.to_thread(
         _scan_module_deps, dep_paths, True))
-    # hikka+mcub are pulled by every dialect except a pure
-    # hotaru install; exec them on the main thread while the
-    # scan runs in its thread instead of idling until it lands.
-    # The scan then ensures whatever else the modules need.
-    if dep_paths and _cached_frameworks != {"hotaru"}:
+    # hikka+mcub are pulled by every dialect; exec them on the
+    # main thread while the scan runs in its thread instead of
+    # idling until it lands. The scan then ensures whatever
+    # else the modules need.
+    if dep_paths:
         _ensure_compats(["hikka", "mcub"])
     dep_packages = await _scan_task
     # Lazy compats: load exactly the frameworks the installed
@@ -23823,8 +23526,6 @@ async def _load_all():
             _frameworks.add(_fw)
         else:
             _frameworks.update(_COMPAT_ORDER)
-    if _hotaru_registry_nonempty():
-        _frameworks.add("hotaru")
     # All declared deps in ONE install pass before any exec:
     # per-module passes paid _refresh_sys_path + dist checks +
     # cache writes serially between modules. The install checks
@@ -23862,10 +23563,6 @@ async def _load_all():
     _exec_times = []
     for filename in files:
         if not filename.lower().endswith(".py") or filename.startswith((".", "_")):
-            continue
-        if filename.lower() == "hotarumcub.py":
-            # Legacy builtin module: Hotaru is loader compat now
-            # (.im), never a user module.
             continue
         stem = filename[:-3]
         path = os.path.join(_MODULES_DIR, filename)
@@ -24316,14 +24013,6 @@ async def _load_all():
     if _BOOT_TIMING:
         _log("[boot] lifecycle %.0f ms" % _lifecycle_ms)
     _STATE.current_module = None
-    _hotaru_t0 = time.perf_counter()
-    if _hotaru_registry_nonempty():
-        await _load_hotaru_compat(errors)
-    elif _BOOT_TIMING:
-        _log("[boot] hotaru compat deferred: no installed modules")
-    _hotaru_ms = (time.perf_counter() - _hotaru_t0) * 1000
-    if _BOOT_TIMING:
-        _log("[boot] hotaru compat %.0f ms" % _hotaru_ms)
     _restore_callbacks()
     # Cache pruning is housekeeping, not readiness: thread it.
     asyncio.create_task(asyncio.to_thread(
@@ -24356,14 +24045,14 @@ async def _load_all():
                 times, key=lambda x: -x[1])[:5] if ms >= 50) or "none"
     _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
          "deps=%.0fms exec=%.0fms lifecycle=%.0fms "
-         "hotaru=%.0fms modules=%.0fms total=%.0fms "
+         "modules=%.0fms total=%.0fms "
          "lifecycle_pending=%d:%s slow_exec=%s "
          "slow_lifecycle=%s"
          % (_sidecar_ms,
             ",".join(n for n in _COMPAT_ORDER
                      if n in _LOADED_COMPATS) or "none",
             _BOOT_COMPAT_MS, _deps_ms, _exec_ms,
-            _lifecycle_ms, _hotaru_ms, _modules_ms,
+            _lifecycle_ms, _modules_ms,
             _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms,
             _life_pending,
             ",".join(_life_pending_names) or "none",
@@ -25406,8 +25095,6 @@ async def _main():
                 _send(await _load_all())
             elif req_type == "command":
                 _send(await _handle_command(req))
-            elif req_type == "hotaru_compat":
-                _send(await _handle_hotaru_compat(req))
             elif req_type == "atx_install":
                 _send(await _handle_atx_install(req))
             elif req_type == "watcher":
@@ -25653,7 +25340,7 @@ mod tests {
             "class ConfigCategory(Group):",
             "ataraxia.loader",
             "ataraxia.inline.screens",
-            "hotaru_sdk",
+            "register_ftg_compat",
             "core_inline.handlers",
             "def register_taps",
             "async def show",
@@ -25821,7 +25508,7 @@ class HikkaMod(loader.Module):
         let _ = std::fs::remove_dir_all(&base);
     }
     #[tokio::test]
-    async fn restart_caches_scan_and_compile_and_defers_hotaru() {
+    async fn restart_caches_scan_and_compile() {
         if !python3_available() {
             return;
         }
@@ -25848,9 +25535,6 @@ class HikkaMod(loader.Module):
         let py = start(base.clone(), env.clone()).await;
         assert!(py.modules().contains(&"SpeedMod".to_string()),
                 "modules {:?}", py.modules());
-        // No installed .hmod modules: Hotaru compat is deferred,
-        // not exec'd into the registry at startup.
-        assert!(!py.modules().contains(&"Hotaru".to_string()));
         let out = py.dispatch("speed", "", ".speed", 555, 777)
             .await.expect("speed output");
         assert!(out.contains("alpha"), "got {out}");
@@ -26978,199 +26662,6 @@ class LibMod(ModuleBase):
     }
 
     #[tokio::test]
-    async fn hotaru_compat_and_installed_commands_work() {
-        if !python3_available() {
-            return;
-        }
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "rcub_hotaru_it_{}_{}", std::process::id(), nanos));
-        let modules = base.join("modules_loaded");
-        std::fs::create_dir_all(&modules).unwrap();
-        // Legacy builtin module file: must be skipped, not loaded.
-        std::fs::write(modules.join("HotaruMCUB.py"),
-            "raise RuntimeError('legacy module must not load')\n").unwrap();
-        // Duplicate command: last installed module wins.
-        std::fs::write(modules.join("aaa_dup.py"), r#"
-from core.lib.loader.module_base import ModuleBase, command
-class A(ModuleBase):
-    name = "A"
-    @command("dupcmd")
-    async def cmd_dup(self, event):
-        await event.edit("old")
-"#).unwrap();
-        std::fs::write(modules.join("zzz_dup.py"), r#"
-from core.lib.loader.module_base import ModuleBase, command, bot_command
-class Z(ModuleBase):
-    name = "Z"
-    @bot_command("bothcmd")
-    async def bot_both(self, event):
-        await event.edit("bot")
-    @command("bothcmd")
-    async def cmd_both(self, event):
-        await event.edit("owner")
-    @command("dupcmd")
-    async def cmd_dup(self, event):
-        await event.edit("new")
-"#).unwrap();
-        let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        for compat in ["telethon", "hikka", "heroku", "elys", "mcub",
-                       "ataraxia", "hotaru"] {
-            assert!(base.join("compats").join(compat)
-                        .join("compat.py").exists(),
-                    "missing compats/{compat}/compat.py");
-        }
-        assert!(base.join("compats/hotaru/loader.py").exists());
-        assert!(!modules.join("HotaruMCUB.py").exists()
-            || py.load_errors().is_empty(),
-            "legacy errors: {:?}", py.load_errors());
-        assert!(!py.modules().iter().any(|m| m == "Hotaru"),
-            "modules: {:?}", py.modules());
-        for expected in ["dupcmd", "bothcmd"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                "missing {expected} in {:?}", py.commands());
-        }
-        // No exposed Hotaru commands: .im installs, .um unloads.
-        for gone in ["hotaru", "ht", "ld", "hmods", "hkernel",
-                     "hbackup", "hdash", "botfather", "hupdate",
-                     "hcatalog"] {
-            assert!(!py.commands().contains(&gone.to_string()),
-                "exposed Hotaru command {gone} in {:?}", py.commands());
-            assert!(!py.command_meta().iter().any(|m| m.name == gone),
-                "Hotaru command {gone} in man meta");
-        }
-        let out = py.dispatch("dupcmd", "", ".dupcmd", 555, 777)
-            .await.expect("dupcmd");
-        assert!(out.contains("new"), "got {out}");
-        let out = py.dispatch("bothcmd", "", ".bothcmd", 555, 777)
-            .await.expect("bothcmd");
-        assert!(out.contains("owner"), "got {out}");
-        // .hmods is not a command anymore; internal dispatch only.
-        let out = py.dispatch("hmods", "", ".hmods", 555, 777).await;
-        assert!(out.is_none(), "hmods must not dispatch: {out:?}");
-        let outs = py.hotaru_compat("hmods", "", ".hmods", 555, 777, 1,
-            json!({})).await.expect("hotaru compat dispatch");
-        assert!(!outs.is_empty(), "compat hmods empty");
-        // Reload keeps Hotaru commands unexposed.
-        py.reload().await.unwrap();
-        assert!(!py.commands().contains(&"ld".to_string()));
-        assert!(!py.modules().iter().any(|m| m == "Hotaru"));
-    }
-
-    #[tokio::test]
-    async fn hotaru_ld_reply_download_fallback_samfiles() {
-        // .im on a classic .hmod reply: download_media(bytes)
-        // returning b"" used to reach parse_classic_manifest and
-        // surface as «Манифест: пустой модуль» for a good file
-        // (SamFiles-1.2.1_0_lgyp.hmod). cmd_ld must fall back to
-        // download_media(str path), and an all-empty download must
-        // be an honest download error, never «пустой модуль».
-        if !python3_available() {
-            return;
-        }
-        std::env::set_var("RCUB_NO_PIP", "1");
-        let file_name = "SamFiles-1.2.1_0_lgyp.hmod";
-        let real = PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("workspace/user/files").join(file_name);
-        let source: Vec<u8> = std::fs::read(&real).unwrap_or_else(|_| {
-            concat!(
-                "HOTARU = {\"id\": \"samfiles\", \"name\": \"SamFiles\", ",
-                "\"version\": \"1.2.1\", ",
-                "\"commands\": [\"sam\", \"samget\", \"samdel\"], ",
-                "\"capabilities\": [\"net\", \"files\", \"assets\", ",
-                "\"state\", \"shell\"]}\n",
-                "async def sam(ctx):\n    pass\n",
-            ).as_bytes().to_vec()
-        });
-        let size = source.len() as i64;
-        let fail_all = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let handler: ActionHandler = {
-            let fail_all = Arc::clone(&fail_all);
-            Arc::new(move |action: Value| {
-                let fail_all = Arc::clone(&fail_all);
-                let source = source.clone();
-                Box::pin(async move {
-                    let kind = action.get("kind")
-                        .and_then(Value::as_str).unwrap_or("");
-                    Ok(match kind {
-                        "get_messages" => {
-                            let doc = json!({
-                                "kind": "document", "id": 4242,
-                                "name": file_name, "file_name": file_name,
-                                "size": size,
-                                "mime_type": "application/octet-stream",
-                                "attributes": [{"type": "filename",
-                                                "file_name": file_name}],
-                            });
-                            json!({"messages": [{
-                                "id": 42, "chat_id": 555,
-                                "sender_id": 777, "text": "",
-                                "outgoing": true,
-                                "media": doc.clone(), "document": doc,
-                            }]})
-                        }
-                        "download_media" => {
-                            if action.get("want_bytes")
-                                .and_then(Value::as_bool).unwrap_or(false)
-                            {
-                                // The reported bug: empty bytes.
-                                json!({"data_b64": "", "size": 0,
-                                       "path": "/tmp/rcub_empty.hmod"})
-                            } else if let Some(path) = action.get("path")
-                                .and_then(Value::as_str)
-                            {
-                                let bytes: &[u8] =
-                                    if fail_all.load(
-                                        std::sync::atomic::Ordering::Relaxed)
-                                    { &[] } else { &source };
-                                std::fs::write(path, bytes)
-                                    .map_err(|e| e.to_string())?;
-                                json!(path)
-                            } else {
-                                Value::Null
-                            }
-                        }
-                        "get_me" => json!({"id": 777, "chat_id": 777,
-                                           "kind": "user",
-                                           "username": "owner"}),
-                        _ => json!(true),
-                    })
-                })
-            })
-        };
-        let base = temp_base("hotaru_ld");
-        let py = PyModules::start_with_handler(
-            base.to_str().unwrap(), Some(handler)).await.unwrap();
-        let extra = json!({
-            "id": 43, "chat_id": 555, "sender_id": 777,
-            "text": ".im", "raw_text": ".im", "outgoing": true,
-            "reply_to_msg_id": 42,
-            "reply_to": {"msg_id": 42, "top_id": null},
-        });
-        let outs = py.hotaru_compat("ld", "", ".ld", 555, 777, 43,
-            extra.clone()).await.expect("hotaru ld dispatch");
-        let html = join_html(&outs);
-        assert!(html.contains("SamFiles"),
-                "consent form must name SamFiles, got {html}");
-        assert!(!html.contains("пустой модуль"),
-                "empty-bytes download leaked to manifest: {html}");
-        // All download routes empty: honest error with attempts.
-        fail_all.store(true, std::sync::atomic::Ordering::Relaxed);
-        let outs = py.hotaru_compat("ld", "", ".ld", 555, 777, 43,
-            extra).await.expect("hotaru ld dispatch (empty)");
-        let html = join_html(&outs);
-        assert!(html.contains("не удалось скачать"),
-                "expected honest download error, got {html}");
-        assert!(!html.contains("пустой модуль"),
-                "empty download still blamed on manifest: {html}");
-        drop(py);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
     async fn guest_bot_examples_all_frameworks() {
         if !python3_available() {
             return;
@@ -27180,7 +26671,7 @@ class Z(ModuleBase):
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples/guest-bot");
         for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "hotaru"] {
+                   "ftg"] {
             let src = examples.join(format!("{fw}_guest_bot.py"));
             std::fs::copy(&src, modules.join(format!("{fw}_guest_bot.py")))
                 .unwrap_or_else(|e| panic!("copy {src:?}: {e}"));
@@ -27189,7 +26680,7 @@ class Z(ModuleBase):
         assert!(py.load_errors().is_empty(),
                 "errors: {:?}", py.load_errors());
         for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "hotaru"] {
+                   "ftg"] {
             // Owner channel.
             let out = py.dispatch(&format!("{fw}ping"), "",
                                   &format!(".{fw}ping"), 555, 777)
@@ -27525,7 +27016,7 @@ for pkg in pkgs:
         std::fs::write(
             modules.join("req_mod.py"),
             r#"
-# Requires: pixelazer, hikka heroku elys ataraxia hotaru speedtest-cli # comment
+# Requires: pixelazer, hikka heroku elys ataraxia ftg speedtest-cli # comment
 import speedtest
 from .. import loader, utils
 
@@ -27602,7 +27093,7 @@ class BatchMod(loader.Module):
         assert!(outs[2].contains("batch:rcub-fake-three"), "{}", outs[2]);
         let log = std::fs::read_to_string(base.join("pip.log")).unwrap();
         for framework in ["pixelazer", "hikka", "heroku", "elys",
-                          "ataraxia", "hotaru"] {
+                          "ataraxia", "ftg"] {
             assert!(
                 !log.split_whitespace().any(|t| t == framework),
                 "framework {framework} reached pip:\n{log}"
@@ -28059,11 +27550,6 @@ class Later(loader.Module):
         let status = py.dispatch_status_extra(
             "nosuchcmd", "", ".nosuchcmd", 555, 777, 1, json!({})).await;
         assert!(!status.found && !status.denied);
-        // Direct Hotaru compat still installs packages even though a
-        // user module owns the ld command name.
-        let outs = py.hotaru_compat("hmods", "", ".hmods", 555, 777, 1,
-            json!({})).await.expect("hotaru compat");
-        assert!(!outs.is_empty());
         assert!(!py.conflicts().is_empty(),
             "dup2 conflict not reported");
         drop(py);

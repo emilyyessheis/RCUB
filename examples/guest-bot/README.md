@@ -1,7 +1,7 @@
 # Guest / bot команды: все фреймворки, семантика guest
 
 Примеры рядом: `mcub_`, `hikka_`, `heroku_`, `ataraxia_`, `elys_`,
-`pixelazer_`, `hotaru_guest_bot.py`. Положить в `modules_loaded/`
+`ftg_guest_bot.py`. Положить в `modules_loaded/`
 (или `.iload` ответом на файл) — каждый даёт три команды трёх каналов.
 
 ## Три канала, три реестра
@@ -19,12 +19,9 @@
 
 Регистрация одинакова везде: MCUB — `@guest_command`/`@bot_command`
 из `core.lib.loader.module_base` (или `kernel.register.guest_command`);
-Hikka/Heroku/Elys/Pixelazer/Ataraxia/Hotaru — `@loader.guest_command` /
-`@loader.bot_command` (расширение RCUB: в апстримах Hikka/Heroku/Elys/
-Pixelazer guest-режима нет, inline там — `inline_handler`). Hotaru
-`.hmod`: имена в манифесте `guest_commands`/`bot_commands`, хендлеры —
-`@hotaru_sdk.guest_command(...)` на Cog или функции
-`guest_command_<имя>`/`bot_command_<имя>`. Алиасы: `alias="hi"` или
+Hikka/Heroku/FTG/Elys/Ataraxia — `@loader.guest_command` /
+`@loader.bot_command` (расширение RCUB: в апстримах guest-режима
+нет, inline там — `inline_handler`). Алиасы: `alias="hi"` или
 `alias=["hi"]`, свой реестр алиасов на канал.
 
 ## Семантика guest
@@ -78,8 +75,8 @@ Pixelazer guest-режима нет, inline там — `inline_handler`). Hotaru
 ## Requires: pip-зависимости, фреймворки — не в pip
 
 В каждом примере первая строка — `# requires: <фреймворк>`. Это
-специально: `pixelazer`, `hikka`, `heroku`, `elys`, `ataraxia`,
-`hotaru` (и `mcub`, `*tl`-форки) — не pip-пакеты, их даёт
+специально: `hikka`, `heroku`, `ftg`, `elys`, `ataraxia`
+(и `mcub`, `*tl`-форки) — не pip-пакеты, их даёт
 compat-слой RCUB. Такие имена из заголовка фильтруются и в pip
 не уходят — чужой модуль с `# requires: pixelazer` не потянет
 одноимённый пакет с PyPI и не отравит кэш неудач.

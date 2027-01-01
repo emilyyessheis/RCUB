@@ -1,4 +1,4 @@
-# ataraxia compat
+# ataraxia compat — stable (Ethene + Rise)
 
 Ataraxia (git.break.wtf/xenside/ataraxia, Hikka API) compat:
 `ataraxia.loader/utils/security/validators/types/inline/geek/

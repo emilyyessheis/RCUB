@@ -886,14 +886,15 @@ pub fn is_framework_package(spec: &str) -> bool {
         norm.as_str(),
         "hikka" | "hikkatl" | "heroku"
             | "herokutl" | "elys" | "elystl" | "ataraxia"
-            | "ataraxiatl" | "hotaru" | "hotaru-sdk" | "mcub" | "core"
+            | "ataraxiatl" | "ftg" | "friendly-telegram"
+            | "friendly_telegram" | "mcub" | "core"
             | "core-inline" | "mcub-utils" | "rcub-modules"
             // Dragon/TETKO/Pixelazer compats removed, but keep
             // blocking: never let pip install the real Pyrogram
             // or a foreign tetko/pixelazer package silently.
             | "dragon" | "dragon-userbot" | "pyrogram" | "tetko"
             | "tetko-userbot" | "pixelazer" | "pixelazertl"
-            | "pixelazer-tl"
+            | "pixelazer-tl" | "hotaru" | "hotaru-sdk"
     )
 }
 
@@ -1172,7 +1173,7 @@ pub fn strip_empty_meta(text: &str, version: &str, author: &str) -> String {
 }
 
 /// Framework a module was written for, by imports/manifest:
-/// hotaru/ataraxia/elys/heroku/hikka, else mcub.
+/// ftg/ataraxia/elys/heroku/hikka, else mcub.
 /// (Dragon/TETKO/Pixelazer compats were removed: their modules
 /// detect as mcub/hikka and fail honestly on import.)
 pub fn detect_framework(source: &str) -> &'static str {
@@ -1180,9 +1181,6 @@ pub fn detect_framework(source: &str) -> &'static str {
     while end > 0 && !source.is_char_boundary(end) { end -= 1; }
     let head = &source[..end];
     if head.contains("heroku_min") { return "heroku"; }
-    if head.contains("HOTARU = {") || head.contains("HOTARU={") {
-        return "hotaru";
-    }
     // Telethon-fork imports name the framework even when the module
     // itself uses the relative Hikka form (`from .. import loader`):
     // XCdn is Ataraxia because it imports ataraxiatl.*, not Hikka.
@@ -1199,7 +1197,8 @@ pub fn detect_framework(source: &str) -> &'static str {
             }
         }
     }
-    for fw in ["hotaru", "ataraxia", "elys", "heroku", "hikka"] {
+    for fw in ["friendly_telegram", "ftg", "ataraxia", "elys",
+               "heroku", "hikka"] {
         for line in head.lines() {
             let l = line.trim_start();
             if (l.starts_with("from ") || l.starts_with("import "))
@@ -1207,7 +1206,8 @@ pub fn detect_framework(source: &str) -> &'static str {
                     .any(|w| w == fw)
             {
                 return match fw {
-                    "hotaru" => "hotaru", "ataraxia" => "ataraxia",
+                    "friendly_telegram" | "ftg" => "ftg",
+                    "ataraxia" => "ataraxia",
                     "elys" => "elys",
                     "heroku" => "heroku", _ => "hikka",
                 };
@@ -1273,7 +1273,7 @@ const FORBIDDEN_STEMS: &[&str] = &[
     "functools", "itertools", "operator", "contextlib", "dataclasses",
     "enum", "abc", "copy", "time", "math", "glob", "shutil", "tempfile",
     "zipfile", "tarfile", "gzip", "ast", "dis", "gc", "weakref",
-    "hotarumcub", "__init__",
+    "__init__",
 ];
 /// Unified stem validation for every install entry point.
 pub fn valid_stem(stem: &str) -> bool {
@@ -1358,11 +1358,6 @@ pub fn is_atx_url(url: &str) -> bool {
     is_atx_name(clean)
 }
 
-pub fn is_archive_url(url: &str) -> bool {
-    let clean = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
-    [".zip", ".tar.gz", ".tgz", ".tar", ".tar.zst", ".zst"]
-        .iter().any(|e| clean.ends_with(e))
-}
 pub fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::new();
@@ -1892,7 +1887,11 @@ mod tests {
 
     #[test]
     fn framework_detection() {
-        assert_eq!(detect_framework("HOTARU = {}\n"), "hotaru");
+        assert_eq!(detect_framework("from friendly_telegram import loader\n"), "ftg");
+        assert_eq!(detect_framework("from ftg import loader\n"), "ftg");
+        // Hotaru compat removed: HOTARU modules detect as mcub
+        // and fail honestly on import.
+        assert_eq!(detect_framework("HOTARU = {}\n"), "mcub");
         assert_eq!(detect_framework("from ataraxia import loader\n"), "ataraxia");
         assert_eq!(detect_framework("from elys import loader\n"), "elys");
         assert_eq!(detect_framework("from pixelazer import loader\n"), "mcub");
@@ -2010,7 +2009,7 @@ mod tests {
         assert!(!valid_stem("_foo"));
         assert!(!valid_stem("123"));
         assert!(!valid_stem("-foo"));
-        assert!(!valid_stem("HotaruMCUB"));
+        assert!(valid_stem("HotaruMCUB"));
         assert!(!valid_stem("os"));
         assert_eq!(stem_from_url("https://e.com/a/Foo.PY?x=1"), "Foo");
         // .im reply on files with -, spaces, dots, parens, Cyrillic:
@@ -2039,7 +2038,7 @@ mod tests {
         assert_eq!(
             parse_requires(
                 "# requires: pixelazer hikka heroku elys ataraxia \
-                 hotaru speedtest-cli\n"),
+                 ftg speedtest-cli\n"),
             vec!["speedtest-cli"]);
         assert_eq!(
             parse_requires("# Requires: Pixelazer, requests # note\n"),

@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.44";
+pub const VERSION: &str = "2.4.45";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2492,9 +2492,9 @@ static USER_MODULE_NAMES: std::sync::RwLock<Vec<String>> =
     std::sync::RwLock::new(Vec::new());
 
 /// Installed module names from every compat (MCUB/Hikka/Heroku/
-/// Ataraxia/Elys/Hotaru .hmod), synced by main from the sidecar.
+/// Ataraxia/Elys/FTG), synced by main from the sidecar.
 /// They are user modules in man/cfg even without a .py file in
-/// modules_loaded (Hotaru packages) or when the instance name
+/// modules_loaded or when the instance name
 /// differs from the file stem.
 pub fn set_user_modules(names: Vec<String>) {
     if let Ok(mut slot) = USER_MODULE_NAMES.write() {
@@ -2964,7 +2964,7 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
     );
     // Module type by the framework the module was written for
     // (sidecar module_meta.framework); only native MCUB modules get
-    // the Kernel-style line, Hotaru/Ataraxia/etc. name their own.
+    // the Kernel-style line, FTG/Ataraxia/etc. name their own.
     let framework = if entry.system {
         "mcub".to_string()
     } else {
@@ -2997,8 +2997,8 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
             })
     };
     let type_text = match framework.as_str() {
-        "hotaru" => tr2(lang, "Модуль Hotaru (.hmod), работает через Hotaru compat",
-                        "Hotaru module (.hmod), runs via Hotaru compat"),
+        "ftg" => tr2(lang, "Модуль FTG, работает через FTG compat",
+                     "FTG module, runs via FTG compat"),
         "ataraxia" => ataraxia_type_text(lang, user_module_meta(&entry.name)
             .map(|m| m.ethene).unwrap_or(false)),
         "elys" => tr2(lang, "Модуль Elys, работает через Elys compat",
@@ -4066,10 +4066,6 @@ pub fn module_config_defaults(module: &str) -> Vec<(&'static str, &'static str)>
             ("loader_protect_system", "true"),
             ("loader_show_banners", "true"),
             ("loader_allow_hikka_modules", "true"),
-        ],
-        "Hotaru" => vec![
-            ("kernel_mode", "photo"), ("backup_password", ""),
-            ("enabled", "true"),
         ],
         "tr" => vec![("tr_lang", "ru"), ("use_telethon", "true")],
         "api_protection" => vec![
@@ -10168,18 +10164,21 @@ pub fn logs_warning_form(
 /// the Material Expressive pack (sparkle/check/warning).
 fn compats_text() -> String {
     // Display order + names; unknown future compats append as-is.
+    // Ataraxia ships both dialects: Ethene and Rise, both stable.
     const ORDER: &[(&str, &str)] = &[
         ("mcub", "MCUB"),
         ("hikka", "Hikka"),
         ("heroku", "Heroku"),
-        ("ataraxia", "Ataraxia Ethene"),
+        ("ftg", "FTG"),
         ("elys", "Elys"),
-        ("hotaru", "Hotaru"),
+        ("ataraxia", "Ataraxia Ethene"),
+        ("ataraxia-rise", "Ataraxia Rise"),
     ];
     // Internal surfaces, not module-framework compats: never listed.
     const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon", "tetko"];
     // Stable per src/compats/<name>/README.md; the rest are beta.
-    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "elys"];
+    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "ftg", "elys",
+                              "ataraxia", "ataraxia-rise"];
     let names: Vec<&str> = crate::pymodules::compat_names()
         .into_iter()
         .filter(|name| !HIDDEN.contains(name))
@@ -10187,7 +10186,8 @@ fn compats_text() -> String {
     let mut ordered: Vec<&str> = ORDER
         .iter()
         .map(|(key, _)| *key)
-        .filter(|key| names.contains(key))
+        .filter(|key| names.contains(key)
+            || (*key == "ataraxia-rise" && names.contains(&"ataraxia")))
         .collect();
     for name in &names {
         if !ordered.contains(name) {
@@ -10219,7 +10219,7 @@ fn compats_text() -> String {
     format!(
         "<blockquote>{} Current compats: {}</blockquote>\n<blockquote>{}</blockquote>",
         tg_href("5359785904535774578", "🧩"),
-        ordered.len(),
+        lines.len(),
         lines.join("\n"),
     )
 }
@@ -10439,7 +10439,7 @@ pub fn user_modules() -> Vec<String> {
             let name = e.file_name().to_string_lossy().to_string();
             if let Some(stem) = name.strip_suffix(".py") {
                 if !stem.starts_with(['_', '.'])
-                    && !stem.eq_ignore_ascii_case("HotaruMCUB") {
+{
                     out.push(stem.to_string());
                 }
             }
@@ -10463,8 +10463,6 @@ pub fn user_modules() -> Vec<String> {
             if !name.is_empty()
                 && !SYSTEM_MODULES.iter().any(|m| m.eq_ignore_ascii_case(name))
                 && !name.eq_ignore_ascii_case("loader")
-                && !name.eq_ignore_ascii_case("Hotaru")
-                && !name.eq_ignore_ascii_case("HotaruMCUB")
                 && !out.iter().any(|o| o.eq_ignore_ascii_case(name))
             {
                 out.push(name.clone());
@@ -10478,7 +10476,6 @@ pub fn user_modules() -> Vec<String> {
             if !name.is_empty()
                 && !SYSTEM_MODULES.iter().any(|x| x.eq_ignore_ascii_case(name))
                 && !name.eq_ignore_ascii_case("loader")
-                && !name.eq_ignore_ascii_case("Hotaru")
                 && !out.iter().any(|o| o.eq_ignore_ascii_case(name))
             {
                 out.push(name.clone());
@@ -11300,9 +11297,9 @@ mod tests {
         let out = handle_system("compats", "", ".", "ru").unwrap();
         // Module-framework compats only: Telethon is
         // internal surfaces and stay hidden visually.
-        assert!(out.contains("Current compats: 6"), "{out}");
-        for name in ["MCUB", "Hikka", "Heroku", "Ataraxia Ethene", "Elys",
-                     "Hotaru"] {
+        assert!(out.contains("Current compats: 7"), "{out}");
+        for name in ["MCUB", "Hikka", "Heroku", "FTG", "Elys",
+                     "Ataraxia Ethene", "Ataraxia Rise"] {
             assert!(out.contains(name), "{name} missing in {out}");
         }
         assert!(!out.contains("Dragon"), "{out}");
@@ -11316,8 +11313,14 @@ mod tests {
             href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Hikka — stable",
             href("5118861066981344121", "✅"))), "{out}");
-        assert!(out.contains(&format!("{} Ataraxia Ethene — beta",
-            href("5409235172979672859", "⚠️"))), "{out}");
+        assert!(out.contains(&format!("{} Ataraxia Ethene — stable",
+            href("5118861066981344121", "✅"))), "{out}");
+        assert!(out.contains(&format!("{} Ataraxia Rise — stable",
+            href("5118861066981344121", "✅"))), "{out}");
+        assert!(out.contains(&format!("{} FTG — stable",
+            href("5118861066981344121", "✅"))), "{out}");
+        assert!(!out.contains("beta"), "{out}");
+        assert!(!out.contains("Hotaru"), "{out}");
         assert!(out.contains("tg://emoji?id=5359785904535774578"), "{out}");
         assert!(!out.contains("🟡"), "{out}");
         // No ChatGPT green-circle / MCUB orange ids in .compats:

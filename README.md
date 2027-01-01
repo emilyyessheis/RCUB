@@ -36,8 +36,8 @@ MCUB, Hikka, Heroku and more install the same way: reply with `.im`.
 - ⚡ **Fast restart** — lazy compats, bytecode and metadata caches,
   parallel module lifecycle; a one-line `[boot]` summary shows where
   every millisecond went.
-- 🧩 **Module compats** — MCUB, Hikka and Heroku modules are stable;
-  Ataraxia, Elys and Hotaru (`.hmod` / `.hkernel` / `.hbk`) are beta.
+- 🧩 **Module compats** — MCUB, Hikka, Heroku, FTG, Elys and
+  Ataraxia (Ethene and Rise) modules are all stable.
   Each compat is a real multi-file package under `src/compats/`.
 - 🔃 **Update channels** — Stable or Fast, picked in an inline form.
   Python-side hotfixes ship from the `hotfixes` branch and apply
@@ -59,7 +59,7 @@ MCUB, Hikka, Heroku and more install the same way: reply with `.im`.
 | Kernel | Rust (grammers MTProto) | Python (Telethon) | Python (Telethon) |
 | Module language | Python (sidecar) | Python | Python |
 | Own modules | MCUB native | MCUB native | Hikka native |
-| Foreign modules | Hikka, Heroku, Ataraxia, Elys, Hotaru compats | Hikka compat | — |
+| Foreign modules | Hikka, Heroku, FTG, Ataraxia, Elys compats | Hikka compat | — |
 | Updates | Stable/Fast channels, hotfixes without core restart, digest-verified | git / release update | git update |
 | Platforms | Termux arm64, Linux x86_64, Docker | Linux, Termux, Docker | Linux, Termux, Docker |
 | Config format | MCUB `config.json` | MCUB `config.json` | own |
@@ -147,7 +147,7 @@ Change it any time with `.setprefix`.
 | `.restart` | restart the userbot |
 
 Modules install the same way whatever framework they were written
-for: `.py`, `.hmod`, `.hkernel`, `.hbk` and archives via `.im`,
+for: `.py` and Ataraxia `.atx` packages via `.im`,
 repositories via `.addrepo <url>` / `.dlm`. Installed modules appear
 in `.man` and `.cfg` with their real framework type, author and
 version.
@@ -159,9 +159,9 @@ version.
 | `src/compats/mcub` | MCUB native modules | 🟢 stable |
 | `src/compats/hikka` | Hikka | 🟢 stable |
 | `src/compats/heroku` | Heroku | 🟢 stable |
-| `src/compats/ataraxia` | Ataraxia | 🟡 beta |
-| `src/compats/elys` | Elys | 🟡 beta |
-| `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, via `.im` / `.um`) | 🟡 beta |
+| `src/compats/ftg` | FTG (Friendly Telegram) | 🟢 stable |
+| `src/compats/ataraxia` | Ataraxia Ethene + Rise | 🟢 stable |
+| `src/compats/elys` | Elys | 🟢 stable |
 
 Each compat lives in its own folder with its own README.
 
@@ -180,6 +180,14 @@ Python-side fixes (compats, sidecar) ship as **hotfixes** from the
 restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
+
+## What's new in 2.4.45
+
+- New FTG (Friendly Telegram) compat, stable: full multi-file
+  package, `friendly_telegram.*` / `ftg.*` imports, loader,
+  config, db, inline forms, security.
+- Ataraxia Ethene and Ataraxia Rise are both stable now.
+- Hotaru compat removed.
 
 ## What's new in 2.4.44
 

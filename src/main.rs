@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.44";
+const VERSION: &str = "2.4.45";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -2471,7 +2471,7 @@ fn module_loaded_text(
     let framework = loader::detect_framework(source);
     let type_text = if framework != "mcub" {
         let name = match framework {
-            "hotaru" => "Hotaru",
+            "ftg" => "FTG",
             "ataraxia" if live_ethene
                 || loader::is_ataraxia_ethene_source(source) =>
                 "Ataraxia Ethene",
@@ -2542,8 +2542,7 @@ fn module_entries(st: &State) -> Vec<ModuleEntry> {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if let Some(stem) = name.strip_suffix(".py") {
-                if stem.eq_ignore_ascii_case("HotaruMCUB")
-                    || stem.starts_with(['_', '.'])
+                if stem.starts_with(['_', '.'])
                 {
                     continue;
                 }
@@ -2575,7 +2574,7 @@ fn module_entries(st: &State) -> Vec<ModuleEntry> {
             }
         }
         for m in py.command_meta() {
-            // Hotaru display modules: stem == display, no .py file.
+            // Display modules: stem == display, no .py file.
             if m.module.is_empty() || m.module == "loader" {
                 continue;
             }
@@ -3056,28 +3055,6 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
             return;
         }
         let clean = lower_arg.split(['?', '#']).next().unwrap_or(&lower_arg);
-        let cmd = if clean.ends_with(".hbk") { Some("hbackup") }
-            else if loader::is_archive_url(arg)
-                || clean.ends_with(".hmod") || clean.ends_with(".hkernel")
-            { Some("ld") }
-            else { None };
-        if let Some(cmd) = cmd {
-            if let Some(py) = &st.py {
-                let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-                if let Some(outputs) = py.hotaru_compat(
-                    cmd, arg, &format!("{prefix}im {arg}"), chat_id,
-                    st.owner_id(), msg.id() as i64, message_json(msg)).await {
-                    render_py_outputs(client, msg, st, outputs).await;
-                    if py.refresh_meta().await {
-                        sync_man_meta(st);
-                    }
-                    return;
-                }
-            }
-            edit(msg, &format!("{} <b>Hotaru compat is not loaded</b>",
-                tg("5370843963559254781", "😖"))).await;
-            return;
-        }
         if clean.ends_with(".py") {
             let stem = loader::stem_from_url(arg);
             let outcome = dlm_install_url(
@@ -3164,30 +3141,6 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
         }
         return;
     }
-    // Hotaru packages: .hmod/.hkernel install and .hbk restore go
-    // through the loader Hotaru compat (Capability Consent etc.),
-    // never through a HotaruMCUB user module.
-    if lower.ends_with(".hmod") || lower.ends_with(".hkernel")
-        || lower.ends_with(".hbk")
-        || loader::is_archive_url(&base)
-    {
-        if let Some(py) = &st.py {
-            let cmd = if lower.ends_with(".hbk") { "hbackup" } else { "ld" };
-            let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-            if let Some(outputs) = py.hotaru_compat(
-                cmd, "", &format!("{prefix}im"), chat_id,
-                st.owner_id(), msg.id() as i64, message_json(msg)).await {
-                render_py_outputs(client, msg, st, outputs).await;
-                if py.refresh_meta().await {
-                    sync_man_meta(st);
-                }
-                return;
-            }
-        }
-        edit(msg, &format!("{} <b>Hotaru compat is not loaded</b>",
-            tg("5370843963559254781", "😖"))).await;
-        return;
-    }
     if !lower.ends_with(".py") {
         edit(msg, &reply_to_py).await;
         return;
@@ -3265,38 +3218,6 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
     ]);
     log.add_key("log_filename", &[("filename", &base)]);
     log.add_key("log_checking_compatibility", &[]);
-    let source = String::from_utf8_lossy(&bytes).to_string();
-    // Classic Hotaru module sent as .py: HOTARU = {...} first
-    // statement -> loader compat, not modules_loaded.
-    let head: String = source.lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .take(3).collect::<Vec<_>>().join("\n");
-    let head_trim = head.trim_start();
-    let hotaru_classic = head_trim.strip_prefix("HOTARU")
-        .map(|rest| {
-            let rest = rest.trim_start();
-            rest.strip_prefix('=')
-                .map(|rest| rest.trim_start().starts_with('{'))
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    if hotaru_classic {
-        if let Some(py) = &st.py {
-            let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-            if let Some(outputs) = py.hotaru_compat(
-                "ld", "", &format!("{prefix}im"), chat_id,
-                st.owner_id(), msg.id() as i64, message_json(msg)).await {
-                render_py_outputs(client, msg, st, outputs).await;
-                if py.refresh_meta().await {
-                    sync_man_meta(st);
-                }
-                return;
-            }
-        }
-        edit(msg, &format!("{} <b>Hotaru compat is not loaded</b>",
-            tg("5370843963559254781", "😖"))).await;
-        return;
-    }
     match install_module_source(
         st, &stem, &bytes, prefix, lang, &mut log, None, Some(msg),
         false).await
@@ -4146,35 +4067,8 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
                     }
                     ResolveModule::Found(entry) => {
                         let Some(file) = &entry.file else {
-                            // Hotaru module: no .py file, unload is
-                            // still .um — internal compat removes it
-                            // from the registry (no .hmods command).
-                            let display = entry.names.last()
-                                .cloned().unwrap_or_else(|| entry.stem.clone());
-                            let mut done = false;
-                            if let Some(py) = &st.py {
-                                if let Some(outputs) = py.hotaru_compat(
-                                    "hmods",
-                                    &format!("remove {}", entry.stem),
-                                    &format!("{prefix}um {}", entry.stem),
-                                    msg.peer_id().bot_api_dialog_id().unwrap_or(0),
-                                    st.owner_id(), msg.id() as i64,
-                                    message_json(&msg)).await {
-                                    done = outputs.iter().any(|o| {
-                                        o.html.contains("✅ remove")
-                                            || o.text.contains("✅ remove")
-                                    });
-                                }
-                            }
-                            if done {
-                                store_module_source(&entry.stem, None);
-                                store_module_source(&display, None);
-                                wipe_names.extend(entry.names.clone());
-                                removed.push(display);
-                            } else {
-                                failed.push(loader::loader_str(&lang, "um_not_found",
-                                    &[("module_name", name.as_str())]));
-                            }
+                            failed.push(loader::loader_str(&lang, "um_not_found",
+                                &[("module_name", name.as_str())]));
                             continue;
                         };
                         let display = entry.names.last()
@@ -4942,22 +4836,6 @@ fn dispatch_message(
     }
 }
 
-/// Hotaru is loader compat (.im / sidecar), not a user module.
-/// Remove the legacy auto-installed HotaruMCUB.py from
-/// modules_loaded/ so it stops showing up as a module and stealing
-/// command registrations. Only files carrying the old builtin
-/// marker are deleted.
-fn remove_legacy_hotaru_module() {
-    let dest = modules_dir().join("HotaruMCUB.py");
-    if let Ok(current) = std::fs::read_to_string(&dest) {
-        if current.contains("HotaruMCUB")
-            && (current.contains("Capability Consent")
-                || current.contains("class Hotaru"))
-        {
-            let _ = std::fs::remove_file(&dest);
-        }
-    }
-}
 fn write_restart_context(chat_id: i64, msg_id: i32) {
     let ts = unix_now_f64();
     // A plain .restart must not resurrect a stale .update checklist.
@@ -5481,7 +5359,6 @@ async fn async_main() -> R<()> {
     // sidecar resolves its load dir (missing dir used to mean CWD).
     let modules_dir = ensure_modules_dir();
     std::env::set_var("RCUB_MODULES_DIR", &modules_dir);
-    remove_legacy_hotaru_module();
     let py_task = tokio::spawn(async move {
         let result =
             pymodules::PyModules::start_with_handler(".", Some(handler)).await;
@@ -15967,9 +15844,6 @@ fn cfg_module_names() -> Vec<String> {
             names.push(name);
         }
     }
-    if !names.iter().any(|n| n == "Hotaru") {
-        names.push("Hotaru".to_string());
-    }
     names.sort();
     names
 }
@@ -19772,25 +19646,6 @@ async fn dlm_cmd_main(
                     edit(msg, &loader::truncate_html(&text, 4000)).await;
                 }
             }
-            return;
-        }
-        if loader::is_archive_url(&url) && !send_only {
-            // Archive pack: Hotaru compat installer (MCUB archive
-            // pack loader is not ported; compat rejects non-Hotaru).
-            if let Some(py) = &st.py {
-                if let Some(outputs) = py.hotaru_compat(
-                    "ld", &url, &format!("{prefix}im {url}"), chat_id,
-                    st.owner_id(), msg.id() as i64, message_json(msg)).await
-                {
-                    render_py_outputs(client, msg, st, outputs).await;
-                    if py.refresh_meta().await {
-                        sync_man_meta(st);
-                    }
-                    return;
-                }
-            }
-            edit(msg, &format!("{} <b>Hotaru compat is not loaded</b>",
-                tg("5370843963559254781", "😖"))).await;
             return;
         }
         let stem = loader::stem_from_url(&url);
