@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.39";
+const VERSION: &str = "2.4.40";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -5574,6 +5574,24 @@ async fn async_main() -> R<()> {
         guest_pending: tokio::sync::Mutex::new(Vec::new()),
         guest_exec: tokio::sync::Mutex::new(HashMap::new()),
     });
+    // Background lifecycle (sidecar grace window): modules whose
+    // on_load outlived the grace register late; refresh meta on a
+    // delay so those commands dispatch and show in .man without
+    // waiting for the next user action. Fingerprint makes the
+    // unchanged case a no-op.
+    if st.py.is_some() {
+        let st_meta = Arc::clone(&st);
+        tokio::spawn(async move {
+            for secs in [4u64, 10, 20] {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                if let Some(py) = &st_meta.py {
+                    if py.refresh_meta().await {
+                        sync_man_meta(&st_meta);
+                    }
+                }
+            }
+        });
+    }
     if let (Some(token), Some(mut rx)) = (inline_token, inline_rx) {
         let st_inline = Arc::clone(&st);
         tokio::spawn(async move {

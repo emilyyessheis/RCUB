@@ -1044,6 +1044,14 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
             format!("{:016x}", fnv(content.as_bytes())),
         ));
     }
+    // Hotfix overlay FIRST: it wins over the embedded
+    // generation, and the stamp below must record the overlay
+    // files' size+mtime. Applying it after the stamp check (the
+    // old order) made every restart see a stamp mismatch, heal
+    // the overlay file back to embedded, purge every __pycache__
+    // and re-apply the overlay -- a full sidecar+compat
+    // recompile on every boot for anyone with a hotfix applied.
+    apply_hotfix_overlay(base_dir);
     let stamp_path = base_dir.join(".rcub_sidecar.stamp");
     let stamp_ok = std::fs::read_to_string(&stamp_path)
         .map(|saved| {
@@ -1070,9 +1078,26 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
             // Heal only files whose on-disk hash differs; a stamp
             // format migration must not rewrite (and recompile)
             // the whole generation.
-            let disk_ok = std::fs::read(path)
-                .map(|b| format!("{:016x}", fnv(&b)) == *hash)
+            let disk = std::fs::read(path).unwrap_or_default();
+            // A verified hotfix overlay file is the intended
+            // content, not corruption to heal away.
+            let overlay_ok = path.strip_prefix(base_dir).ok()
+                .and_then(|rel| {
+                    let target = rel.to_string_lossy()
+                        .replace('\\', "/");
+                    let state = hotfix_state(base_dir)?;
+                    let files = state.get("files")?.as_array()?;
+                    files.iter().find(|f| {
+                        f.get("target").and_then(Value::as_str)
+                            == Some(target.as_str())
+                    }).and_then(|f| f.get("sha256")
+                        .and_then(Value::as_str))
+                        .map(|sha| crate::system::sha256_hex(&disk)
+                            == sha.to_ascii_lowercase())
+                })
                 .unwrap_or(false);
+            let disk_ok = overlay_ok
+                || format!("{:016x}", fnv(&disk)) == *hash;
             if !disk_ok {
                 write_if_stale(path, content)?;
                 rewrote = true;
@@ -1098,11 +1123,6 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
         }
         let _ = std::fs::write(&stamp_path, &stamp);
     }
-    // Hotfix overlay wins over the embedded generation: files
-    // verified against the applied manifest hashes are copied
-    // over the synced embedded copies. A hash mismatch means a
-    // torn/foreign overlay -- ignore it, embedded stays.
-    apply_hotfix_overlay(base_dir);
     Ok(modules_dir)
 }
 
@@ -1889,7 +1909,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.39"
+_VERSION = "2.4.40"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8738,7 +8758,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.39"})
+        url, headers={"User-Agent": "RCUB/2.4.40"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -23532,6 +23552,16 @@ async def _load_all():
     for task in _STATE.loop_tasks:
         task.cancel()
     _STATE.loop_tasks = []
+    # A background lifecycle from the previous load must not
+    # register into the fresh registry of this one.
+    _prev_life = getattr(_STATE, "lifecycle_task", None)
+    if _prev_life is not None and not _prev_life.done():
+        _prev_life.cancel()
+        try:
+            await _prev_life
+        except BaseException:
+            pass
+    _STATE.lifecycle_task = None
     async def _unload_quiet(instance):
         try:
             await asyncio.wait_for(
@@ -23644,6 +23674,7 @@ async def _load_all():
         _log("[boot] deps scan+install %.0f ms" % _deps_ms)
     _exec_t0 = time.perf_counter()
     _deferred_lifecycle = []
+    _exec_times = []
     for filename in files:
         if not filename.lower().endswith(".py") or filename.startswith((".", "_")):
             continue
@@ -23660,7 +23691,7 @@ async def _load_all():
         if not hasattr(_STATE, "framework_by_stem"):
             _STATE.framework_by_stem = {}
         _STATE.framework_by_stem[stem] = _STATE.current_framework
-        _mod_t0 = time.perf_counter() if _BOOT_TIMING else 0
+        _mod_t0 = time.perf_counter()
         packages = dep_packages.get(path) or []
         if packages:
             still_missing = [p for p in packages
@@ -23914,10 +23945,10 @@ async def _load_all():
                  % (filename, traceback.format_exc()))
         finally:
             _STATE.pending_registrations = []
-            if _BOOT_TIMING:
-                _ms = (time.perf_counter() - _mod_t0) * 1000
-                if _ms >= 30:
-                    _log("[boot] module %s %.0f ms" % (filename, _ms))
+            _ms = (time.perf_counter() - _mod_t0) * 1000
+            _exec_times.append((filename, _ms))
+            if _BOOT_TIMING and _ms >= 30:
+                _log("[boot] module %s %.0f ms" % (filename, _ms))
     _exec_ms = (time.perf_counter() - _exec_t0) * 1000
     if _BOOT_TIMING:
         _log("[boot] module exec+register %.0f ms" % _exec_ms)
@@ -23939,9 +23970,23 @@ async def _load_all():
         _life_timeout = 15.0
     try:
         _life_parallel = max(1, int(
-            os.environ.get("RCUB_LIFECYCLE_PARALLEL") or 8))
+            os.environ.get("RCUB_LIFECYCLE_PARALLEL") or 16))
     except ValueError:
-        _life_parallel = 8
+        _life_parallel = 16
+    # Grace: ready must not wait for the slowest on_load. A module
+    # doing a 13 s network call in client_ready used to hold the
+    # whole "fully loaded" (and every command behind it) hostage
+    # even though its commands were already registered. After the
+    # grace window the remaining lifecycle finishes in the
+    # background; completion + slow modules are logged, and Rust
+    # refreshes meta on a delay so late registrations dispatch.
+    # RCUB_LIFECYCLE_GRACE=0 restores wait-for-all.
+    try:
+        _life_grace = float(
+            os.environ.get("RCUB_LIFECYCLE_GRACE") or 2)
+    except ValueError:
+        _life_grace = 2.0
+    _life_times = []
     _life_sem = asyncio.Semaphore(_life_parallel)
 
     async def _lifecycle_one(stem, filename, instances,
@@ -24001,6 +24046,7 @@ async def _load_all():
                  % (filename, traceback.format_exc()))
     async def _lifecycle_guarded(entry):
         stem, filename = entry[0], entry[1]
+        _lt0 = time.perf_counter()
         try:
             # Semaphore outside the timeout: queueing behind
             # other modules is not this module hanging.
@@ -24021,11 +24067,44 @@ async def _load_all():
                           % (filename, type(e).__name__, e))
             _log("lifecycle %s failed:\n%s"
                  % (filename, traceback.format_exc()))
+        finally:
+            _life_times.append(
+                (filename, (time.perf_counter() - _lt0) * 1000))
 
+    _life_pending = 0
+    _life_pending_names = []
     if _deferred_lifecycle:
-        await asyncio.gather(*(
-            _lifecycle_guarded(entry)
-            for entry in _deferred_lifecycle))
+        _life_tasks = [asyncio.ensure_future(
+            _lifecycle_guarded(entry))
+            for entry in _deferred_lifecycle]
+        if _life_grace > 0:
+            _done, _pending = await asyncio.wait(
+                _life_tasks, timeout=_life_grace)
+        else:
+            _done, _pending = set(_life_tasks), set()
+            await asyncio.gather(*_life_tasks)
+        _life_pending = len(_pending)
+        _life_pending_names = [
+            entry[1] for entry, task in zip(
+                _deferred_lifecycle, _life_tasks)
+            if task in _pending]
+        if _pending:
+            _err_mark = len(errors)
+            _bg_t0 = time.perf_counter()
+            async def _lifecycle_background():
+                await asyncio.gather(*_pending,
+                                     return_exceptions=True)
+                _slow = ", ".join(
+                    "%s:%.0fms" % (n, ms) for n, ms in sorted(
+                        _life_times, key=lambda x: -x[1])[:5]
+                    if ms >= 50)
+                _log("[boot] lifecycle background done in %.0fms "
+                     "slow=%s errors=%s"
+                     % ((time.perf_counter() - _bg_t0) * 1000,
+                        _slow or "none",
+                        "; ".join(errors[_err_mark:]) or "none"))
+            _STATE.lifecycle_task = asyncio.ensure_future(
+                _lifecycle_background())
     _lifecycle_ms = (time.perf_counter() - _life_t0) * 1000
     if _BOOT_TIMING:
         _log("[boot] lifecycle %.0f ms" % _lifecycle_ms)
@@ -24057,22 +24136,32 @@ async def _load_all():
          "%d event handler(s), %d error(s)"
          % (len(_STATE.instances), len(commands), len(_STATE.watchers),
             len(_STATE.event_handlers), len(errors)))
-    global _BOOT_SUMMARY_DONE
-    if not _BOOT_SUMMARY_DONE:
-        _BOOT_SUMMARY_DONE = True
-        _modules_ms = max(
-            0.0, (time.perf_counter() - _load_t0) * 1000
-            - (_BOOT_COMPAT_MS - _compat_ms_before))
-        _sidecar_ms = _BOOT_SIDECAR_MS or 0.0
-        _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
-             "deps=%.0fms exec=%.0fms lifecycle=%.0fms "
-             "hotaru=%.0fms modules=%.0fms total=%.0fms"
-             % (_sidecar_ms,
-                ",".join(n for n in _COMPAT_ORDER
-                         if n in _LOADED_COMPATS) or "none",
-                _BOOT_COMPAT_MS, _deps_ms, _exec_ms,
-                _lifecycle_ms, _hotaru_ms, _modules_ms,
-                _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms))
+    # Every load, not just the first: the summary + slowest
+    # modules are the only way to see WHO ate the Modules time
+    # (the Telegram "fully loaded" line only shows the total).
+    _modules_ms = max(
+        0.0, (time.perf_counter() - _load_t0) * 1000
+        - (_BOOT_COMPAT_MS - _compat_ms_before))
+    _sidecar_ms = _BOOT_SIDECAR_MS or 0.0
+    def _slow_top(times):
+        return ",".join(
+            "%s:%.0fms" % (n, ms) for n, ms in sorted(
+                times, key=lambda x: -x[1])[:5] if ms >= 50) or "none"
+    _log("[boot] sidecar=%.0fms compats=%s:%.0fms "
+         "deps=%.0fms exec=%.0fms lifecycle=%.0fms "
+         "hotaru=%.0fms modules=%.0fms total=%.0fms "
+         "lifecycle_pending=%d:%s slow_exec=%s "
+         "slow_lifecycle=%s"
+         % (_sidecar_ms,
+            ",".join(n for n in _COMPAT_ORDER
+                     if n in _LOADED_COMPATS) or "none",
+            _BOOT_COMPAT_MS, _deps_ms, _exec_ms,
+            _lifecycle_ms, _hotaru_ms, _modules_ms,
+            _sidecar_ms + _BOOT_COMPAT_MS + _modules_ms,
+            _life_pending,
+            ",".join(_life_pending_names) or "none",
+            _slow_top(_exec_times),
+            _slow_top(_life_times)))
     return _meta_payload(commands, event_types, errors)
 
 
@@ -26483,6 +26572,54 @@ class Hung(ModuleBase):
         // Meta fingerprint: unchanged registry refresh is a no-op.
         assert!(!py.refresh_meta().await,
                 "unchanged meta must report no change");
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_grace_background_ready() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("lifecycle-grace");
+        let modules = base.join("modules_loaded");
+        std::fs::write(
+            modules.join("sleepy.py"),
+            r#"
+import asyncio
+from core.lib.loader.module_base import ModuleBase, command
+class Sleepy(ModuleBase):
+    name = "Sleepy"
+    ready_flag = False
+    async def on_load(self):
+        await asyncio.sleep(4)
+        self.ready_flag = True
+    @command("sleepycmd")
+    async def cmd(self, event):
+        await event.edit("ready=%s" % self.ready_flag)
+"#,
+        ).unwrap();
+        let started = std::time::Instant::now();
+        let py = PyModules::start_with_env(
+            base.to_str().unwrap(), None,
+            vec![("RCUB_LIFECYCLE_GRACE".into(), "1".into())],
+        ).await.unwrap();
+        let elapsed = started.elapsed();
+        // Grace 1s: ready before the 3s on_load finishes, but the
+        // command is already registered and dispatchable.
+        assert!(elapsed < std::time::Duration::from_millis(3600),
+                "boot took {elapsed:?}");
+        assert!(py.commands().contains(&"sleepycmd".to_string()),
+                "commands: {:?}", py.commands());
+        let out = py.dispatch("sleepycmd", "", ".sleepycmd", 555, 777)
+            .await.expect("sleepycmd output");
+        assert!(out.contains("ready=False"), "got {out}");
+        // Background lifecycle completes and state lands.
+        tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
+        let out = py.dispatch("sleepycmd", "", ".sleepycmd", 555, 777)
+            .await.expect("sleepycmd after background");
+        assert!(out.contains("ready=True"), "got {out}");
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }
