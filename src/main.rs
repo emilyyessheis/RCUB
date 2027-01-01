@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.40";
+const VERSION: &str = "2.4.41";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -1351,9 +1351,14 @@ async fn ping_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
     let get_b = |k: &str| cfg.get(k).and_then(Json::as_bool).unwrap_or(false);
     let get_s = |k: &str| cfg.get(k).and_then(Json::as_str)
         .unwrap_or("").to_string();
-    let quote_media = get_b("quote_media");
+    // Schema defaults apply only when the key was never set;
+    // a stored false/"" is the user's own choice and wins.
+    let quote_media = cfg.get("quote_media")
+        .and_then(Json::as_bool).unwrap_or(true);
     let invert_media = get_b("invert_media");
-    let banner_url = get_s("banner_url");
+    let banner_url = cfg.get("banner_url").and_then(Json::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| system::DEFAULT_BANNER_URL.to_string());
     let start_banner_url = get_s("start_banner_url");
     let dynamic_on = get_b("start_emoji_dynamically_enabled");
     let start_emoji = if dynamic_on {
@@ -1465,7 +1470,9 @@ async fn ping_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
         else { format!("{s}{s_l}") };
     let raw_text = raw.map(|r| format!("{} {ms_l}", py_float(r)))
         .unwrap_or_else(|| "N/A".into());
-    let custom_text = get_s("custom_text");
+    let custom_text = cfg.get("custom_text").and_then(Json::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| system::PING_DEFAULT_TEXT.to_string());
     let text = if !custom_text.is_empty() {
         ping_custom_text(
             &custom_text, ms, &up, &diff, prev, avg, min_p, max_p, count,
@@ -1848,8 +1855,11 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
                 tg("4906943755644306322", "🌐"), esc(&branch), esc(&sha), esc(&sha7))
         }
     };
+    // Schema default only when never set; stored "" keeps the
+    // old built-in card below.
     let custom_text = info_cfg.get("info_custom_text")
-        .and_then(Json::as_str).unwrap_or("").to_string();
+        .and_then(Json::as_str).map(str::to_string)
+        .unwrap_or_else(|| system::INFO_DEFAULT_TEXT.to_string());
     let text = if !custom_text.trim().is_empty() {
         let (branch, sha) = git_branch_sha()
             .unwrap_or_else(|| ("main".into(), String::new()));
@@ -1920,8 +1930,13 @@ async fn info_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
     // used to be a plain text edit, so info_banner_url never
     // showed at all).
     let banner_url = info_cfg.get("info_banner_url")
-        .and_then(Json::as_str).unwrap_or("").to_string();
-    let quote_media = info_cfg_bool(&info_cfg, "info_quote_media");
+        .and_then(Json::as_str).map(str::to_string)
+        .unwrap_or_else(|| system::DEFAULT_BANNER_URL.to_string());
+    let quote_media = if info_cfg.get("info_quote_media").is_none() {
+        true
+    } else {
+        info_cfg_bool(&info_cfg, "info_quote_media")
+    };
     let invert_media = info_cfg_bool(&info_cfg, "info_invert_media");
     let rich_mode = info_cfg_bool(&info_cfg, "info_rich_mode");
     let (banner, effective_banner) = info_banner_plan(
@@ -2411,6 +2426,7 @@ fn module_loaded_text(
     // Enrich from the live instance (class attrs already read there):
     // sidecar wins when it has a real value, header fills defaults.
     let mut display = meta.display_name(stem).to_string();
+    let mut live_ethene = false;
     if let Some(py) = &st.py {
         if let Some(live) = py.module_meta().into_iter()
             .find(|m| m.stem.eq_ignore_ascii_case(stem))
@@ -2433,6 +2449,7 @@ fn module_loaded_text(
             if meta.banner.is_none() && !live.banner.is_empty() {
                 meta.banner = Some(live.banner);
             }
+            live_ethene = live.ethene;
         }
     }
     let commands_list = build_commands_list(commands, prefix, lang, bot, log);
@@ -2454,7 +2471,11 @@ fn module_loaded_text(
     let framework = loader::detect_framework(source);
     let type_text = if framework != "mcub" {
         let name = match framework {
-            "hotaru" => "Hotaru", "ataraxia" => "Ataraxia Ethene",
+            "hotaru" => "Hotaru",
+            "ataraxia" if live_ethene
+                || loader::is_ataraxia_ethene_source(source) =>
+                "Ataraxia Ethene",
+            "ataraxia" => "Ataraxia",
             "elys" => "Elys",
             "heroku" => "Heroku",
             _ => "Hikka",
@@ -14901,6 +14922,7 @@ fn sync_man_meta(st: &State) {
                 name: m.name, stem: m.stem, author: m.author,
                 version: m.version, description: m.description,
                 banner: m.banner, framework: m.framework, style: m.style,
+                ethene: m.ethene,
             }
         }).collect());
     }
@@ -24647,6 +24669,27 @@ mod integrator_tests {
         assert!(!card.contains("&lt;b&gt;"), "{card}");
         let card = py_card("x", "a < b\n", "", false, 1.5, "en");
         assert!(card.contains("<code>a &lt; b</code>"), "{card}");
+        // Real .info html_text: blockquotes + href premium emoji +
+        // code must survive html_input as entities, not plain text.
+        let info_html = "<blockquote><a href=\"tg://emoji?id=5355096685011837945\">🎛️</a> my prefix is <code>.</code>\n<a href=\"tg://emoji?id=5352830479877843657\">🌐</a> running on Termux <a href=\"tg://emoji?id=5300999883996536855\">🌪️</a> \n<a href=\"tg://emoji?id=5352775628850505976\">💫</a> 2.4.39 latest\n<a href=\"tg://emoji?id=5418384076090420168\">⏳</a> uptime is 46m 45s</blockquote>\n<blockquote><a href=\"tg://emoji?id=5350456101697529175\">⬇️</a> MCUB, Built in Rust</blockquote>";
+        let card = py_card("r.html_text", "", info_html, true, 3.52, "en");
+        let (text, entities) = grammers_client::parsers::parse_html_message(
+            &preprocess_premium_html(&hrefify_emoji(&card)));
+        assert!(!looks_like_html(&text), "raw tags survived: {text:?} card={card}");
+        assert!(entities.iter().any(|e| matches!(e,
+            grammers_tl_types::enums::MessageEntity::Blockquote(_))),
+            "blockquote entity lost: {entities:?}");
+        assert!(entities.iter().any(|e| matches!(e,
+            grammers_tl_types::enums::MessageEntity::Code(_))),
+            "code entity lost: {entities:?}");
+        // Sidecar edit path (module evaluator .e): same card via
+        // spec_from_json must keep entities, not degrade to plain.
+        let spec = spec_from_json(
+            &json!({"html": card, "raw_text": card, "parse_mode": "html"}),
+            false, None);
+        assert!(!looks_like_html(&spec.text), "spec raw tags: {:?}", spec.text);
+        assert!(spec.entities.len() >= 8,
+            "spec entities lost: {:?} text={:?}", spec.entities, spec.text);
         let err = py_error_card("x", "Traceback (most recent call last):\n  File \"<eval>\"\nNameError: x", 2.0, "en");
         assert!(err.contains("Error:"));
         assert!(err.contains("NameError: x"));

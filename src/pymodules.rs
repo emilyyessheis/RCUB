@@ -181,6 +181,8 @@ pub struct PyModuleMeta {
     pub banner: String,
     pub framework: String,
     pub style: String,
+    /// Ataraxia Ethene (ataraxia.api / .atx package) vs old Rise.
+    pub ethene: bool,
 }
 
 pub struct PyModules {
@@ -876,6 +878,8 @@ impl PyModules {
                         banner: get("banner"),
                         framework: get("framework"),
                         style: get("style"),
+                        ethene: e.get("ethene")
+                            .and_then(Value::as_bool).unwrap_or(false),
                     })
                 }).collect())
                 .unwrap_or_default();
@@ -1909,7 +1913,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.40"
+_VERSION = "2.4.41"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8758,7 +8762,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.40"})
+        url, headers={"User-Agent": "RCUB/2.4.41"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -23391,6 +23395,43 @@ def _meta_fingerprint():
         return ""
 
 
+def _is_ethene_instance(inst):
+    """Ataraxia Ethene (api=1) vs old Rise, by fact: the class
+    carries _ethene_meta/_ethene_locales (.atx shim), derives from
+    the Ethene Module base, its source imports ataraxia.api, or it
+    was installed as an .atx package (.ataraxia/<stem>/ exists).
+    Plain Rise modules (loader.Module) are not Ethene."""
+    cls = type(inst)
+    if getattr(cls, "_ethene_meta", None) is not None \
+            or getattr(cls, "_ethene_locales", None) is not None \
+            or getattr(inst, "_ethene_meta", None) is not None:
+        return True
+    try:
+        if any(getattr(base, "__name__", "") == "_EtheneModule"
+               for base in cls.__mro__):
+            return True
+    except Exception:
+        pass
+    stem = getattr(inst, "_rcub_stem", "") or getattr(inst, "name", "")
+    if stem and os.path.isdir(os.path.join(
+            _MODULES_DIR, ".ataraxia", stem)):
+        return True
+    if stem:
+        try:
+            with open(os.path.join(_MODULES_DIR, stem + ".py"),
+                      encoding="utf-8", errors="replace") as _fh:
+                src = _fh.read(65536)
+        except Exception:
+            return False
+        return bool(re.search(
+            r"(?m)^\s*(?:from\s+ataraxia\.api\b"
+            r"|import\s+ataraxia\.api\b"
+            r"|from\s+ataraxia\s+import\s+[^\n]*\bapi\b)", src)
+            or "_ethene_meta" in src or "ataraxia_pkg_" in src
+            or "'.ataraxia'" in src or '".ataraxia"' in src)
+    return False
+
+
 def _meta_payload(commands, event_types, errors):
     command_meta = []
     for entry in (list(_STATE.commands.values())
@@ -23483,6 +23524,9 @@ def _meta_payload(commands, event_types, errors):
             "banner": _banner,
             "framework": str(getattr(_i, "_rcub_framework", "")
                              or "mcub"),
+            "ethene": bool(
+                str(getattr(_i, "_rcub_framework", "") or "")
+                == "ataraxia" and _is_ethene_instance(_i)),
             "style": ("library" if isinstance(_i, Library) else
                       "class" if isinstance(_i, ModuleBase) else
                       str(getattr(_i, "_rcub_style", "") or ""))})
@@ -26353,6 +26397,8 @@ class XCdnLikeMod(loader.Module):
         let xcdn = meta.iter().find(|m| m.name == "xcdn")
             .unwrap_or_else(|| panic!("no xcdn in {meta:?}"));
         assert_eq!(xcdn.framework, "ataraxia", "meta: {xcdn:?}");
+        // Rise module (loader/ataraxiatl): not Ethene.
+        assert!(!xcdn.ethene, "meta: {xcdn:?}");
         assert!(xcdn.description.contains("XCdn-like description"),
                 "description: {xcdn:?}");
         assert!(xcdn.version.is_empty() || xcdn.version == "?.?.?",

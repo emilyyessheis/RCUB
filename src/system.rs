@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.40";
+pub const VERSION: &str = "2.4.41";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2521,6 +2521,8 @@ pub struct UserModuleMeta {
     pub banner: String,
     pub framework: String,
     pub style: String,
+    /// Ataraxia Ethene (ataraxia.api / .atx) vs old Rise.
+    pub ethene: bool,
 }
 
 static USER_MODULE_META: std::sync::RwLock<Vec<UserModuleMeta>> =
@@ -2875,6 +2877,19 @@ fn system_module_description(name: &str, lang: &str) -> &'static str {
     }
 }
 
+/// .man type line for Ataraxia modules: Ethene only when the
+/// module actually uses ataraxia.api / is an .atx package
+/// (sidecar meta `ethene`); old Rise modules are plain Ataraxia.
+fn ataraxia_type_text(lang: &str, ethene: bool) -> &'static str {
+    if ethene {
+        tr2(lang, "Модуль Ataraxia Ethene, работает через Ataraxia Ethene compat",
+            "Ataraxia Ethene module, runs via Ataraxia Ethene compat")
+    } else {
+        tr2(lang, "Модуль Ataraxia, работает через Ataraxia compat",
+            "Ataraxia module, runs via Ataraxia compat")
+    }
+}
+
 fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String> {
     let (sys, usr) = man_entries(lang, true);
     let entry = sys.iter().chain(usr.iter()).find(|e| e.name.eq_ignore_ascii_case(name))?;
@@ -2987,8 +3002,8 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
     let type_text = match framework.as_str() {
         "hotaru" => tr2(lang, "Модуль Hotaru (.hmod), работает через Hotaru compat",
                         "Hotaru module (.hmod), runs via Hotaru compat"),
-        "ataraxia" => tr2(lang, "Модуль Ataraxia Ethene, работает через Ataraxia Ethene compat",
-                          "Ataraxia Ethene module, runs via Ataraxia Ethene compat"),
+        "ataraxia" => ataraxia_type_text(lang, user_module_meta(&entry.name)
+            .map(|m| m.ethene).unwrap_or(false)),
         "elys" => tr2(lang, "Модуль Elys, работает через Elys compat",
                       "Elys module, runs via Elys compat"),
         "heroku" => tr2(lang, "Модуль Heroku, работает через Heroku compat",
@@ -4014,6 +4029,14 @@ fn sgroup_cmd(args: &str, prefix: &str, lang: &str, cfg: &mut Json) -> String {
     }
 }
 
+/// Default banner for .info/.ping when the user never set one in
+/// tester/MCUB_info config (stored empty/false still wins).
+pub const DEFAULT_BANNER_URL: &str = "https://cdn.break.wtf/mZUIoWIU.mp4";
+/// Default MCUB_info info_custom_text template.
+pub const INFO_DEFAULT_TEXT: &str = "<blockquote><a href=\"tg://emoji?id=5355096685011837945\">🎛️</a> my prefix is <code>{prefix}</code>\n<a href=\"tg://emoji?id=5352830479877843657\">🌐</a> running on {platform_type}\n<a href=\"tg://emoji?id=5352775628850505976\">💫</a> {version} latest\n<a href=\"tg://emoji?id=5418384076090420168\">⏳</a> uptime is {uptime_str}</blockquote>\n<blockquote><a href=\"tg://emoji?id=5350456101697529175\">⬇️</a> MCUB, Built in Rust</blockquote>";
+/// Default tester custom_text template.
+pub const PING_DEFAULT_TEXT: &str = "<blockquote><a href=\"tg://emoji?id=5352534827214085081\">🧠</a> yo, ping {ping} ms, up {uptime}</blockquote>\n<blockquote><a href=\"tg://emoji?id=5352775628850505976\">💫</a> MCUB, Built in Rust</blockquote>";
+
 // config.py: cfg menu (text form of the inline menu) + fcfg setter.
 // Module configs live in config.json under "module_configs" (original:
 // kernel db); kernel keys are top-level config.json keys. Sensitive
@@ -4097,10 +4120,10 @@ pub fn module_config_defaults(module: &str) -> Vec<(&'static str, &'static str)>
         // MCUB_info; accept the MCUB_Info/mcub_info spellings too,
         // .info reads module_configs.MCUB_info.
         "MCUB_info" | "MCUB_Info" | "mcub_info" => vec![
-            ("info_quote_media", "false"),
+            ("info_quote_media", "true"),
             ("info_invert_media", "false"),
-            ("info_banner_url", ""),
-            ("info_custom_text", ""),
+            ("info_banner_url", DEFAULT_BANNER_URL),
+            ("info_custom_text", INFO_DEFAULT_TEXT),
             ("info_start_emoji",
              "<tg-emoji emoji-id=\"5469913852462242978\">🏓</tg-emoji>"),
             ("info_rich_files", "{}"),
@@ -4108,9 +4131,9 @@ pub fn module_config_defaults(module: &str) -> Vec<(&'static str, &'static str)>
         ],
         // tester.py ModuleConfig (Ping group, then Logs group).
         "tester" => vec![
-            ("quote_media", "false"), ("invert_media", "false"),
-            ("banner_url", ""), ("start_banner_url", ""),
-            ("custom_text", ""),
+            ("quote_media", "true"), ("invert_media", "false"),
+            ("banner_url", DEFAULT_BANNER_URL), ("start_banner_url", ""),
+            ("custom_text", PING_DEFAULT_TEXT),
             ("start_emoji", "<a href=\"tg://emoji?id=5334673106202010226\">✏️</a>"),
             ("start_emoji_dynamically_enabled", "false"),
             ("start_emoji_dynamically",
@@ -11325,6 +11348,31 @@ mod tests {
     }
 
     #[test]
+    fn info_ping_default_templates_and_banner() {
+        // Base design for everyone who never changed tester /
+        // MCUB_info config: schema defaults carry the templates
+        // and banner; stored user values still win at runtime.
+        let info = module_config_defaults("MCUB_info");
+        let iget = |k: &str| info.iter().find(|(n, _)| *n == k).unwrap().1;
+        assert_eq!(iget("info_quote_media"), "true");
+        assert_eq!(iget("info_banner_url"), DEFAULT_BANNER_URL);
+        assert!(iget("info_custom_text").contains("{prefix}"));
+        assert!(iget("info_custom_text").contains("{platform_type}"));
+        assert!(iget("info_custom_text").contains("{version} latest"));
+        assert!(iget("info_custom_text").contains("{uptime_str}"));
+        assert!(iget("info_custom_text")
+            .contains("tg://emoji?id=5355096685011837945"));
+        let tester = module_config_defaults("tester");
+        let tget = |k: &str| tester.iter().find(|(n, _)| *n == k).unwrap().1;
+        assert_eq!(tget("quote_media"), "true");
+        assert_eq!(tget("banner_url"), DEFAULT_BANNER_URL);
+        assert!(tget("custom_text").contains("yo, ping {ping} ms, up {uptime}"));
+        assert!(tget("custom_text")
+            .contains("tg://emoji?id=5352534827214085081"));
+        assert_eq!(DEFAULT_BANNER_URL, "https://cdn.break.wtf/mZUIoWIU.mp4");
+    }
+
+    #[test]
     fn tester_start_emoji_always_href() {
         let href = |id: &str, fb: &str| format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
         // Empty -> default premium pencil, href form.
@@ -12176,6 +12224,16 @@ mod tests {
         assert_eq!(
             raw_value_after_tokens("-m MCUB_info set k \"quoted\"", 4).unwrap(),
             "quoted");
+    }
+
+    #[test]
+    fn man_ataraxia_ethene_vs_rise_label() {
+        assert_eq!(ataraxia_type_text("en", true),
+            "Ataraxia Ethene module, runs via Ataraxia Ethene compat");
+        assert_eq!(ataraxia_type_text("en", false),
+            "Ataraxia module, runs via Ataraxia compat");
+        assert_eq!(ataraxia_type_text("ru", false),
+            "Модуль Ataraxia, работает через Ataraxia compat");
     }
 
     #[test]

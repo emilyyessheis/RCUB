@@ -1224,6 +1224,35 @@ pub fn detect_framework(source: &str) -> &'static str {
     }
     "mcub"
 }
+/// Ataraxia Ethene (api=1) vs old Rise: Ethene modules import
+/// `ataraxia.api` (or `api` from `ataraxia`), and installed `.atx`
+/// packages load through a generated shim that references the
+/// `.ataraxia/<id>/` package dir and stamps `_ethene_meta`.
+/// A plain Rise module (`from ataraxia import loader`,
+/// `loader.Module`, ataraxiatl) is NOT Ethene.
+pub fn is_ataraxia_ethene_source(source: &str) -> bool {
+    let mut end = source.len().min(65536);
+    while end > 0 && !source.is_char_boundary(end) { end -= 1; }
+    for line in source[..end].lines() {
+        let l = line.trim_start();
+        if l.starts_with('#') { continue; }
+        if (l.starts_with("from ") || l.starts_with("import "))
+            && (l.contains("ataraxia.api")
+                || (l.starts_with("from ataraxia import")
+                    && l.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|w| w == "api")))
+        {
+            return true;
+        }
+        // Generated .atx shim markers.
+        if l.contains("_ethene_meta") || l.contains("ataraxia_pkg_")
+            || (l.contains("'.ataraxia'") || l.contains("\".ataraxia\""))
+        {
+            return true;
+        }
+    }
+    false
+}
 pub fn is_hikka_source(source: &str) -> bool {
     source.contains("from .. import loader")
         || source.contains("from .. import utils")
@@ -1916,6 +1945,24 @@ mod tests {
         }
         assert!(cannot_find_entity("x").contains("Cannot find"));
         assert_eq!(detect_framework("# scope: heroku_min 2.0.0\nfrom .. import loader\n"), "heroku");
+        // Ethene vs Rise: only ataraxia.api / .atx shim is Ethene.
+        assert!(is_ataraxia_ethene_source(
+            "from ataraxia.api import Module, command\n"));
+        assert!(is_ataraxia_ethene_source("import ataraxia.api\n"));
+        assert!(is_ataraxia_ethene_source(
+            "from ataraxia import api, loader\n"));
+        assert!(is_ataraxia_ethene_source(
+            concat!("_pkg_dir = join(dirname(abspath(__file__)), '.ataraxia', 'x')\n",
+            "_obj._ethene_meta = _Meta()\n")));
+        assert!(!is_ataraxia_ethene_source(
+            concat!("from ataraxia import loader, utils\n",
+            "class X(loader.Module): pass\n")));
+        assert!(!is_ataraxia_ethene_source(
+            concat!("from ataraxiatl.tl.types import Message\n",
+            "from .. import loader, utils\n")));
+        assert!(!is_ataraxia_ethene_source(
+            concat!("# from ataraxia.api import Module\n",
+            "from ataraxia import loader\n")));
     }
 
     #[test]
