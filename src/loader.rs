@@ -182,9 +182,14 @@ fn yaml_scalar(raw: &str) -> String {
     let raw = raw.trim();
     if let Some(rest) = raw.strip_prefix('\'') {
         // Single-quoted: '' is an escaped quote; closing quote is the
-        // last one (continuations were already joined).
+        // last one (continuations were already joined). Strict YAML
+        // keeps `\n` literal here, but the shipped packs write it
+        // meaning a line break (update_channel_text, sig_skipped,
+        // sig_mismatch) and it rendered as a literal `\n` in chat.
+        // Expand after folding so the break survives fold_lines.
         let body = rest.strip_suffix('\'').unwrap_or(rest);
-        return fold_lines(&body.replace("''", "'"));
+        return fold_lines(&body.replace("''", "'"))
+            .replace("\\n", "\n");
     }
     if let Some(rest) = raw.strip_prefix('"') {
         let body = rest.strip_suffix('"').unwrap_or(rest);

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.34";
+const VERSION: &str = "2.4.35";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -4770,6 +4770,16 @@ fn updch_header() -> String {
         tg("5253464392850221514", "🔃"))
 }
 
+/// Same header for the Bot API inline form: custom emoji must be
+/// `<tg-emoji>` there, the href form is for MTProto userbot edits
+/// (plain fallback / text command) and renders as a plain 🔃 when
+/// it reaches the bot form unconverted.
+fn updch_header_form() -> String {
+    "<tg-emoji emoji-id=\"5253464392850221514\">🔃</tg-emoji> \
+     <a href=\"https://github.com/emilyyessheis/RCUB\">RCUB</a>"
+        .to_string()
+}
+
 /// (text, keyboard) of the channel-choice form. `token` ties the
 /// buttons to the pending request (continue-update vs cfg-only);
 /// the current channel button is marked with ✅.
@@ -4779,7 +4789,7 @@ fn updch_screen(lang: &str, current: Option<&str>, token: &str)
     let mark = |ch: &str| if current == Some(ch) { "✅ " } else { "" };
     let text = format!(
         "{}\n<b>{}</b>\n{}",
-        updch_header(),
+        updch_header_form(),
         updch_str(lang, "update_channel_title", &[]),
         updch_str(lang, "update_channel_text", &[]),
     );
@@ -4808,7 +4818,15 @@ fn updch_saved_screen(lang: &str, channel: &str, token: &str)
     -> (String, inline::InlineKeyboard)
 {
     let (_, kb) = updch_screen(lang, Some(channel), token);
-    (updch_saved_text(lang, channel), kb)
+    // Bot API edit of the form: tg-emoji header, unlike the
+    // MTProto text-command confirmation in updch_saved_text.
+    let name = if channel == "fast" { "Fast" } else { "Stable" };
+    let text = format!(
+        "{}\n{}",
+        updch_header_form(),
+        updch_str(lang, "update_channel_saved", &[("channel", name)]),
+    );
+    (text, kb)
 }
 
 fn updch_plain_text(lang: &str, prefix: &str) -> String {
@@ -23680,7 +23698,23 @@ mod integrator_tests {
     #[test]
     fn updch_screen_and_parse() {
         let (text, kb) = updch_screen("en", Some("fast"), "a1");
-        assert!(text.contains("tg://emoji?id=5253464392850221514"));
+        // Bot API form: premium emoji as <tg-emoji>, not href form.
+        assert!(text.contains(
+            "<tg-emoji emoji-id=\"5253464392850221514\">🔃</tg-emoji>"),
+            "{text}");
+        assert!(!text.contains("tg://emoji"), "{text}");
+        // Sanitise path keeps it for answerInlineQuery/editMessageText.
+        assert!(inline::bot_safe_html(&text, 4096).contains(
+            "<tg-emoji emoji-id=\"5253464392850221514\">🔃</tg-emoji>"));
+        // Langpack \n is a real line break, never literal, all locales.
+        for lang in ["en", "ru", "uk", "rofl", "linux"] {
+            let body = updch_str(lang, "update_channel_text", &[]);
+            assert!(body.contains('\n') && !body.contains("\\n"),
+                "{lang}: {body}");
+        }
+        // MTProto plain fallback keeps the href form.
+        assert!(updch_plain_text("en", ".")
+            .contains("tg://emoji?id=5253464392850221514"));
         let rows = format!("{kb:?}");
         assert!(rows.contains("updch_a1_stable"), "{rows}");
         assert!(rows.contains("updch_a1_fast"), "{rows}");
@@ -23697,6 +23731,9 @@ mod integrator_tests {
         // After picking, the keyboard stays with the mark moved.
         let (saved, kb) = updch_saved_screen("en", "stable", "a1");
         assert!(saved.contains("Stable"), "{saved}");
+        assert!(saved.contains(
+            "<tg-emoji emoji-id=\"5253464392850221514\">🔃</tg-emoji>"),
+            "{saved}");
         let rows = format!("{kb:?}");
         assert!(rows.contains("updch_a1_stable"), "{rows}");
         assert!(rows.contains("updch_a1_fast"), "{rows}");

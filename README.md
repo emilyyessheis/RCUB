@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.34-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.35-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,12 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.35
+
+- Channel form: literal \n in langpack strings now renders
+  as a newline, premium emoji in the form header uses
+  <tg-emoji> so it actually renders via the inline bot.
 
 ## What's new in 2.4.34
 
