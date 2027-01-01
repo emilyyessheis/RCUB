@@ -1889,7 +1889,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.37"
+_VERSION = "2.4.38"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8538,7 +8538,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.37"})
+        url, headers={"User-Agent": "RCUB/2.4.38"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -22869,19 +22869,82 @@ async def _handle_atx_install(req):
     if install is None:
         return {"type": "result", "ok": False,
                 "error": "ataraxia compat is not loaded"}
-    try:
-        meta = install(data)
-    except Exception as e:
+    def _fail(e):
         reason = getattr(e, "reason", None)
         detail = getattr(e, "detail", None) or str(e)
         error = ("%s: %s" % (reason, detail)) if reason else \
             ("%s: %s" % (type(e).__name__, e))
         return {"type": "result", "ok": False, "error": error}
+    # Dependencies from module.toml install through the same pip
+    # mechanism as ordinary modules (framework blocklist, dist
+    # cache, spec validation) BEFORE the package lands, so a
+    # module never loads half-installed. Invalid/unsafe specs and
+    # deps pip could not install refuse the whole install
+    # honestly; framework names are compat-provided (skip +
+    # warning), system-packages cannot be pip-installed (warning).
+    deps_installed = []
+    deps_warnings = []
+    read_atx = globals().get("_ataraxia_read_atx")
+    if read_atx is not None:
+        try:
+            _files, pre_meta = read_atx(data)
+        except Exception as e:
+            return _fail(e)
+        declared = [str(d) for d in
+                    (getattr(pre_meta, "dependencies", ()) or ())]
+        if len(declared) > 32:
+            return {"type": "result", "ok": False,
+                    "error": "too many dependencies (%d, limit 32)"
+                             % len(declared)}
+        specs = []
+        for item in declared:
+            if len(item) > 200:
+                return {"type": "result", "ok": False,
+                        "error": "invalid dependency %r" % item[:80]}
+            parsed = _parse_requirement_line(item)
+            if not parsed:
+                # A marker that excludes this python parses to
+                # nothing legitimately; anything else is junk or
+                # unsafe (URL/flag/direct reference) and refuses.
+                if ";" in item and "python_version" in item:
+                    deps_warnings.append(
+                        "dependency %s skipped (environment marker)"
+                        % item)
+                    continue
+                return {"type": "result", "ok": False,
+                        "error": "invalid or unsafe dependency %r"
+                                 % item}
+            for spec in parsed:
+                if _is_framework_package(spec):
+                    deps_warnings.append(
+                        "dependency %s is provided by the RCUB "
+                        "compat layer, not pip; skipped"
+                        % _spec_name(spec))
+                elif spec not in specs:
+                    specs.append(spec)
+        for pkg in (getattr(pre_meta, "system_packages", ()) or ()):
+            deps_warnings.append(
+                "system package %s is not installed by RCUB; "
+                "install it manually if the module needs it" % pkg)
+        if specs:
+            missing = await asyncio.to_thread(
+                _install_packages, specs)
+            if missing:
+                return {"type": "result", "ok": False,
+                        "error": "could not install dependencies: %s"
+                                 % ", ".join(missing)}
+            deps_installed = specs
+    try:
+        meta = install(data)
+    except Exception as e:
+        return _fail(e)
     return {"type": "result", "ok": True,
             "id": str(getattr(meta, "id", "") or ""),
             "name": str(getattr(meta, "name", "") or ""),
             "version": str(getattr(meta, "version", "") or ""),
-            "author": str(getattr(meta, "author", "") or "")}
+            "author": str(getattr(meta, "author", "") or ""),
+            "deps_installed": deps_installed,
+            "deps_warnings": deps_warnings}
 
 
 def _detect_framework(path):

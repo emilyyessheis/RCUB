@@ -217,7 +217,8 @@ Architecturally impossible / not ported: encrypted sessions
 (`ataraxia.key`), MTProto inline bot (RCUB inline is Bot API),
 multi-account `Account` (one RCUB account; `clients/allclients`
 return the single client), upstream `.atxbak` backup format,
-the `.access`/security screens, package dependency resolution
-(`dependencies`/`system-packages` in module.toml are parsed and
-validated but not installed by the .atx installer), Python 3.14
+the `.access`/security screens, `system-packages` in
+module.toml (parsed, warned about, not installed; plain
+`dependencies` DO install through the sidecar pip mechanism
+before the package lands), Python 3.14
 requirement (compat runs on the sidecar python).

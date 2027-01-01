@@ -10,7 +10,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.37-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.38-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/releases)
 [![Stars](https://img.shields.io/github/stars/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/stargazers)
@@ -181,14 +181,20 @@ restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
 
-## What's new in 2.4.37
+## What's new in 2.4.38
+
+- Ataraxia Ethene naming in `.compats`/`.man`, `.atx`
+  install shows progress, `module.toml` dependencies
+  are installed via pip before the package lands.
+
+## What's new in 2.4.38
 
 - `.im` replying to an `.atx` file (or `.im`/`.dlm` with
   an `.atx` URL) installs the Ataraxia package.
 - Elys compat is now stable: full public surface
   (853/853 names, 292/292 methods), real QR encoder.
 
-## What's new in 2.4.37
+## What's new in 2.4.38
 
 - Ataraxia compat: full Ethene support — `ataraxia.api`
   (decorators, filters, config, Guard rights), `.atx`
@@ -196,7 +202,7 @@ updates download the asset for your CPU and verify its SHA256 digest.
 
 ## What's new
 
-- **2.4.37** — channel form: real newlines in langpack strings,
+- **2.4.38** — channel form: real newlines in langpack strings,
   premium emoji renders in the form header.
 - **2.4.34** — channel form fixes: buttons stay after picking, no
   link preview in forms, `.man updates` lists `updatecfg`.

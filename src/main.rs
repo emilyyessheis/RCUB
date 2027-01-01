@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.37";
+const VERSION: &str = "2.4.38";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -2454,7 +2454,7 @@ fn module_loaded_text(
     let framework = loader::detect_framework(source);
     let type_text = if framework != "mcub" {
         let name = match framework {
-            "hotaru" => "Hotaru", "ataraxia" => "Ataraxia",
+            "hotaru" => "Hotaru", "ataraxia" => "Ataraxia Ethene",
             "elys" => "Elys",
             "heroku" => "Heroku",
             _ => "Hikka",
@@ -2861,6 +2861,17 @@ fn wipe_module_data(names: &[String]) {
 }
 
 
+/// Progress edit shown while a module installs: the same
+/// starting_install/installing langpack pair the .py path edits
+/// in install_module_source, so .atx does not jump straight to
+/// the loaded screen with no intermediate text.
+async fn edit_installing_progress(msg: &Message, lang: &str) {
+    let action = loader::loader_str(lang, "installing",
+        &[("test", &loader::emoji("loading"))]);
+    edit(msg, &loader::loader_str(lang, "starting_install",
+                                  &[("action", &action)])).await;
+}
+
 /// Ataraxia Ethene .atx package install (.im reply / .im URL /
 /// .dlm URL): sidecar pack.install unpacks into
 /// modules_loaded/.ataraxia/<id>/ + <id>.py shim, then the shim
@@ -2947,8 +2958,31 @@ async fn install_atx_file(
         st, &id, &shim, prefix, lang, &commands,
         st.inline_shared.bot_username().as_deref().unwrap_or("bot"),
         &source_link, None);
+    // Dependencies from module.toml: installed by the sidecar
+    // before the package landed; say so, and surface warnings
+    // (framework names skipped, system-packages not installed).
+    let mut text = loaded.text;
+    let deps: Vec<&str> = resp.get("deps_installed")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if !deps.is_empty() {
+        text += &format!("\n<blockquote>{} <i>{}: {}</i></blockquote>",
+            loader::emoji("lib"),
+            if lang == "ru" { "Зависимости установлены" }
+            else { "Dependencies installed" },
+            esc(&deps.join(", ")));
+    }
+    if let Some(warnings) = resp.get("deps_warnings")
+        .and_then(|v| v.as_array())
+    {
+        for warning in warnings.iter().filter_map(|v| v.as_str()) {
+            text += &format!("\n<blockquote>{} <i>{}</i></blockquote>",
+                tg("5409235172979672859", "⚠️"), esc(warning));
+        }
+    }
     Ok(InstallOutcome {
-        text: loaded.text,
+        text,
         banner: loaded.banner,
         stem: id,
         display_name: loaded.display_name,
@@ -2988,6 +3022,7 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
     let lower_arg = arg.to_lowercase();
     if lower_arg.starts_with("https://") || lower_arg.starts_with("http://") {
         if loader::is_atx_url(arg) {
+            edit_installing_progress(msg, lang).await;
             let _guard = st.install_lock.lock().await;
             match install_atx_url(st, arg, prefix, lang).await {
                 Ok(outcome) => {
@@ -3069,6 +3104,7 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
                 else { ".atx package too large" })).await;
             return;
         }
+        edit_installing_progress(msg, lang).await;
         let _guard = st.install_lock.lock().await;
         let dir = ensure_modules_dir();
         let temp = dir.join(format!("_atx_tmp_{}.atx",
@@ -19478,6 +19514,7 @@ async fn dlm_cmd_main(
             target.clone()
         };
         if loader::is_atx_url(&url) && !send_only {
+            edit_installing_progress(msg, lang).await;
             let _guard = st.install_lock.lock().await;
             match install_atx_url(st, &url, prefix, lang).await {
                 Ok(outcome) => {

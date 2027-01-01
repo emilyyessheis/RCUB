@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.37";
+pub const VERSION: &str = "2.4.38";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2987,8 +2987,8 @@ fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String
     let type_text = match framework.as_str() {
         "hotaru" => tr2(lang, "Модуль Hotaru (.hmod), работает через Hotaru compat",
                         "Hotaru module (.hmod), runs via Hotaru compat"),
-        "ataraxia" => tr2(lang, "Модуль Ataraxia, работает через Ataraxia compat",
-                          "Ataraxia module, runs via Ataraxia compat"),
+        "ataraxia" => tr2(lang, "Модуль Ataraxia Ethene, работает через Ataraxia Ethene compat",
+                          "Ataraxia Ethene module, runs via Ataraxia Ethene compat"),
         "elys" => tr2(lang, "Модуль Elys, работает через Elys compat",
                       "Elys module, runs via Elys compat"),
         "heroku" => tr2(lang, "Модуль Heroku, работает через Heroku compat",
@@ -10152,7 +10152,7 @@ fn compats_text() -> String {
         ("mcub", "MCUB"),
         ("hikka", "Hikka"),
         ("heroku", "Heroku"),
-        ("ataraxia", "Ataraxia"),
+        ("ataraxia", "Ataraxia Ethene"),
         ("elys", "Elys"),
         ("hotaru", "Hotaru"),
     ];
@@ -11281,7 +11281,7 @@ mod tests {
         // Module-framework compats only: Telethon is
         // internal surfaces and stay hidden visually.
         assert!(out.contains("Current compats: 6"), "{out}");
-        for name in ["MCUB", "Hikka", "Heroku", "Ataraxia", "Elys",
+        for name in ["MCUB", "Hikka", "Heroku", "Ataraxia Ethene", "Elys",
                      "Hotaru"] {
             assert!(out.contains(name), "{name} missing in {out}");
         }
@@ -11296,7 +11296,7 @@ mod tests {
             href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Hikka — stable",
             href("5118861066981344121", "✅"))), "{out}");
-        assert!(out.contains(&format!("{} Ataraxia — beta",
+        assert!(out.contains(&format!("{} Ataraxia Ethene — beta",
             href("5409235172979672859", "⚠️"))), "{out}");
         assert!(out.contains("tg://emoji?id=5359785904535774578"), "{out}");
         assert!(!out.contains("🟡"), "{out}");
