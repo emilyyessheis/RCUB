@@ -1,6 +1,6 @@
 # mcub compat — stable
 
-Status: **stable** (v2.4.41). Class + functional module styles,
+Status: **stable** (v2.4.43). Class + functional module styles,
 Register introspection/invoke/watcher gating, ModuleConfig UI items
 (positional args, Group nesting, show_if, owner-resolved callables),
 validator parity with the original, callback arity

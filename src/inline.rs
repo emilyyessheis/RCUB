@@ -3156,8 +3156,17 @@ impl InlineShared {
     /// Bot username for `/cmd@bot` filtering; the polling loop fills it
     /// from getMe, wiring may set it earlier.
     pub fn set_bot_username(&self, username: Option<String>) {
+        // None/empty never clears a known username: boot wiring
+        // re-sets the config value after modules load, and when
+        // config has a token but no username that None used to
+        // wipe the name getMe had already filled — every form
+        // then fell back to plain with no placeholder.
+        let Some(username) = username
+            .map(|u| u.trim().trim_start_matches('@').to_string())
+            .filter(|u| !u.is_empty())
+        else { return };
         if let Ok(mut slot) = self.bot_username.lock() {
-            *slot = username.map(|u| u.trim_start_matches('@').to_string());
+            *slot = Some(username);
         }
     }
     pub fn bot_username(&self) -> Option<String> {
@@ -9202,6 +9211,35 @@ mod tests {
         assert!(!shared.strict_callbacks());
         shared.set_strict_callbacks(true);
         assert!(shared.strict_callbacks());
+    }
+
+    #[test]
+    fn bot_username_none_never_wipes_known_and_sec_form_opens() {
+        // Regression: boot wiring re-set the config username after
+        // modules loaded; config with token but no username wiped
+        // the name getMe had filled, so send_form saw no bot, sent
+        // no "Open inline form..." placeholder and every form
+        // (security included) fell back to plain text.
+        let shared = InlineShared::with_owner(10);
+        shared.set_bot_username(Some("@sisya_12bot".into()));
+        shared.set_bot_username(None);
+        shared.set_bot_username(Some("  ".into()));
+        assert_eq!(shared.bot_username().as_deref(), Some("sisya_12bot"));
+        // Security form (owner-only allow, ttl 600 like sec_form_cmd)
+        // is answered to the owner as a real inline form article,
+        // not a denial / not-found plain article.
+        let kb = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("Close", "sec_close")]);
+        let form_id = shared.create_text_form(
+            "Security", Some(kb), Some(10), AllowUser::only(10), 600);
+        match shared.form_query_answer(&form_id, 10) {
+            FormQueryAnswer::Allowed(result, _) => {
+                assert_eq!(result["id"], form_id);
+                assert_eq!(result["title"], "Inline Form");
+            }
+            other => panic!("sec form must open for owner: {other:?}"),
+        }
+        assert!(shared.form_query_answer(&form_id, 99).is_denied());
     }
 
     #[test]

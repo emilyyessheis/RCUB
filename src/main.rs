@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.41";
+const VERSION: &str = "2.4.43";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -5143,7 +5143,7 @@ async fn updch_form_cmd(
     lang: &str,
     continue_update: bool,
 ) {
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         edit(msg, &updch_plain_text(lang, prefix)).await;
         return;
     }
@@ -5570,7 +5570,9 @@ async fn async_main() -> R<()> {
     // configured; it now runs deferred after State is up (below).
     let need_inline_provision = cfg.inline_bot_token.is_none()
         && std::env::var("RCUB_NO_INLINE_PROVISION").is_err();
-    *ctx.bot_username.lock().await = cfg.inline_bot_username.clone();
+    if cfg.inline_bot_username.is_some() {
+        *ctx.bot_username.lock().await = cfg.inline_bot_username.clone();
+    }
     let inline_token = cfg.inline_bot_token.clone();
     let inline_uname = cfg.inline_bot_username.clone();
     inline_shared.set_bot_username(inline_uname.clone());
@@ -14064,7 +14066,42 @@ async fn bot_username(st: &State) -> Option<String> {
     if let Some(name) = st.inline_shared.bot_username() {
         return Some(name);
     }
-    st.ctx.bot_username.lock().await.clone()
+    if let Some(name) = st.ctx.bot_username.lock().await.clone() {
+        st.inline_shared.set_bot_username(Some(name.clone()));
+        return Some(name);
+    }
+    // Config file is the last resort: provisioning / set_inline_bot
+    // may have written the username after boot caches were filled.
+    let name = read_config_value()
+        .get("inline_bot_username")
+        .and_then(Json::as_str)
+        .map(|u| u.trim().trim_start_matches('@').to_string())
+        .filter(|u| !u.is_empty())?;
+    st.inline_shared.set_bot_username(Some(name.clone()));
+    *st.ctx.bot_username.lock().await = Some(name.clone());
+    Some(name)
+}
+
+/// Wait briefly for the inline bot username to appear (getMe at
+/// poll start) instead of dropping straight to the plain fallback
+/// when a form command lands right after restart/update and the
+/// config carries a token but no username.
+async fn bot_username_wait(st: &State) -> Option<String> {
+    if let Some(name) = bot_username(st).await {
+        return Some(name);
+    }
+    let has_token = st.cfg.lock().await.inline_bot_token.is_some();
+    if !has_token {
+        return None;
+    }
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if let Some(name) = bot_username(st).await {
+            return Some(name);
+        }
+    }
+    term_warn("inline: bot username still unknown after 10s (getMe failing?); plain forms");
+    None
 }
 
 
@@ -14135,16 +14172,27 @@ async fn send_open_inline_placeholder(
     }
     let lang = st.cfg.lock().await.language.clone();
     let html = open_inline_form_html(&lang);
-    let peer_ref = resolve_peer_ref(
+    let peer_ref = match resolve_peer_ref(
         client, &st.ctx.session, &json!({"chat_id": chat_id}),
-    ).await.ok()?;
+    ).await {
+        Ok(peer_ref) => peer_ref,
+        Err(e) => {
+            term_warn(&format!("inline: Open inline form placeholder peer: {e}"));
+            return None;
+        }
+    };
     let mut spec = spec_from_json(
         &json!({"html": html, "parse_mode": "html"}),
         st.ctx.premium(), Some(&html),
     );
     spec.silent = silent;
-    let sent = send_spec(client, &st.ctx, peer_ref, &spec, None, None)
-        .await.ok()?;
+    let sent = match send_spec(client, &st.ctx, peer_ref, &spec, None, None).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            term_warn(&format!("inline: Open inline form placeholder send: {e}"));
+            return None;
+        }
+    };
     sent.get("id").and_then(Json::as_i64).map(|id| id as i32)
 }
 
@@ -14232,7 +14280,7 @@ async fn send_form_delivery(
     }
     let mut placeholder_id: Option<i32> = None;
     let mut inline_err: Option<String> = None;
-    if let Some(bot_name) = bot_username(st).await {
+    if let Some(bot_name) = bot_username_wait(st).await {
         // Original MCUB: "Open inline form..." placeholder while the
         // inline query/click runs; deleted when the form lands.
         placeholder_id =
@@ -15066,7 +15114,7 @@ async fn man_form_cmd(
     lang: &str,
 ) {
     sync_man_meta(st);
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         // Rich form needs the inline bot; without it say so
         // instead of showing the old plain blockquote list.
         edit(msg, man_no_inline_text(lang)).await;
@@ -15113,7 +15161,7 @@ async fn api_protection_form_cmd(
     st: &Arc<State>,
     lang: &str,
 ) -> bool {
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         return false;
     }
     let (text, rows) = system::api_protection_form(lang);
@@ -15146,7 +15194,7 @@ async fn clear_form_cmd(
     _prefix: &str,
     lang: &str,
 ) -> bool {
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         return false;
     }
     let (text, rows) = system::clear_confirm_form(kind, lang);
@@ -15367,7 +15415,7 @@ fn installation_guide(platform: &str, lang: &str) -> String {
 
 async fn installation_form_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) {
     let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         // No inline bot: the category screen as a plain edit.
         let (text, _kb) = installation_screen("inst_cat", lang, st.ctx.owner_id(), st.ctx.premium())
             .unwrap();
@@ -15456,7 +15504,7 @@ fn setlang_screen(data: &str, lang: &str) -> (String, inline::InlineKeyboard) {
 }
 
 async fn setlang_form_cmd(client: &Client, msg: &Message, st: &Arc<State>, lang: &str) -> bool {
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         return false; // system.rs text list fallback
     }
     let (text, kb) = setlang_screen("lang_main", lang);
@@ -15860,7 +15908,7 @@ async fn sec_form_cmd(
         None => reply_sender_id(msg).await,
     };
     let Some(uid) = uid else { return false };
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         return false; // system.rs text screen
     }
     let (text, kb) = sec_screen(uid, lang);
@@ -16574,7 +16622,7 @@ async fn cfg_form_cmd(
             }
         }
     };
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         term_warn("cfg: inline bot not configured, plain fallback");
         return false;
     }
@@ -17625,7 +17673,7 @@ async fn term_open_form(
     if !rich && token.is_none() {
         return false;
     }
-    if bot_username(st).await.is_none() {
+    if bot_username_wait(st).await.is_none() {
         return false;
     }
     let mut session = if rich {
@@ -19577,7 +19625,7 @@ async fn dlm_cmd_main(
     let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
-        if bot_username(st).await.is_none() {
+        if bot_username_wait(st).await.is_none() {
             edit(msg, &loader::loader_str(lang, "dlm_usage",
                                           &[("prefix", prefix)])).await;
             return;
@@ -22536,8 +22584,17 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
     match ev {
         inline::InlineEvent::Ready { bot_id, username } => {
             *st.bot_id.lock().await = Some(bot_id);
-            if username.is_some() {
-                *st.ctx.bot_username.lock().await = username;
+            if let Some(name) = username.filter(|u| !u.trim().is_empty()) {
+                st.inline_shared.set_bot_username(Some(name.clone()));
+                *st.ctx.bot_username.lock().await = Some(name.clone());
+                // Persist a learned username: config with a token
+                // but no username made every form wait on getMe
+                // (and die plain when boot wiring wiped the cache).
+                let mut c = st.cfg.lock().await;
+                if c.inline_bot_username.as_deref() != Some(name.as_str()) {
+                    c.inline_bot_username = Some(name);
+                    save_config(&c);
+                }
             }
         }
         inline::InlineEvent::Error(e) => {
@@ -24587,6 +24644,16 @@ mod integrator_tests {
         assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m\r\n"), "red\n");
         assert_eq!(tail_chars("abcdef", 3), "def");
         assert_eq!(tail_chars("ab", 3), "ab");
+    }
+
+    #[test]
+    fn open_inline_placeholder_text_present() {
+        // The placeholder send_form_delivery puts in the chat while
+        // the inline query runs (deleted on inline success).
+        let html = open_inline_form_html("en");
+        assert!(html.contains("5204110240752110921"), "{html}");
+        assert!(html.to_lowercase().contains("open inline form"), "{html}");
+        assert!(open_inline_form_enabled());
     }
 
     #[test]

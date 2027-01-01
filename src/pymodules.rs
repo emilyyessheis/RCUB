@@ -1841,7 +1841,6 @@ _BOOT_T0 = _boot_time.perf_counter()
 # packages) so user modules from modules_loaded run under RCUB.
 # Protocol: JSON-lines on stdin/stdout. Module prints become log lines.
 import asyncio
-import contextlib
 import contextvars
 import datetime
 import importlib
@@ -1849,7 +1848,6 @@ import importlib.util
 import io
 import json
 import os
-import random
 import re
 import sys
 import time
@@ -1888,6 +1886,8 @@ class _LazyModule:
 
 ast = _LazyModule("ast")
 base64 = _LazyModule("base64")
+contextlib = _LazyModule("contextlib")
+random = _LazyModule("random")
 _html = _LazyModule("html")
 inspect = _LazyModule("inspect")
 logging = _LazyModule("logging")
@@ -1913,7 +1913,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.41"
+_VERSION = "2.4.43"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -2010,7 +2010,14 @@ def _refresh_sys_path():
         sys.path.append(cand)
         added.append(cand)
     if added:
-        importlib.invalidate_caches()
+        # Full invalidate_caches() imports importlib.metadata
+        # and rescans every finder (~40-70 ms on a phone) just
+        # to notice the dirs appended above. Dropping those
+        # dirs from path_importer_cache makes PathFinder rescan
+        # exactly them on next import; other finders (zipimport
+        # etc.) never served these paths.
+        for cand in added:
+            sys.path_importer_cache.pop(cand, None)
         _log("[deps] sys.path += %s (venv/user-site packages)"
              % ", ".join(added))
     return added
@@ -8762,7 +8769,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.41"})
+        url, headers={"User-Agent": "RCUB/2.4.43"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -23381,6 +23388,7 @@ def _meta_fingerprint():
             tuple(e.get("name") for e in _STATE.regex_commands),
             tuple((i.name, id(i)) for i in _STATE.instances),
             len(_STATE.watchers), len(_STATE.event_handlers),
+            len(getattr(_STATE, "load_errors", []) or []),
             tuple(sorted(getattr(
                 _STATE, "functional_styles", {}) or {})),
         ]
@@ -23590,6 +23598,67 @@ def _prefetch_module_codes(paths):
         return dict(pool.map(_one, paths))
 
 
+def _preimport_packages(packages, skip_names=()):
+    for pkg in packages or ():
+        if _is_framework_package(pkg):
+            continue
+        name = _spec_name(pkg)
+        if _norm_dist(name) in skip_names:
+            continue
+        imports = _PIP_TO_IMPORTS.get(_norm_dist(name)) or [
+            name.replace("-", "_")]
+        for imp in imports:
+            top = imp.split(".")[0]
+            if top in sys.modules:
+                continue
+            try:
+                importlib.import_module(top)
+            except Exception:
+                pass
+
+
+def _cached_dep_packages(paths):
+    """(declared deps, frameworks) from the scan cache,
+    without rescanning: enough to start pre-importing heavy
+    deps while the real scan/install runs. Stale entries only
+    cost a swallowed import attempt."""
+    try:
+        with open(_scan_cache_path(), encoding="utf-8") as f:
+            raw = json.load(f)
+        files = raw.get("files") if isinstance(raw, dict) else None
+        if not isinstance(files, dict):
+            return [], set()
+        packages = []
+        frameworks = set()
+        for path in paths:
+            entry = files.get(os.path.abspath(path))
+            if isinstance(entry, list) and len(entry) == 5 \
+                    and isinstance(entry[2], list):
+                for pkg in entry[2]:
+                    if pkg not in packages:
+                        packages.append(pkg)
+                if isinstance(entry[3], str):
+                    frameworks.add(entry[3])
+        return packages, frameworks
+    except Exception:
+        return [], set()
+
+
+def _install_and_preimport(packages):
+    """Install declared deps, then import them in this thread
+    while the main thread execs compats. A module's top-level
+    `import aiohttp` otherwise pays the whole import (100+ ms
+    on a phone, PIL/requests similar) serially inside the exec
+    loop; pre-imported, it is a sys.modules hit. Import errors
+    are swallowed here: the module exec surfaces the real one
+    with its missing-import install retry."""
+    missing = _install_packages(packages)
+    _preimport_packages(
+        packages,
+        {_norm_dist(_spec_name(m)) for m in missing})
+    return missing
+
+
 async def _load_all():
     _PIP_TRIED.clear()
     _CODE_CACHE_USED.clear()
@@ -23669,8 +23738,25 @@ async def _load_all():
     _load_t0 = time.perf_counter()
     _compat_ms_before = _BOOT_COMPAT_MS
     _deps_t0 = time.perf_counter()
-    dep_packages = await asyncio.to_thread(
-        _scan_module_deps, dep_paths, True)
+    # Code prefetch needs only the file list: start it before
+    # the deps scan so read+compile overlaps the scan instead
+    # of queueing behind it.
+    _prefetch_task = asyncio.create_task(asyncio.to_thread(
+        _prefetch_module_codes, dep_paths)) if dep_paths else None
+    _cached_packages, _cached_frameworks = \
+        _cached_dep_packages(dep_paths)
+    if _cached_packages:
+        asyncio.create_task(asyncio.to_thread(
+            _preimport_packages, _cached_packages))
+    _scan_task = asyncio.create_task(asyncio.to_thread(
+        _scan_module_deps, dep_paths, True))
+    # hikka+mcub are pulled by every dialect except a pure
+    # hotaru install; exec them on the main thread while the
+    # scan runs in its thread instead of idling until it lands.
+    # The scan then ensures whatever else the modules need.
+    if dep_paths and _cached_frameworks != {"hotaru"}:
+        _ensure_compats(["hikka", "mcub"])
+    dep_packages = await _scan_task
     # Lazy compats: load exactly the frameworks the installed
     # modules were detected as (scan filled _FRAMEWORK_CACHE);
     # a path with no detection loads everything (unsure = eager).
@@ -23695,9 +23781,8 @@ async def _load_all():
             if _pkg not in _all_packages:
                 _all_packages.append(_pkg)
     _install_task = asyncio.create_task(asyncio.to_thread(
-        _install_packages, _all_packages)) if _all_packages else None
-    _prefetch_task = asyncio.create_task(asyncio.to_thread(
-        _prefetch_module_codes, dep_paths)) if dep_paths else None
+        _install_and_preimport, _all_packages)) \
+        if _all_packages else None
     if _frameworks:
         _ensure_compats(sorted(_frameworks))
     _still_missing_all = set()
@@ -24014,16 +24099,19 @@ async def _load_all():
         _life_timeout = 15.0
     try:
         _life_parallel = max(1, int(
-            os.environ.get("RCUB_LIFECYCLE_PARALLEL") or 16))
+            os.environ.get("RCUB_LIFECYCLE_PARALLEL") or 32))
     except ValueError:
-        _life_parallel = 16
+        _life_parallel = 32
     # Grace: ready must not wait for the slowest on_load. A module
     # doing a 13 s network call in client_ready used to hold the
     # whole "fully loaded" (and every command behind it) hostage
-    # even though its commands were already registered. After the
-    # grace window the remaining lifecycle finishes in the
-    # background; completion + slow modules are logged, and Rust
-    # refreshes meta on a delay so late registrations dispatch.
+    # even though its commands were already registered. The wait
+    # is adaptive: grace is the ceiling, but once no lifecycle
+    # has completed for a quiet window (0.12 s) the rest are
+    # long-runners (network/sleep) and finish in the background
+    # instead of taxing every restart the full grace. Completion
+    # + slow modules are logged, and Rust refreshes meta on a
+    # delay so late registrations dispatch.
     # RCUB_LIFECYCLE_GRACE=0 restores wait-for-all.
     try:
         _life_grace = float(
@@ -24122,8 +24210,23 @@ async def _load_all():
             _lifecycle_guarded(entry))
             for entry in _deferred_lifecycle]
         if _life_grace > 0:
-            _done, _pending = await asyncio.wait(
-                _life_tasks, timeout=_life_grace)
+            _quiet = min(_life_grace, 0.12)
+            _start = time.perf_counter()
+            _deadline = _start + _life_grace
+            _last_done = _start
+            _pending = set(_life_tasks)
+            while _pending:
+                _now = time.perf_counter()
+                _wait = min(_deadline - _now,
+                            _last_done + _quiet - _now)
+                if _wait <= 0:
+                    break
+                _done_now, _pending = await asyncio.wait(
+                    _pending, timeout=_wait,
+                    return_when=asyncio.FIRST_COMPLETED)
+                if _done_now:
+                    _last_done = time.perf_counter()
+            _done = set(_life_tasks) - _pending
         else:
             _done, _pending = set(_life_tasks), set()
             await asyncio.gather(*_life_tasks)
@@ -24206,6 +24309,9 @@ async def _load_all():
             ",".join(_life_pending_names) or "none",
             _slow_top(_exec_times),
             _slow_top(_life_times)))
+    # Background lifecycle keeps appending to this list; meta
+    # refreshes surface late errors instead of terminal-only.
+    _STATE.load_errors = errors
     return _meta_payload(commands, event_types, errors)
 
 
@@ -25272,7 +25378,10 @@ async def _main():
                                       _STATE.regex_commands})
                 _events = sorted({e["event_type"] for e in
                                   _STATE.event_handlers})
-                _send(_meta_payload(_commands, _events, []))
+                _send(_meta_payload(
+                    _commands, _events,
+                    list(getattr(_STATE, "load_errors", [])
+                         or [])))
             elif req_type == "ping":
                 _send({"type": "result", "text": "pong", "html": "pong",
                        "results": ["pong"], "actions": []})
@@ -26607,14 +26716,21 @@ class Hung(ModuleBase):
         // is ~1s of lifecycle plus sidecar/compat startup.
         assert!(elapsed < std::time::Duration::from_secs(8),
                 "boot took {elapsed:?}");
-        assert!(py.load_errors().iter().any(|e|
-                    e.contains("hung") && e.contains("timed out")),
-                "errors: {:?}", py.load_errors());
         for n in 0..4 {
             assert!(py.commands().contains(
                         &format!("slow{n}cmd")),
                     "commands: {:?}", py.commands());
         }
+        // Adaptive grace: ready does not wait out the hung
+        // module's 1s timeout; the error lands in the
+        // background and surfaces on the next meta refresh.
+        tokio::time::sleep(
+            std::time::Duration::from_millis(1600)).await;
+        assert!(py.refresh_meta().await,
+                "background error must change meta");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("hung") && e.contains("timed out")),
+                "errors: {:?}", py.load_errors());
         // Meta fingerprint: unchanged registry refresh is a no-op.
         assert!(!py.refresh_meta().await,
                 "unchanged meta must report no change");

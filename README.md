@@ -181,6 +181,16 @@ restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
 
+## What's new in 2.4.43
+
+- Inline forms fixed: bot username no longer wiped at boot,
+  Open inline form placeholder and forms are back.
+
+## What's new in 2.4.42
+
+- Faster ready: lifecycle grace is a ceiling, not a fixed
+  wait; heavy module dependencies pre-import in background.
+
 ## What's new in 2.4.41
 
 - Evaluator: `r.html_text` renders as HTML (blockquote,
