@@ -32,6 +32,8 @@ Folder structure:
 - `inline_output.py` — output/pages/file-id surface
 - `tree.py` — upstream tree completion builder
 - `surface.py` — import-leak/re-export surface completion
+- `ethene.py` — Ethene api=1: `ataraxia.api`, filters, Guard,
+  config, emoji, `.atx` read/pack/install
 - `register.py` — `register_ataraxia_compat` (loaded last)
 
 Loader surface is the shared `_register_top_package` one (same as
@@ -50,7 +52,8 @@ are the full set (`MultiChoice/EntityLike/Union/RandomLink/
 Secret/...`). Unknown `ataraxia.<xyz>` is an honest `ImportError`,
 not a stub.
 
-Identity/semantics: `ataraxia.version.__version__ == "Rise"` (with
+Identity/semantics: `ataraxia.version.__version__ == "Ethene"`
+(legacy codename `"Rise"` kept as `version.legacy_version`, with
 `branch/commit/commit_full`), `ataraxia.main.BASE_DIR/BASE_PATH/
 CONFIG_PATH` point at the RCUB data dir, `LATIN_MOCK` is the
 upstream list. `security.sudo/support` are deprecated no-ops like
@@ -60,7 +63,7 @@ modules only, other frameworks keep the shared surface.
 `types.ataraxiaReplyMarkup` is the upstream typing union,
 `types.get_guest_handlers` mirrors the loader one.
 `utils.is_up_to_date` is async and `utils.get_version_raw()`
-returns `"Rise"` on the ataraxia utils module.
+returns `"Ethene"` on the ataraxia utils module.
 
 Database/log/client/dispatcher: `database.Database(client)` and
 `client.CustomTelegramClient(...)` return the sidecar singletons;
@@ -149,3 +152,72 @@ Honest errors, not silent fakes: TokenObtainment.obtain
 (BotFather conversation not run; kernel provisions the inline
 bot), InlineManager.stop, inline.bot widget methods,
 _reference_finder.replace_all_refs, main.save_app/raise_auth.
+
+Ethene (api=1, upstream HEAD 7f0b24b): `ataraxia.api` is complete —
+all 19 names of upstream `api.__all__` (`Module/Config/Option/Role/
+LoadError/Suspend/command/watcher/raw/inline_query/guest_command/
+callback/bot_event/placeholder/loop/filters/emoji/utils/validators`).
+Decorators really register and dispatch through the sidecar
+registries: commands (aliases, filter, dangerous), watchers,
+inline queries, callback prefixes (`prefix:...` button data),
+guest commands, raw updates, bot events (inline_query/
+callback_query/chosen_inline_result transports), placeholders
+(shared placeholder registry), loops (autostart after on_load,
+stopped on unload). Filters combine with `& | ~` and really
+filter (out/private/group/channel/text/media/photo/video/audio/
+document/sticker/forwarded/reply/mentioned/via_bot/command/
+editable/chat/user/regex). `Module` gives `client/inline/account/
+meta/store/modules/allclients/t()/data_dir()/spawn()/invoke()/
+ask_join()` (ask_join returns False — no MTProto inline bot),
+`strings = {lang: {key: text}}` with `{e.name}` premium emoji
+rendering and `{value}` substitution, package `locales/*.yml|json`
+for `.atx` modules. Config: `config: Settings` annotation,
+`Option(default, doc, validator, on_change=, folder=)`, values
+persist in db section `<module id>` key `__config__`, validation
+errors keep the previous value, `on_change` fires on write,
+`reset/reset_all/is_changed/names/options/getdoc` work.
+`self.store` is the db section with `live()` pointer lists/dicts.
+`ataraxia.emoji` carries the full upstream name table + aliases,
+`render_text/plain`, `Emoji.render(premium)`.
+`ataraxia.runtime.{specs,filters,config,module,guard,context,
+source}` mirror the api objects.
+
+Guard: grants table in db section `ataraxia.rights`
+(`owners/groups/grants`, upstream row shape
+`{who, what, chat, until}`), `allow/deny/add_owner/remove_owner/
+set_group/add_to_group/remove_from_group/remove_group/personal/
+allows`, handler keys `<module>.<command>` /
+`<module>.callback.<prefix>` / `<module>.inline.<name>`,
+`module.*` wildcards, chat-scoped and expiring grants, dangerous
+commands accept only explicit user/group grants (never roles).
+`access=[Role...]` is a request upstream (owner grants in the
+`.access` screen, not ported); RCUB seeds the requested role
+grants once per handler (marker in `ataraxia.rights.seeded`) so
+modules work out of the box — `Guard.deny` then sticks across
+restarts. Member/admin roles resolve from perms attached to the
+event; without perms data they deny (fail closed).
+
+`.atx` packages: `ataraxia.pack.read/pack/install` +
+`runtime.source.read/pack/Meta/SourceError` implement the
+upstream format (tar+zstd, `module.toml` + `__init__.py` in root
+or single folder, api=1, id regex, unknown-field/bad-api/bad-id/
+syntax/outside-import rejection, traversal/symlink/duplicate
+refusal, 20 MiB archive/tree, 5 MiB file, 500 files limits).
+Install unpacks to `modules_loaded/.ataraxia/<id>/` and writes a
+generated `<id>.py` shim that loads the package (relative
+imports and locales work) through the normal module loader.
+zstd comes from `compression.zstd` (Python 3.14),
+the `zstandard` package, or a `zstd` binary; without any of
+them `.atx` reading raises an honest `bad_archive` SourceError.
+Installing an `.atx` by replying to it with `.im` is not wired
+in the Rust loader yet — `ataraxia.pack.install(data)` from a
+module/eval is the entry point.
+
+Architecturally impossible / not ported: encrypted sessions
+(`ataraxia.key`), MTProto inline bot (RCUB inline is Bot API),
+multi-account `Account` (one RCUB account; `clients/allclients`
+return the single client), upstream `.atxbak` backup format,
+the `.access`/security screens, package dependency resolution
+(`dependencies`/`system-packages` in module.toml are parsed and
+validated but not installed by the .atx installer), Python 3.14
+requirement (compat runs on the sidecar python).

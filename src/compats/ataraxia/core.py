@@ -16,7 +16,8 @@
 
 import typing as _typing
 
-_ATARAXIA_VERSION = "Rise"
+_ATARAXIA_VERSION = "Ethene"
+_ATARAXIA_LEGACY_VERSION = "Rise"
 _ATARAXIA_LATIN_MOCK = [
     "Amor", "Arbor", "Astra", "Aurum", "Bellum", "Caelum",
     "Calor", "Candor", "Carpe", "Celer", "Certo", "Cibus",

@@ -16,5 +16,6 @@ _exec_compat_parts([
     "inline_output.py",
     "tree.py",
     "surface.py",
+    "ethene.py",
     "register.py",
 ])

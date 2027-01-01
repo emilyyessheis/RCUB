@@ -357,5 +357,85 @@ def register_ataraxia_compat(shared):
     shared["ataraxia.inline.manager"] = manager_mod
     shared["ataraxia.inline.bot"] = bot_mod
     shared["ataraxia.inline.botapi"] = botapi_mod
+    # --- Ethene (api=1): ataraxia.api + runtime + pack + emoji ---
+    if not hasattr(utils_mod, "split_args"):
+        utils_mod.split_args = _ethene_split_args
+    validators_mod = sys.modules["ataraxia.validators"]
+    api_ns = _ethene_api_namespace(utils_mod, validators_mod)
+    api_mod = _make_module(
+        "ataraxia.api", **{name: getattr(api_ns, name)
+                           for name in api_ns.__all__})
+    api_mod.__all__ = list(api_ns.__all__)
+    emoji_mod = _make_module(
+        "ataraxia.emoji", Emoji=_EtheneEmoji,
+        render_text=_ETHENE_EMOJI.render_text,
+        plain=_ETHENE_EMOJI.plain,
+        **{name: getattr(_ETHENE_EMOJI, name)
+           for name in _ETHENE_EMOJI_TABLE},
+        **{alias: getattr(_ETHENE_EMOJI, alias)
+           for alias in _ETHENE_EMOJI_ALIASES})
+    emoji_mod.platform_logo = _ETHENE_EMOJI.platform_logo
+    emoji_mod.logo = _ETHENE_EMOJI.logo
+    runtime_mod = _make_module("ataraxia.runtime", package=True)
+    runtime_specs = _make_module(
+        "ataraxia.runtime.specs", Role=_EtheneRole,
+        command=_ethene_command, watcher=_ethene_watcher,
+        raw=_ethene_raw, inline_query=_ethene_inline_query,
+        guest_command=_ethene_guest_command,
+        callback=_ethene_callback, bot_event=_ethene_bot_event,
+        placeholder=_ethene_placeholder, Spec=_EtheneSpec)
+    runtime_filters = _make_module(
+        "ataraxia.runtime.filters", Filter=_EtheneFilter,
+        **{name: getattr(_ETHENE_FILTERS, name)
+           for name in ("out", "private", "group", "channel",
+                        "text", "media", "photo", "video", "audio",
+                        "document", "sticker", "forwarded", "reply",
+                        "mentioned", "via_bot", "command", "editable",
+                        "chat", "user", "regex")})
+    runtime_config = _make_module(
+        "ataraxia.runtime.config", Config=_EtheneConfig,
+        Option=_EtheneOption)
+    runtime_module = _make_module(
+        "ataraxia.runtime.module", Module=_EtheneModule,
+        LoadError=_EtheneLoadError, Suspend=_EtheneSuspend,
+        loop=_EtheneLoop, Section=_EtheneSection,
+        Modules=_EtheneModules)
+    runtime_guard = _make_module(
+        "ataraxia.runtime.guard", Guard=_EtheneGuard,
+        Grant=_EtheneGrant, Place=_EthenePlace)
+    runtime_context = _make_module(
+        "ataraxia.runtime.context", Account=_EtheneAccount)
+    runtime_source = _make_module(
+        "ataraxia.runtime.source", Meta=_EtheneMeta,
+        SourceError=_EtheneSourceError, read=_ethene_read_atx,
+        pack=_ethene_pack_atx, API=_ETHENE_ATX_API,
+        MAX_ARCHIVE=_ETHENE_ATX_MAX_ARCHIVE)
+    pack_mod = _make_module(
+        "ataraxia.pack", read=_ethene_read_atx,
+        pack=_ethene_pack_atx, install=_ethene_install_atx,
+        SourceError=_EtheneSourceError, Meta=_EtheneMeta)
+    for name, mod in (("specs", runtime_specs),
+                      ("filters", runtime_filters),
+                      ("config", runtime_config),
+                      ("module", runtime_module),
+                      ("guard", runtime_guard),
+                      ("context", runtime_context),
+                      ("source", runtime_source)):
+        setattr(runtime_mod, name, mod)
+    package.api = api_mod
+    package.emoji = emoji_mod
+    package.runtime = runtime_mod
+    package.pack = pack_mod
+    package.__version__ = _ETHENE_VERSION
+    version_mod.__version__ = _ETHENE_VERSION
+    version_mod.version = _ETHENE_VERSION
+    version_mod.legacy_version = _ETHENE_LEGACY_VERSION
+    shared["ataraxia.api"] = api_mod
+    shared["ataraxia.emoji"] = emoji_mod
+    shared["ataraxia.runtime"] = runtime_mod
+    shared["ataraxia.pack"] = pack_mod
+    globals()["_ataraxia_install_atx"] = _ethene_install_atx
+    globals()["_ataraxia_read_atx"] = _ethene_read_atx
+
     _complete_ataraxia(locals())
     _complete_ataraxia_leaks(locals())

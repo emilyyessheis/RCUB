@@ -10,7 +10,7 @@
 
 Автор: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.35-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.36-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/releases)
 [![Stars](https://img.shields.io/github/stars/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/stargazers)
@@ -182,7 +182,7 @@ cp target/release/rcub ./rcub
 
 ## Що нового
 
-- **2.4.35** — форма каналу: справжні переведення рядка в ленгпаках,
+- **2.4.36** — форма каналу: справжні переведення рядка в ленгпаках,
   преміум-емодзі рендериться в заголовку форми.
 - **2.4.34** — фікси форми каналу: кнопки залишаються після вибору,
   немає прев'ю посилань у формах, `.man updates` показує `updatecfg`.

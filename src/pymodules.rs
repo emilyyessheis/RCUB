@@ -1756,6 +1756,7 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("ataraxia/compat.py", include_str!("compats/ataraxia/compat.py")),
     ("ataraxia/client.py", include_str!("compats/ataraxia/client.py")),
     ("ataraxia/core.py", include_str!("compats/ataraxia/core.py")),
+    ("ataraxia/ethene.py", include_str!("compats/ataraxia/ethene.py")),
     ("ataraxia/database.py", include_str!("compats/ataraxia/database.py")),
     ("ataraxia/helpers.py", include_str!("compats/ataraxia/helpers.py")),
     ("ataraxia/inline_bot.py", include_str!("compats/ataraxia/inline_bot.py")),
@@ -1875,7 +1876,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.35"
+_VERSION = "2.4.36"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8524,7 +8525,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.35"})
+        url, headers={"User-Agent": "RCUB/2.4.36"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -18372,7 +18373,10 @@ class _StubFinder:
         "utils.entity utils.git utils.messages utils.network "
         "utils.other utils.output utils.placeholders "
         "utils.platform inline.token_obtainment _internal _cache "
-        "_reference_finder".split())
+        "_reference_finder api emoji pack runtime "
+        "runtime.specs runtime.filters runtime.config "
+        "runtime.module runtime.guard runtime.context "
+        "runtime.source".split())
 
     # Known elys tree (ZavozDevs/Elys elys/ + inline/ + utils/);
     # anything else under elys./rcub_modules. is an honest
@@ -19859,7 +19863,7 @@ class _InteractiveAuthRequired(Exception):
     pass
 
 
-_FRAMEWORK_VERSIONS = {"elys": (0, 1, 1), "ataraxia": "Rise"}
+_FRAMEWORK_VERSIONS = {"elys": (0, 1, 1), "ataraxia": "Ethene"}
 
 
 def _caller_framework():
@@ -19931,7 +19935,7 @@ def _main_attrs(top):
         api_token=types.SimpleNamespace(ID=0, HASH=""),
         save_client_session=lambda *a, **k: True)
     base = os.path.dirname(os.path.abspath(_DB_PATH))
-    version = {"elys": (0, 1, 1), "ataraxia": "Rise"}.get(
+    version = {"elys": (0, 1, 1), "ataraxia": "Ethene"}.get(
         top, _VERSION_TUPLE)
     elys_ns.clients = [_CLIENT]
     elys_ns.sessions = []
@@ -21425,6 +21429,12 @@ async def _unload_instance(instance, suspend=False):
         n: e["handler"] for n, e in _STATE.commands.items()}
     _KERNEL.aliases = dict(_STATE.aliases)
     _KERNEL.modules = {i.name: i for i in _STATE.instances}
+    _release = getattr(instance, "_ethene_release", None)
+    if callable(_release):
+        try:
+            _release()
+        except Exception:
+            pass
     try:
         await _maybe_await(instance.on_unload())
     except (SelfUnload, SelfSuspend):
@@ -21470,6 +21480,14 @@ async def _run_lifecycle(instance, stem, errors=None):
                     stem, stage, type(e).__name__, e))
         if stage == "on_install":
             _DB.mark_installed(instance.name)
+        if stage == "on_load":
+            _start = getattr(instance, "_ethene_start_loops", None)
+            if callable(_start):
+                try:
+                    _start()
+                except Exception:
+                    _log("[%s] ethene loops failed:\n%s"
+                         % (instance.name, traceback.format_exc()))
     return True
 
 

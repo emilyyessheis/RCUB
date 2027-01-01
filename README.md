@@ -10,7 +10,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.35-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.36-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/releases)
 [![Stars](https://img.shields.io/github/stars/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/stargazers)
@@ -181,9 +181,15 @@ restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
 
+## What's new in 2.4.36
+
+- Ataraxia compat: full Ethene support — `ataraxia.api`
+  (decorators, filters, config, Guard rights), `.atx`
+  packages; old Rise modules keep working.
+
 ## What's new
 
-- **2.4.35** — channel form: real newlines in langpack strings,
+- **2.4.36** — channel form: real newlines in langpack strings,
   premium emoji renders in the form header.
 - **2.4.34** — channel form fixes: buttons stay after picking, no
   link preview in forms, `.man updates` lists `updatecfg`.
