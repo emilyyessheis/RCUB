@@ -10,7 +10,7 @@
 
 Автор: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.38-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.39-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/releases)
 [![Stars](https://img.shields.io/github/stars/emilyyessheis/RCUB)](https://github.com/emilyyessheis/RCUB/stargazers)
@@ -183,7 +183,7 @@ digest.
 
 ## Что нового
 
-- **2.4.38** — форма канала: настоящие переводы строки в лангпаках,
+- **2.4.39** — форма канала: настоящие переводы строки в лангпаках,
   премиум-эмодзи рендерится в заголовке формы.
 - **2.4.34** — фиксы формы канала: кнопки остаются после выбора, нет
   превью ссылок в формах, `.man updates` показывает `updatecfg`.

@@ -1,6 +1,6 @@
 # mcub compat — stable
 
-Status: **stable** (v2.4.38). Class + functional module styles,
+Status: **stable** (v2.4.39). Class + functional module styles,
 Register introspection/invoke/watcher gating, ModuleConfig UI items
 (positional args, Group nesting, show_if, owner-resolved callables),
 validator parity with the original, callback arity
@@ -93,3 +93,24 @@ logger,key_guard,profiler,cache_purger}`, and mcub_utils pure
 submodules `platform/html_parser/message_helpers/emoji_parser/
 custom_placeholders/security/arg_parser/tg_emoji/restart`
 (restart_kernel/git_verify honest: kernel-owned).
+
+hairpin01 testing port (72e36b0/5436089): `kernel_proxy` gained
+`get_allmodules_proxy` + `_ModuleObjectProxy`/`_AllModulesProxy`
+(read-only module-object facades: private names and writes raise
+`CallInsecure`; `kernel/client/db/register/allmodules` resolve to
+the caller's facades, stricter than upstream's target-identity
+re-proxy on the allmodules path), and the evaluator persistent
+`function` store (`_McubEvalFunctionStore`, config key
+`evaluator_functions`) is implemented in `loader.py`. Residuals
+owned by pymodules.rs: `ModuleBase.allmodules`/`kernel.allmodules`
+already exist there with the RCUB shape, but
+`lookup_module/get_loaded_module/allmodules.lookup/
+loaded_modules_view` still return raw instances until they wrap
+via `_mcub_wrap_module_object`, and `_handle_eval` must add
+`function = await _mcub_eval_function_store(local_vars)` to the
+eval locals. `_loader`/`loader` stay in `PROTECTED_KERNEL_NAMES`
+here: upstream removed them (dbbab62) but native `kernel._loader`
+still raises via the underscore rule and `kernel.loader` does not
+exist upstream either; the real `_loader` access fix is
+hikka_compat-side (226ba82/fb9bb30, compat loader proxy with
+system trust forced off), not native MCUB.

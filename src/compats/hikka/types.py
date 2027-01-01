@@ -21,8 +21,15 @@ class HikkaException(Exception):
         return cls("HikkaException")
 
 
-class InlineDownError(Exception):
-    """heroku types/loader InlineDownError: inline bot is down."""
+class InlineDownError(AttributeError):
+    """heroku types/loader InlineDownError: inline bot is down.
+    AttributeError subclass upstream, so `except AttributeError`
+    around inline.bot access catches it."""
+
+    def __init__(self, message=None):
+        super().__init__(
+            message or "Inline bot isn't running: it failed to "
+            "initialize or hasn't started yet.")
 
 
 class NoAssetsChannel(Exception):
@@ -306,12 +313,9 @@ class _NamedTupleMiddlewareList(PointerList):
     pass
 
 
-class _NestedPointerDict(PointerDict):
-    pass
-
-
-class _NestedPointerList(PointerList):
-    pass
+# _NestedPointerDict/_NestedPointerList are defined in
+# database.py (real nested-mutation containers, exec'd after
+# this part into the same namespace).
 
 
 class _LocalizedText(str):

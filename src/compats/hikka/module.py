@@ -120,6 +120,36 @@ def _hh_patch_module_class(cls):
     cls.request_join = request_join
     cls.async_init = async_init
 
+    def create_task(self, coroutine, *, name=None):
+        """Module.create_task: tracked background task, cancelled
+        on unload; creating one while unloading is an error
+        instead of a leaked task running against a dead module."""
+        if getattr(self, "_rcub_unloading", False) \
+                or getattr(self, "_unloading", False):
+            coroutine.close()
+            raise RuntimeError("Module is unloading")
+        tasks = self.__dict__.get("_managed_tasks")
+        if tasks is None:
+            tasks = set()
+            self.__dict__["_managed_tasks"] = tasks
+        task = asyncio.ensure_future(coroutine)
+        if name is not None:
+            try:
+                task.set_name(name)
+            except Exception:
+                pass
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
+    async def inline_ready(self):
+        return None
+
+    if "create_task" not in cls.__dict__:
+        cls.create_task = create_task
+    if "inline_ready" not in cls.__dict__:
+        cls.inline_ready = inline_ready
+
     # Lifecycle defaults modules call via super(): without them
     # super().client_ready()/on_dlmod()/config_complete() raised
     # AttributeError. Only add what the class does not define.

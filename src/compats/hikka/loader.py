@@ -49,6 +49,98 @@ class _SafeProxy:
                             object.__getattribute__(self, "_target"))
 
 
+def _hh_client_helpers():
+    """Heroku/Hikka client helpers shared by the module client
+    and SafeClientProxy: force_get_entity, get_perms_cached,
+    get_fullchannel/get_fulluser (exp/force cache), hikka_me.
+    The shim answered these with a not-implemented stub."""
+    cache = {}
+
+    def cache_get(key):
+        entry = cache.get(key)
+        if entry is None:
+            return None, False
+        expires_at, value = entry
+        if expires_at > time.monotonic():
+            return value, True
+        cache.pop(key, None)
+        return None, False
+
+    def cache_set(key, value, exp):
+        if exp and exp > 0:
+            now = time.monotonic()
+            if len(cache) >= 256:
+                for stale in [k for k, (e, _) in cache.items()
+                              if e <= now]:
+                    cache.pop(stale, None)
+                if len(cache) >= 256:
+                    cache.pop(next(iter(cache)), None)
+            cache[key] = (now + exp, value)
+
+    async def force_get_entity(self, entity):
+        return await _CLIENT.get_entity(entity, force=True)
+
+    async def get_perms_cached(self, entity, user=None, exp=300,
+                               force=False):
+        key = ("perms", getattr(entity, "id", entity),
+               getattr(user, "id", user))
+        if not force:
+            value, hit = cache_get(key)
+            if hit:
+                return value
+        result = await _CLIENT.get_permissions(entity, user)
+        cache_set(key, result, exp)
+        return result
+
+    async def get_fullchannel(self, channel, exp=300,
+                              force=False):
+        key = ("fullchannel", getattr(channel, "id", channel))
+        if not force:
+            value, hit = cache_get(key)
+            if hit:
+                return value
+        result = await _CLIENT(_raw_stub(
+            "channels", "GetFullChannelRequest",
+            channel=channel))
+        cache_set(key, result, exp)
+        return result
+
+    async def get_fulluser(self, user, exp=300, force=False):
+        key = ("fulluser", getattr(user, "id", user))
+        if not force:
+            value, hit = cache_get(key)
+            if hit:
+                return value
+        result = await _CLIENT(_raw_stub(
+            "users", "GetFullUserRequest", id=user))
+        cache_set(key, result, exp)
+        return result
+
+    def hikka_me(self):
+        owner_id = _STATE.owner_id or 0
+        cached = _STATE.entity_cache.get(owner_id)
+        if cached is not None:
+            return cached
+        return Entity(owner_id, first_name="me") \
+            if owner_id else None
+
+    return {
+        "force_get_entity": force_get_entity,
+        "get_perms_cached": get_perms_cached,
+        "get_fullchannel": get_fullchannel,
+        "get_fulluser": get_fulluser,
+        "hikka_me": property(hikka_me),
+    }
+
+
+def _hh_patch_client_proxy():
+    if getattr(_ClientProxy, "_hh_patched", False):
+        return
+    _ClientProxy._hh_patched = True
+    for name, value in _hh_client_helpers().items():
+        setattr(_ClientProxy, name, value)
+
+
 class SafeClientProxy(_SafeProxy):
     @property
     def tg_id(self):
@@ -64,6 +156,11 @@ class SafeClientProxy(_SafeProxy):
     def parse_mode(self):
         target = object.__getattribute__(self, "_target")
         return getattr(target, "parse_mode", "html")
+
+
+for _hh_name, _hh_value in _hh_client_helpers().items():
+    setattr(SafeClientProxy, _hh_name, _hh_value)
+del _hh_name, _hh_value
 
 
 class SafeDatabaseProxy(_SafeProxy):

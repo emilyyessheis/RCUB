@@ -79,7 +79,7 @@ def _heroku_register_own_tree():
     _make_module("heroku._event_filters",
                  ALL_TAGS=list(_HEROKU_ALL_TAGS))
     _heroku_finish_surface()
-    for name in ("dispatcher", "configurator", "qr",
+    for name in ("configurator", "qr",
                  "_reference_finder", "_types"):
         _make_module("heroku." + name, honest=True)
     package = sys.modules.get("heroku")

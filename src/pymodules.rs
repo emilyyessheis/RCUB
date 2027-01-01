@@ -1889,7 +1889,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.38"
+_VERSION = "2.4.39"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -2776,22 +2776,33 @@ def _allow_ids(value):
     return None if _all else ids
 
 
+_FORM_SECURITY_KEYS = ("force_me", "always_allow", "allow_user",
+                       "manual_security", "disable_security")
+
+
 def _resolve_allow_user(allow_user=None, always_allow=None,
-                        disable_security=False, manual_security=False,
-                        force_me=False, defaults=None):
+                        disable_security=None, manual_security=None,
+                        force_me=None, defaults=None):
     """Hikka inline security -> allow_user for the callback registry.
 
-    force_me (button or form) wins over everything: owner only, never
-    "all". disable_security / always_allow=True: anyone.
+    force_me wins over everything: owner only, never "all".
+    disable_security / always_allow=True: anyone.
     always_allow=[ids]: those ids in addition to allow_user/owner.
     manual_security: the module checks the presser itself, so the
     platform does not block anyone unless the button/form named an
     explicit allow_user. Form-level values arrive via `defaults`;
-    an explicit button allow_user beats a form allow_user."""
+    an explicit button allow_user beats a form allow_user. The
+    boolean flags use None as the not-named sentinel (PR#68): an
+    explicit False on a button beats a True in the form defaults,
+    where False-as-default used to OR the defaults back in."""
     defaults = defaults or {}
-    if force_me or defaults.get("force_me"):
+
+    def _flag(value, key):
+        return value if value is not None else defaults.get(key)
+
+    if _flag(force_me, "force_me"):
         return "owner"
-    if disable_security or defaults.get("disable_security"):
+    if _flag(disable_security, "disable_security"):
         return "all"
     extra = []
     for value in (always_allow, defaults.get("always_allow")):
@@ -2801,7 +2812,7 @@ def _resolve_allow_user(allow_user=None, always_allow=None,
         extra.extend(ids)
     base = allow_user if allow_user is not None \
         else defaults.get("allow_user")
-    if manual_security or defaults.get("manual_security"):
+    if _flag(manual_security, "manual_security"):
         if base is None:
             return "all"
     if base is None:
@@ -2821,6 +2832,73 @@ def _button_defaults_from(kwargs):
     if not any(k in kwargs for k in keys):
         return None
     return {k: kwargs.get(k) for k in keys}
+
+
+def _effective_form_security(form, kwargs, raw=None):
+    """Unit form security + explicit edit overrides (PR#68).
+
+    Returns (effective, explicit): `effective` is the full
+    force_me/always_allow/allow_user/manual_security/
+    disable_security state the edited form must run with;
+    `explicit` is True when the edit itself named a security key
+    with a non-None value (False/[] count, None is the not-named
+    placeholder). `raw` is the unit's stored pre-resolution state
+    when the form was created by this sidecar; without it the
+    form dict's allow_user is already resolved ("all"/[ids]), so
+    turning off the flag that produced that resolution must drop
+    the stale resolved value instead of reopening the form."""
+    form = form if isinstance(form, dict) else {}
+    source = raw if isinstance(raw, dict) else form
+    effective = {key: source.get(key) for key in _FORM_SECURITY_KEYS}
+    explicit = False
+    for key in _FORM_SECURITY_KEYS:
+        if key in kwargs and kwargs[key] is not None:
+            effective[key] = kwargs[key]
+            explicit = True
+    if explicit and not isinstance(raw, dict) \
+            and kwargs.get("allow_user") is None:
+        allow = effective.get("allow_user")
+        if kwargs.get("disable_security") is False \
+                and form.get("disable_security") and allow == "all":
+            effective["allow_user"] = None
+            allow = None
+        if kwargs.get("manual_security") is False \
+                and form.get("manual_security") and allow == "all":
+            effective["allow_user"] = None
+            allow = None
+        if kwargs.get("manual_security") \
+                and not effective.get("force_me") \
+                and not effective.get("disable_security"):
+            # Manual security opens the form to the module's own
+            # check; a resolved allow list from the old state
+            # would keep the platform gate shut.
+            effective["allow_user"] = None
+            allow = None
+        if "always_allow" in kwargs \
+                and kwargs["always_allow"] is not None:
+            old_always = form.get("always_allow")
+            if allow == "all" and (old_always is True
+                                   or old_always == "all"):
+                if not (kwargs["always_allow"] is True
+                        or kwargs["always_allow"] == "all"):
+                    effective["allow_user"] = None
+            elif isinstance(allow, (list, tuple)):
+                old_ids = set(_allow_ids(old_always) or [])
+                if old_ids:
+                    effective["allow_user"] = [
+                        item for item in allow
+                        if item not in old_ids]
+    return effective, explicit
+
+
+def _form_allow_value(resolved):
+    """Resolved allow_user -> output form value: "all", [ids] or
+    None (owner-only; the force_me owner sentinel -1 is dropped,
+    the kernel gate always lets the owner through)."""
+    allow_all, allow_ids = _allow_spec(resolved)
+    if allow_all:
+        return "all"
+    return [i for i in allow_ids if i and i > 0] or None
 
 
 _MEDIA_ATTRIBUTE_TYPES = {
@@ -6430,7 +6508,16 @@ def _normalize_button(btn):
         btn.get("force_me"), defaults)
     on_unload = btn.get("on_unload") or defaults.get("on_unload")
     form_id = defaults.get("form_id")
-    ttl = btn.get("ttl") or defaults.get("ttl") or 900
+    # is-not-None chain (PR#68): a unit ttl=0 means never expires
+    # and must not fall through to the 900 default; the registry
+    # spells never as expires_at=None, so 0 translates to None.
+    ttl = btn.get("ttl")
+    if ttl is None:
+        ttl = defaults.get("ttl")
+    if ttl is None:
+        ttl = 900
+    elif ttl == 0:
+        ttl = None
     allow_ttl = btn.get("allow_ttl")
     if allow_ttl is None:
         allow_ttl = 0 if allow_user == "owner" else 100
@@ -6860,6 +6947,29 @@ class Collector:
             "cache_time": spec_kwargs.get("cache_time"),
             "inline_message_id": spec_kwargs.get("inline_message_id"),
         }
+        # PR#68: an edit that explicitly named security/ttl carries
+        # the resolved override to the kernel as form={allow_user,
+        # ttl}; inherited-only defaults emit nothing, so the kernel
+        # session keeps (and restarts) its unit settings. The
+        # marker is set by InlineMessage.edit/edit_rich, the only
+        # paths that know what the edit itself named vs inherited.
+        marker = defaults.get("_form_edit_explicit") \
+            if isinstance(defaults, dict) else None
+        if isinstance(marker, dict) and output["form"] is None:
+            form_override = {}
+            if marker.get("security") or marker.get("unit"):
+                resolved = _resolve_allow_user(
+                    defaults.get("allow_user"),
+                    defaults.get("always_allow"),
+                    defaults.get("disable_security"),
+                    defaults.get("manual_security"),
+                    defaults.get("force_me"))
+                form_override["allow_user"] = \
+                    _form_allow_value(resolved)
+            if marker.get("security") or marker.get("ttl"):
+                form_override["ttl"] = defaults.get("ttl")
+            if form_override:
+                output["form"] = form_override
         if "send_as" in spec:
             output["send_as"] = spec["send_as"]
         for key, value in spec_kwargs.items():
@@ -6896,7 +7006,13 @@ class Collector:
                     _keep_files = existing.get("files")
                     _keep_buttons = existing.get("buttons")
                     _keep_bset = existing.get("buttons_set")
+                    _keep_form = existing.get("form")
                     existing.update(output)
+                    if not output.get("form") and _keep_form:
+                        # A later plain edit must not drop an
+                        # earlier edit's explicit security/TTL
+                        # override (PR#68 chain within one handler).
+                        existing["form"] = _keep_form
                     if not output.get("file") and _keep_file:
                         existing["file"] = _keep_file
                     if not output.get("files") and _keep_files:
@@ -7852,6 +7968,16 @@ class Event(_TLObject):
         if defaults is not None:
             for key in defaults:
                 kwargs.pop(key, None)
+        # ttl/form_id ride in the button defaults too (PR#68 unit
+        # inheritance), but stay in kwargs: a plain message edit's
+        # ttl still reaches the kernel as an output extra, and
+        # InlineMessage.edit pops its inherited copies itself.
+        for key in ("ttl", "form_id"):
+            if key in kwargs:
+                if defaults is None:
+                    defaults = {}
+                defaults[key] = kwargs[key]
+        if defaults is not None:
             kwargs["_button_defaults"] = defaults
         rich_buttons = kwargs.pop("rich_buttons", None)
         if rich_buttons is not None and buttons is None:
@@ -8151,7 +8277,10 @@ def _form_snapshot(units, unit_id, message_id=None):
     unit = units.get(unit_id)
     if not isinstance(unit, dict):
         return {}
-    form = dict(unit)
+    # Private unit bookkeeping (raw pre-resolution security state
+    # for PR#68 edit inheritance) is not part of the snapshot.
+    form = {key: value for key, value in unit.items()
+            if not str(key).startswith("_")}
     form.setdefault("uid", unit_id)
     form.setdefault("id", unit_id)
     if message_id is None:
@@ -8242,8 +8371,83 @@ class InlineMessage(Event):
 
     answer_callback = answer
 
+    def _inherit_unit_form(self, kwargs):
+        """PR#68: an edit inherits the unit's security/TTL.
+
+        Mixes the unit form's force_me/always_allow/allow_user/
+        manual_security/disable_security + ttl/form_id into the
+        edit kwargs (button defaults); explicit edit values,
+        including False/[], win per key and update the stored unit
+        form dict, so a second edit inherits the new state instead
+        of resurrecting the old one. Returns the explicit marker
+        for Collector (None when the edit named no security/ttl:
+        the kernel then inherits its session settings)."""
+        unit_id = getattr(self, "unit_id", None)
+        units = getattr(self, "_units", None)
+        unit = units.get(unit_id) if isinstance(units, dict) else None
+        if not isinstance(unit, dict):
+            unit = None
+        form = unit.get("form") if unit is not None else None
+        has_unit = isinstance(form, dict)
+        effective, explicit_security = _effective_form_security(
+            form if has_unit else {}, kwargs,
+            unit.get("_security") if unit is not None else None)
+        explicit_ttl = kwargs.get("ttl") is not None
+        if has_unit or explicit_security:
+            for key in _FORM_SECURITY_KEYS:
+                kwargs[key] = effective[key]
+        if not explicit_ttl:
+            if has_unit and form.get("ttl") is not None:
+                kwargs["ttl"] = form["ttl"]
+            elif kwargs.get("ttl") is None:
+                kwargs.pop("ttl", None)
+        form_id = (form.get("form_id") if has_unit else None) \
+            or unit_id
+        if form_id:
+            kwargs["form_id"] = form_id
+        if has_unit and (explicit_security or explicit_ttl):
+            resolved = _resolve_allow_user(
+                effective.get("allow_user"),
+                effective.get("always_allow"),
+                effective.get("disable_security"),
+                effective.get("manual_security"),
+                effective.get("force_me"))
+            form.update({
+                "force_me": bool(effective.get("force_me")),
+                "always_allow": _jsonable(
+                    effective.get("always_allow")),
+                "allow_user": _form_allow_value(resolved),
+                "manual_security": bool(
+                    effective.get("manual_security")),
+                "disable_security": bool(
+                    effective.get("disable_security")),
+            })
+            if explicit_ttl:
+                form["ttl"] = kwargs["ttl"]
+            if form_id:
+                form["form_id"] = form_id
+            unit["_security"] = dict(effective)
+            self.form = _form_snapshot(units, unit_id,
+                                       self.id or None)
+        if explicit_security or explicit_ttl:
+            return {"security": explicit_security,
+                    "ttl": explicit_ttl, "unit": has_unit}
+        return None
+
+    def _finish_form_edit_spec(self, spec, marker):
+        # Inherited ttl/form_id live in the button defaults only;
+        # as output extras they would read as explicit overrides.
+        spec.pop("ttl", None)
+        spec.pop("form_id", None)
+        if marker:
+            defaults = spec.get("_button_defaults") or {}
+            defaults["_form_edit_explicit"] = marker
+            spec["_button_defaults"] = defaults
+
     async def edit(self, text=None, *args, **kwargs):
+        marker = self._inherit_unit_form(kwargs)
         buttons, spec = self._output_kwargs(kwargs)
+        self._finish_form_edit_spec(spec, marker)
         spec.setdefault("message_id", self.id or None)
         spec["inline_message_id"] = self.inline_message_id
         if text is None:
@@ -8253,17 +8457,13 @@ class InlineMessage(Event):
         return self
 
     async def edit_rich(self, html=None, text=None, **kwargs):
-        unit = self._units.get(getattr(self, "unit_id", None)) or {}
-        form = unit.get("form") or {}
-        for key in ("force_me", "always_allow", "allow_user",
-                    "manual_security", "disable_security"):
-            if key not in kwargs and form.get(key):
-                kwargs[key] = form[key]
+        marker = self._inherit_unit_form(kwargs)
         html = _screen_payload(html, kwargs)
         if isinstance(text, Screen):
             text = _screen_payload(text, kwargs)
             html = html or text
         buttons, spec = self._output_kwargs(kwargs)
+        self._finish_form_edit_spec(spec, marker)
         rich = _rich_payload(html=html, text=text, kwargs=kwargs)
         spec["rich"] = rich
         spec.setdefault("message_id", self.id or None)
@@ -8538,7 +8738,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.38"})
+        url, headers={"User-Agent": "RCUB/2.4.39"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -10193,7 +10393,15 @@ class Screen:
             else:
                 # No form defaults: owner-only, never allow_all.
                 allow_all, allow_ids = False, []
-            ttl = btn.get("ttl") or (defaults or {}).get("ttl") or 900
+            # is-not-None chain (PR#68): unit ttl=0 (never) must
+            # not become 900; never is expires_at=None here.
+            ttl = btn.get("ttl")
+            if ttl is None:
+                ttl = (defaults or {}).get("ttl")
+            if ttl is None:
+                ttl = 900
+            elif ttl == 0:
+                ttl = None
             _STATE.callbacks[data] = {
                 "handler": callback,
                 "args": tuple(btn.get("args") or ()),
@@ -10222,6 +10430,11 @@ def _screen_payload(value, kwargs=None):
         return value
     kwargs = kwargs if kwargs is not None else {}
     defaults = _button_defaults_from(kwargs)
+    for key in ("ttl", "form_id"):
+        if key in kwargs:
+            if defaults is None:
+                defaults = {}
+            defaults[key] = kwargs[key]
     value.register_taps(defaults=defaults)
     if buttons_is_empty(kwargs.get("buttons")) \
             and buttons_is_empty(kwargs.get("reply_markup")) \
@@ -10485,15 +10698,19 @@ class _InlineProxy:
         defaults = _button_defaults_from(kwargs) or {}
         unit = self._units.get(getattr(call, "unit_id", None)) or {}
         form = unit.get("form") or {}
-        for key in ("force_me", "always_allow", "allow_user",
-                    "manual_security", "disable_security"):
-            if key not in defaults and form.get(key):
-                defaults[key] = form[key]
-                kwargs.setdefault(key, form[key])
-        if form.get("form_id"):
-            defaults.setdefault("form_id", form["form_id"])
-        if form.get("ttl"):
-            defaults.setdefault("ttl", form["ttl"])
+        # Same PR#68 inheritance as edit_rich (which re-derives it
+        # for the keyboard and the kernel override); here it only
+        # governs the screen taps registered below. Explicit
+        # False/[] in kwargs win, ttl=0 (never) is kept.
+        effective, _explicit = _effective_form_security(
+            form, kwargs, unit.get("_security"))
+        defaults.update(effective)
+        defaults["form_id"] = form.get("form_id") \
+            or getattr(call, "unit_id", None)
+        if kwargs.get("ttl") is not None:
+            defaults["ttl"] = kwargs["ttl"]
+        elif form.get("ttl") is not None:
+            defaults["ttl"] = form["ttl"]
         if isinstance(screen, Screen):
             screen.register_taps(defaults=defaults or None)
             html_text = screen.html()
@@ -10786,7 +11003,19 @@ class _InlineProxy:
             "buttons": buttons, "chat": chat_id,
             "message_id": getattr(message, "id", None),
             "top_msg_id": getattr(message, "topic_id", None),
-            "current_index": 0, "form": form}
+            "current_index": 0, "form": form,
+            # Raw pre-resolution security state: form["allow_user"]
+            # is resolved, so PR#68 edit inheritance needs the
+            # original allow/flags to recompute after an explicit
+            # False. Private: stripped from form snapshots.
+            "_security": {
+                "force_me": kwargs.get("force_me"),
+                "always_allow": kwargs.get("always_allow"),
+                "allow_user": effective_allow,
+                "manual_security": kwargs.get("manual_security"),
+                "disable_security": kwargs.get(
+                    "disable_security"),
+            }}
         form_message.form = _form_snapshot(
             self._units, form_id,
             getattr(message, "id", None))
@@ -13561,11 +13790,26 @@ class _AllModules:
     # register_*/unregister_* over the live registries. Instance
     # scan mirrors loader registration: is_command/is_watcher/
     # is_inline_handler/is_callback_handler/is_raw_handler marks.
+    # Instance facades are not handlers: the client proxy
+    # fabricates a stub for any attribute name, so scanning it
+    # made every marker (is_command/is_bot_update_handler/...)
+    # look set and register_module(instance) crashed or
+    # registered bogus handlers.
+    _FACADE_ATTRS = frozenset({
+        "client", "_client", "db", "_db", "kernel", "register",
+        "allmodules", "inline", "subinline", "bot_client",
+        "inline_bot", "Button",
+    })
+
+    def _handler_attrs(self, instance):
+        return [name for name in dir(instance)
+                if name not in self._FACADE_ATTRS]
+
     def register_commands(self, instance):
         count = 0
         module_name = getattr(instance, "name", None) \
             or type(instance).__name__
-        for attr_name in dir(instance):
+        for attr_name in self._handler_attrs(instance):
             if attr_name.startswith("_"):
                 continue
             try:
@@ -13606,7 +13850,7 @@ class _AllModules:
         module_name = getattr(instance, "name", None) \
             or type(instance).__name__
         existing = {id(w.get("handler")) for w in _STATE.watchers}
-        for attr_name in dir(instance):
+        for attr_name in self._handler_attrs(instance):
             try:
                 handler = getattr(instance, attr_name)
             except Exception:
@@ -13632,7 +13876,7 @@ class _AllModules:
         count = 0
         module_name = getattr(instance, "name", None) \
             or type(instance).__name__
-        for attr_name in dir(instance):
+        for attr_name in self._handler_attrs(instance):
             try:
                 handler = getattr(instance, attr_name)
             except Exception:
@@ -13674,7 +13918,7 @@ class _AllModules:
         module_name = getattr(instance, "name", None) \
             or type(instance).__name__
         register_event = globals().get("_register_event_handler")
-        for attr_name in dir(instance):
+        for attr_name in self._handler_attrs(instance):
             try:
                 handler = getattr(instance, attr_name)
             except Exception:
@@ -13703,7 +13947,7 @@ class _AllModules:
         count = 0
         module_name = getattr(instance, "name", None) \
             or type(instance).__name__
-        for attr_name in dir(instance):
+        for attr_name in self._handler_attrs(instance):
             try:
                 handler = getattr(instance, attr_name)
             except Exception:
@@ -13712,11 +13956,12 @@ class _AllModules:
                     handler, "is_bot_update_handler", False) and not any(
                     e.get("handler") is handler
                     for e in _STATE.bot_update_handlers):
+                types = getattr(handler, "bot_update_types", [])
                 _STATE.bot_update_handlers.append({
                     "handler": handler, "module": module_name,
                     "name": attr_name,
-                    "types": list(getattr(
-                        handler, "bot_update_types", []) or [])})
+                    "types": list(types) if isinstance(
+                        types, (list, tuple, set)) else []})
                 count += 1
         return count
 
@@ -14731,6 +14976,10 @@ _KERNEL = _Kernel()
 # security sudo/support lists, loader prefixes) - writes still deny.
 # --------------------------------------------------------------------------
 
+# "loader"/"_loader" are deliberately absent (MCUB testing
+# dbbab62 parity): _loader is still denied by the underscore rule
+# in the proxy, and there is no raw kernel.loader in the sidecar
+# to expose, so kernel.loader is a plain AttributeError.
 PROTECTED_KERNEL_NAMES = frozenset({
     "loaded_modules", "system_modules", "command_handlers",
     "bot_command_handlers", "command_owners", "bot_command_owners",
@@ -14740,7 +14989,7 @@ PROTECTED_KERNEL_NAMES = frozenset({
     "inline_handlers_owners", "callback_handlers",
     "callback_permissions", "inline_callback_map",
     "_inline_temp_map", "_inline_temp_uuids",
-    "_class_module_instances", "_loader", "loader",
+    "_class_module_instances",
     "load_module_from_file", "load_system_modules",
     "load_user_modules", "reload_module", "unload_module",
     "unregister_module_commands", "current_loading_module",
@@ -14783,6 +15032,42 @@ def _own_names(module_name, instance=None):
         names.add(str(getattr(instance, "_rcub_stem", "") or "").lower())
     names.discard("")
     return names
+
+
+def _wrap_foreign_module(target, owner_name, instance=None):
+    """MCUB kernel_proxy module-object wrapping for lookup paths.
+
+    Foreign instances go through the mcub compat's
+    _mcub_wrap_module_object (resolved from globals at call time,
+    since compats load lazily; raw fallback when mcub is not
+    loaded). Self-lookup stays identity, and libraries stay raw:
+    they are shared-by-design objects import_lib hands out, not
+    module instances. A plain module object (the hikka.loader
+    _ALLMODULES.lookup returns) wraps to None, as upstream
+    allmodules never exposes the loader. Internal
+    _ALLMODULES.lookup callers are untouched."""
+    if target is None or target is instance:
+        return target
+    if isinstance(target, Library):
+        return target
+    if instance is None:
+        # Caller known only by name (kernel proxy built without
+        # an instance): a name match is the self-lookup. With a
+        # real instance, identity above is the only exemption -
+        # name matching would also exempt a foreign instance of
+        # the same class/name.
+        own = _own_names(owner_name, None)
+        target_names = {
+            str(getattr(target, "name", "") or "").lower(),
+            type(target).__name__.lower(),
+            str(getattr(target, "_rcub_stem", "") or "").lower(),
+        }
+        if own & (target_names - {""}):
+            return target
+    wrap = globals().get("_mcub_wrap_module_object")
+    if not callable(wrap):
+        return target
+    return wrap(target, owner_name=owner_name)
 
 
 class _ConfigProxy:
@@ -15172,7 +15457,10 @@ class _ModuleAllModulesProxy:
 
     @property
     def modules(self):
-        return list(_STATE.instances)
+        owner = object.__getattribute__(self, "_module_name")
+        instance = object.__getattribute__(self, "_instance")
+        return [_wrap_foreign_module(item, owner, instance)
+                for item in list(_STATE.instances)]
 
     @property
     def commands(self):
@@ -15200,7 +15488,10 @@ class _ModuleAllModulesProxy:
         return SecurityChecker(self.client, self.db)
 
     def lookup(self, name):
-        return _ALLMODULES.lookup(name)
+        return _wrap_foreign_module(
+            _ALLMODULES.lookup(name),
+            object.__getattribute__(self, "_module_name"),
+            object.__getattribute__(self, "_instance"))
 
     def get_prefix(self):
         return _PREFIX
@@ -15365,7 +15656,9 @@ class _ModuleKernelProxy(_KernelType):
         return _KERNEL.store_module_config_schema(name, schema)
 
     def lookup_module(self, name, all_loaded=False):
-        return _ALLMODULES.lookup(name)
+        return _wrap_foreign_module(
+            _ALLMODULES.lookup(name), self.module_name,
+            object.__getattribute__(self, "_instance"))
 
     get_loaded_module = lookup_module
 
@@ -15380,8 +15673,11 @@ class _ModuleKernelProxy(_KernelType):
 
     @property
     def loaded_modules_view(self):
+        instance = object.__getattribute__(self, "_instance")
         return types.MappingProxyType(
-            {i.name: i for i in _STATE.instances})
+            {i.name: _wrap_foreign_module(
+                i, self.module_name, instance)
+             for i in _STATE.instances})
 
     @property
     def system_modules_view(self):
@@ -20522,7 +20818,7 @@ def _compat_fixups(shared):
                   "register_raw_handlers", "unregister_raw_handlers",
                   "register_bot_update_handlers",
                   "unregister_bot_update_handlers",
-                  "register_module", "unregister_module",
+                  "unregister_module",
                   "send_config_one", "send_config", "send_ready_one",
                   "send_ready", "check_security",
                   "reload_translations", "source_path",
@@ -20530,6 +20826,45 @@ def _compat_fixups(shared):
         if _name in _SHARED_ALLMODULES_METHODS:
             setattr(_AllModules, _name,
                     _SHARED_ALLMODULES_METHODS[_name])
+    # register_module is two APIs under one name: the shared
+    # instance form (sync, registers an already-built instance)
+    # and the hikka spec/source form (async, loads from a module
+    # spec, source string or path). Restoring the shared one
+    # clobbered the hikka form, so allmodules.register_module(
+    # source) registered nothing; dispatch on the argument type
+    # instead. The hikka loader resolves from globals at call
+    # time (compats load lazily); without it, source/spec forms
+    # return None and the instance form keeps working.
+    def _register_module_dispatch(self, instance=None, *args,
+                                  **kwargs):
+        if not isinstance(instance, _BaseModule) and (
+                instance is None
+                or isinstance(instance, (str, bytes, os.PathLike,
+                                         types.ModuleType))
+                or kwargs.get("source") is not None
+                or kwargs.get("origin") is not None
+                or (hasattr(instance, "loader")
+                    and hasattr(instance, "name")
+                    and (hasattr(instance, "origin")
+                         or hasattr(
+                             instance,
+                             "submodule_search_locations")))):
+            hh_register = globals().get("_hh_register_module")
+            if callable(hh_register):
+                return hh_register(instance, *args, **kwargs)
+            return None
+        shared_register = _SHARED_ALLMODULES_METHODS.get(
+            "register_module")
+        return shared_register(_ALLMODULES, instance,
+                               *args, **kwargs)
+
+    _AllModules.register_module = _register_module_dispatch
+    if callable(globals().get("_hh_register_module")):
+        # The per-module proxy got the hikka staticmethod form;
+        # give it the same dispatch so the instance form there
+        # does not fall into the spec loader either.
+        _ModuleAllModulesProxy.register_module = \
+            _register_module_dispatch
     # Same for utils: compat patches overwrite shared entries
     # with sync/weak variants (sync get_message_link/is_up_to_date,
     # wait_for_content_channel that never waits). Restore the
@@ -24306,6 +24641,16 @@ async def _handle_eval(req):
         "_": pipe_input,
         "_NO_RETURN": _EVAL_NO_RETURN,
     }
+    # MCUB evaluator persistent `function` store, provided by the
+    # mcub compat; resolved at call time with a raw fallback
+    # (no `function` local) when mcub is not loaded.
+    _eval_store = globals().get("_mcub_eval_function_store")
+    if callable(_eval_store):
+        try:
+            local_vars["function"] = await _eval_store(local_vars)
+        except Exception:
+            _log("eval function store failed:\n%s"
+                 % traceback.format_exc())
     output = io.StringIO()
     return_val = _EVAL_NO_RETURN
     traceback_text = None

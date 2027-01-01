@@ -16,12 +16,19 @@ def _heroku_find_failed_tag(m, func, *, mime_type, get_chat_id):
     checks = {
         "out": lambda: getattr(m, "out", True),
         "in": lambda: not getattr(m, "out", True),
-        "only_messages": lambda: bool(getattr(m, "message", True)),
+        "only_messages": lambda: getattr(m, "action", None)
+        is None,
         "editable": lambda: (
-            not getattr(m, "out", False)
+            bool(getattr(m, "out", False))
             and not getattr(m, "fwd_from", False)
             and not getattr(m, "sticker", False)
             and not getattr(m, "via_bot_id", False)),
+        "mention": lambda: bool(getattr(m, "mentioned", False)),
+        "no_mention": lambda: not getattr(m, "mentioned", False),
+        "only_bots": lambda: bool(getattr(
+            getattr(m, "sender", None), "bot", False)),
+        "no_bots": lambda: not getattr(
+            getattr(m, "sender", None), "bot", False),
         "no_media": lambda: not getattr(m, "media", False),
         "only_media": lambda: bool(getattr(m, "media", False)),
         "only_photos": lambda: _mime().startswith("image/"),

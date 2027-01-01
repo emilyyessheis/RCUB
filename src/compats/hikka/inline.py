@@ -453,6 +453,72 @@ def _hh_patch_inline_types():
     InlineQuery.e426 = _error(426, "Upgrade required")
     InlineQuery.e500 = _error(500, "Internal error")
 
+    async def rich_article(self, title, html=None, markdown=None,
+                           rich_message=None, description=None,
+                           buttons=None, **options):
+        """InlineQuery.rich_article: rich_message html/markdown
+        attrs are None-aware (an object carrying both attrs with
+        one None used to render the title), id= is preserved,
+        unknown options are a TypeError, and no content at all
+        is a ValueError instead of a title-only article."""
+        article_id = options.pop("id", None)
+        if options:
+            raise TypeError(
+                "Unexpected article option: %s"
+                % next(iter(options)))
+        if rich_message is not None:
+            rich_html = getattr(rich_message, "html", None)
+            rich_markdown = getattr(rich_message, "markdown",
+                                    None)
+            if rich_html is None and rich_markdown is None \
+                    and isinstance(rich_message, str):
+                rich_html = rich_message
+            if html is None:
+                html = rich_html
+            if markdown is None:
+                markdown = rich_markdown
+        if html is None and markdown is None:
+            raise ValueError(
+                "One of html, markdown or rich_message is "
+                "required")
+        article = self.builder.rich_article(
+            title, html=html, text=markdown,
+            description=description,
+            buttons=_hh_prepare_buttons(buttons)
+            if buttons is not None else None,
+            rich_markdown=markdown)
+        article["message"] = str(
+            html if html is not None else markdown)
+        article["parse_mode"] = "html" if html is not None \
+            else "markdown"
+        if article_id is not None:
+            article["id"] = article_id
+        return await self.answer([article])
+
+    InlineQuery.rich_article = rich_article
+
+    async def bot_answer(self, text, **kwargs):
+        bot = getattr(self, "inline_manager", None)
+        bot = getattr(bot, "bot", None) if bot is not None \
+            else None
+        if bot is not None and hasattr(bot, "send_message"):
+            return await bot.send_message(
+                self.chat_id, text, **kwargs)
+        return await _CLIENT.send_message(
+            self.chat_id, text, **kwargs)
+
+    async def bot_answer_photo(self, photo, caption=None,
+                               reply_markup=None, **kwargs):
+        if reply_markup is not None:
+            kwargs.setdefault(
+                "buttons", _hh_prepare_buttons(reply_markup))
+        return await _CLIENT.send_file(
+            self.chat_id, photo, caption=caption, **kwargs)
+
+    BotMessage.answer = bot_answer
+    BotMessage.answer_photo = bot_answer_photo
+    BotInlineMessage.answer_photo = bot_answer_photo
+
     def add_article(self, title="", text=None, description="",
                     thumb=None, reply_markup=None, **kwargs):
         article = {

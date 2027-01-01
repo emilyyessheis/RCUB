@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.38";
+const VERSION: &str = "2.4.39";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -13878,6 +13878,123 @@ fn allow_from_form(form: &Json, owner_id: i64) -> inline::AllowUser {
     }
 }
 
+/// Explicit security/TTL override carried by an edit output, if
+/// any: `form: {allow_user, ttl}` (resolved values, same shape
+/// `inline.form` emits) or the same keys at the output top level.
+/// Absent keys mean "inherit the unit settings" (PR#68) — the
+/// Python side only emits them when the edit itself named
+/// force_me/always_allow/disable_security/ttl.
+fn form_edit_overrides(
+    output: &pymodules::PyOutput,
+    owner_id: i64,
+) -> (Option<inline::AllowUser>, Option<u64>) {
+    let mut allow = None;
+    let mut ttl = None;
+    for source in [&output.form, &output.extra] {
+        if allow.is_none() && source.get("allow_user").is_some() {
+            allow = Some(allow_from_form(source, owner_id));
+        }
+        if ttl.is_none() {
+            ttl = source.get("ttl").and_then(Json::as_u64);
+        }
+    }
+    (allow, ttl)
+}
+
+/// Whether the module passed buttons/reply_markup on this edit
+/// output. `buttons_set=false` means "keep the current keyboard":
+/// the collector still emits an empty button list, and rendering
+/// that as an explicit empty markup used to strip the form's
+/// buttons on a text-only edit.
+fn output_buttons_set(output: &pymodules::PyOutput) -> bool {
+    output
+        .extra
+        .get("buttons_set")
+        .and_then(Json::as_bool)
+        .unwrap_or(true)
+}
+
+/// The keyboard an edit should render: the new one when buttons
+/// were passed, otherwise the form session's current keyboard
+/// (None = omit reply_markup entirely when no session is known).
+fn form_edit_keyboard(
+    st: &State,
+    form_id: Option<&str>,
+    inline_message_id: Option<&str>,
+    output: &pymodules::PyOutput,
+) -> Option<inline::InlineKeyboard> {
+    if output_buttons_set(output) {
+        return Some(py_keyboard(&output.buttons));
+    }
+    let session = form_id
+        .and_then(|id| st.inline_shared.forms.get(id))
+        .or_else(|| {
+            inline_message_id.and_then(|id| {
+                st.inline_shared.forms.find_by_inline_message_id(id)
+            })
+        });
+    session.and_then(|s| s.fallback_keyboard())
+}
+
+/// Record a rendered form edit on the stored session (PR#68):
+/// new text/keyboard/rich source, allow-list and TTL inherited
+/// from the unit unless the edit output carries explicit
+/// overrides. Before this, edit outputs only changed the Telegram
+/// message; the session kept the pre-edit keyboard, so edited
+/// buttons were unknown to callback_access/find_by_callback and
+/// the kernel gate denied allow-listed non-privileged pressers
+/// (second player / always_allow friend), and the session still
+/// expired on the original form deadline. `keyboard: None` keeps
+/// the buttons; `rich_text` follows FormSession::apply_edit.
+#[allow(clippy::too_many_arguments)]
+fn sync_form_session_after_edit(
+    st: &State,
+    form_id: Option<&str>,
+    inline_message_id: Option<&str>,
+    output: &pymodules::PyOutput,
+    text: Option<String>,
+    keyboard: Option<inline::InlineKeyboard>,
+    rich_text: Option<Option<String>>,
+) {
+    let (allow, ttl) = form_edit_overrides(output, st.ctx.owner_id());
+    if let Some(form_id) = form_id {
+        if st.inline_shared.forms.apply_edit(
+            form_id, text.clone(), keyboard.clone(), rich_text.clone(),
+            allow.clone(), ttl,
+        ) {
+            return;
+        }
+    }
+    if let Some(inline_id) = inline_message_id {
+        st.inline_shared.forms.apply_edit_by_inline_message_id(
+            inline_id, text, keyboard, rich_text, allow, ttl,
+        );
+    }
+}
+
+/// `sync_form_session_after_edit` for command/detached edit
+/// outputs, which identify the form only by the
+/// `inline_message_id` the Python InlineMessage carried. Outputs
+/// without one are plain message edits, not form edits.
+fn sync_form_session_from_output(
+    st: &State,
+    output: &pymodules::PyOutput,
+    rich_text: Option<Option<String>>,
+) {
+    let Some(inline_id) = output
+        .extra
+        .get("inline_message_id")
+        .and_then(Json::as_str)
+        .filter(|s| !s.is_empty())
+    else { return };
+    sync_form_session_after_edit(
+        st, None, Some(inline_id), output,
+        Some(output.html.clone()),
+        output_buttons_set(output).then(|| py_keyboard(&output.buttons)),
+        rich_text,
+    );
+}
+
 fn system_buttons(rows: Vec<Vec<(String, String, String)>>) -> Vec<Vec<pymodules::PyButton>> {
     rows.into_iter().map(|row| {
         row.into_iter().map(|(text, data, style)| pymodules::PyButton {
@@ -14483,6 +14600,9 @@ async fn render_py_outputs(
                 {
                     let _ = raw_edit(client, peer_ref, target_id, &spec, media, None, false).await;
                 }
+                // InlineMessage.edit from a command handler: the
+                // session follows with allow/TTL inherited (PR#68).
+                sync_form_session_from_output(st, &o, Some(None));
             }
             "edit_rich" => {
                 let action = o.extra.clone();
@@ -14505,6 +14625,15 @@ async fn render_py_outputs(
                             let html = py_html_with_buttons(&o.html, &o.buttons);
                             edit(msg, &html).await;
                         }
+                        let rich_text = if done {
+                            o.rich
+                                .get("rich_html")
+                                .and_then(Json::as_str)
+                                .map(|html| Some(html.to_string()))
+                        } else {
+                            Some(None)
+                        };
+                        sync_form_session_from_output(st, &o, rich_text);
                     }
                     Err(e) => term_warn(&format!("py: edit_rich: {e}")),
                 }
@@ -14603,6 +14732,7 @@ async fn render_py_outputs_detached(
                                      o.message_id.unwrap_or(0) as i32,
                                      &spec, media, None, false).await;
                 }
+                sync_form_session_from_output(st, &o, Some(None));
             }
             "inline_form" | "rich_form" if chat_id != 0 => {
                 let rich = o.kind == "rich_form";
@@ -14648,14 +14778,17 @@ async fn render_chosen_outputs(
             "edit" | "edit_rich" => {
                 if let (Some(token), Some(inline_id)) = (&token, inline_message_id) {
                     let mut done = false;
+                    let mut rich_done = false;
                     if o.kind == "edit_rich" {
                         match build_rich(&st.client, &st.ctx, &o.extra, &[]).await {
                             Ok((rich, fallback)) => {
-                                let markup = py_keyboard(&o.buttons).to_reply_markup();
+                                let markup = form_edit_keyboard(
+                                    st, None, Some(inline_id), &o)
+                                    .and_then(|kb| kb.to_reply_markup());
                                 match edit_inline_rich(
                                     &st.client, inline_id, rich, &fallback, markup,
                                 ).await {
-                                    Ok(()) => done = true,
+                                    Ok(()) => { done = true; rich_done = true; }
                                     Err(e) => term_warn(&format!("inline: chosen edit_rich failed ({e}); plain edit fallback")),
                                 }
                             }
@@ -14664,13 +14797,33 @@ async fn render_chosen_outputs(
                     }
                     if !done {
                         let bot = inline::BotApiClient::new(token.clone());
-                        let kb = py_keyboard(&o.buttons);
-                        let _ = bot.edit_message_text(
+                        let kb = form_edit_keyboard(
+                            st, None, Some(inline_id), &o);
+                        done = bot.edit_message_text(
                             &inline::EditTarget::InlineMessage(inline_id.to_string()),
                             &o.html,
                             Some("HTML"),
-                            Some(&kb),
-                        ).await;
+                            kb.as_ref(),
+                        ).await.is_ok();
+                    }
+                    if done {
+                        // Session follows the edit with allow/TTL
+                        // inherited from the unit (PR#68).
+                        let rich_text = if rich_done {
+                            o.rich
+                                .get("rich_html")
+                                .and_then(Json::as_str)
+                                .map(|html| Some(html.to_string()))
+                        } else {
+                            Some(None)
+                        };
+                        sync_form_session_after_edit(
+                            st, None, Some(inline_id), &o,
+                            Some(o.html.clone()),
+                            output_buttons_set(&o)
+                                .then(|| py_keyboard(&o.buttons)),
+                            rich_text,
+                        );
                     }
                 }
             }
@@ -22984,30 +23137,51 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                         answered = true;
                     }
                     "edit" => {
-                        if let Some(target) = &target {
-                            let kb = py_keyboard(&output.buttons);
-                            // Some(empty) removes the old keyboard.
-                            let _ = bot
+                        // buttons_set=false keeps the session
+                        // keyboard; Some(empty) removes it.
+                        let kb = form_edit_keyboard(
+                            st, cb.form_id.as_deref(),
+                            cb.inline_message_id.as_deref(), &output);
+                        let rendered = match &target {
+                            Some(target) => bot
                                 .edit_message_text(
                                     target,
                                     &output.html,
                                     Some("HTML"),
-                                    Some(&kb),
+                                    kb.as_ref(),
                                 )
-                                .await;
+                                .await
+                                .is_ok(),
+                            None => true,
+                        };
+                        if rendered {
+                            // Session follows the edit: new
+                            // buttons, inherited allow/TTL (PR#68).
+                            sync_form_session_after_edit(
+                                st, cb.form_id.as_deref(),
+                                cb.inline_message_id.as_deref(), &output,
+                                Some(output.html.clone()),
+                                output_buttons_set(&output)
+                                    .then(|| py_keyboard(&output.buttons)),
+                                Some(None),
+                            );
                         }
                     }
                     "edit_rich" => {
                         let mut done = false;
+                        let mut rich_done = false;
                         if let Some(inline_id) = &cb.inline_message_id {
                             match build_rich(&st.client, &st.ctx, &output.extra, &[]).await {
                                 Ok((rich, fallback)) => {
-                                    let markup = py_keyboard(&output.buttons)
-                                        .to_reply_markup();
+                                    let markup = form_edit_keyboard(
+                                        st, cb.form_id.as_deref(),
+                                        cb.inline_message_id.as_deref(),
+                                        &output)
+                                        .and_then(|kb| kb.to_reply_markup());
                                     match edit_inline_rich(
                                         &st.client, inline_id, rich, &fallback, markup,
                                     ).await {
-                                        Ok(()) => done = true,
+                                        Ok(()) => { done = true; rich_done = true; }
                                         Err(e) => term_warn(&format!("inline: callback edit_rich failed ({e}); plain edit fallback")),
                                     }
                                 }
@@ -23016,11 +23190,34 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                         }
                         if !done {
                             if let Some(target) = &target {
-                                let kb = py_keyboard(&output.buttons);
-                                let _ = bot.edit_message_text(
-                                    target, &output.html, Some("HTML"), Some(&kb),
-                                ).await;
+                                let kb = form_edit_keyboard(
+                                    st, cb.form_id.as_deref(),
+                                    cb.inline_message_id.as_deref(), &output);
+                                done = bot.edit_message_text(
+                                    target, &output.html, Some("HTML"),
+                                    kb.as_ref(),
+                                ).await.is_ok();
                             }
+                        }
+                        if done {
+                            // Plain fallback rendered: the session
+                            // is a plain form now, rich source goes.
+                            let rich_text = if rich_done {
+                                output.rich
+                                    .get("rich_html")
+                                    .and_then(Json::as_str)
+                                    .map(|html| Some(html.to_string()))
+                            } else {
+                                Some(None)
+                            };
+                            sync_form_session_after_edit(
+                                st, cb.form_id.as_deref(),
+                                cb.inline_message_id.as_deref(), &output,
+                                Some(output.html.clone()),
+                                output_buttons_set(&output)
+                                    .then(|| py_keyboard(&output.buttons)),
+                                rich_text,
+                            );
                         }
                     }
                     "inline_form" | "rich_form" => {
@@ -23043,13 +23240,31 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                                 let _ = send_spec(&st.client, &st.ctx, peer_ref, &spec, None, None).await;
                             }
                         } else if let Some(target) = &target {
-                            let kb = py_keyboard(&output.buttons);
-                            let _ = bot.edit_message_text(
-                                target, &output.html, Some("HTML"), Some(&kb),
-                            ).await;
+                            let kb = form_edit_keyboard(
+                                st, cb.form_id.as_deref(),
+                                cb.inline_message_id.as_deref(), &output);
+                            if bot.edit_message_text(
+                                target, &output.html, Some("HTML"),
+                                kb.as_ref(),
+                            ).await.is_ok() {
+                                sync_form_session_after_edit(
+                                    st, cb.form_id.as_deref(),
+                                    cb.inline_message_id.as_deref(),
+                                    &output,
+                                    Some(output.html.clone()),
+                                    output_buttons_set(&output)
+                                        .then(|| py_keyboard(&output.buttons)),
+                                    Some(None),
+                                );
+                            }
                         }
                     }
                     "delete_form" => {
+                        // The unit is gone: its buttons must stop
+                        // being known/allowed form callbacks.
+                        if let Some(form_id) = &cb.form_id {
+                            st.inline_shared.forms.remove(form_id);
+                        }
                         if let (Some(chat_id), Some(message_id)) = (cb.chat_id, cb.message_id) {
                             let _ = bot.delete_message(chat_id, message_id).await;
                         } else if let Some(target) = &target {
@@ -24244,6 +24459,39 @@ mod integrator_tests {
         assert!(!allow_from_form(&serde_json::json!({"allow_user": [5]}), 1).allows(6));
         assert!(allow_from_form(&serde_json::json!({}), 1).allows(1));
         assert!(!allow_from_form(&serde_json::json!({}), 1).allows(2));
+    }
+
+    #[test]
+    fn form_edit_overrides_inherit_unless_explicit() {
+        // Plain edit output (no security keys): inherit the unit
+        // allow-list and TTL (PR#68), buttons_set=false keeps the
+        // current keyboard.
+        let mut output = pymodules::PyOutput {
+            kind: "edit".into(),
+            extra: serde_json::json!({"buttons_set": false}),
+            ..Default::default()
+        };
+        let (allow, ttl) = form_edit_overrides(&output, 1);
+        assert!(allow.is_none() && ttl.is_none());
+        assert!(!output_buttons_set(&output));
+
+        // Explicit override resolved by the Python side
+        // (disable_security=False on an open form): owner-only
+        // allow and the named TTL replace the inherited ones.
+        output.form = serde_json::json!({"allow_user": null, "ttl": 120});
+        output.extra = serde_json::json!({"buttons_set": true});
+        let (allow, ttl) = form_edit_overrides(&output, 1);
+        let allow = allow.expect("explicit allow override");
+        assert!(allow.allows(1) && !allow.allows(2));
+        assert_eq!(ttl, Some(120));
+        assert!(output_buttons_set(&output));
+
+        // Opening override: allow_user="all" without a ttl keeps
+        // the inherited TTL duration.
+        output.form = serde_json::json!({"allow_user": "all"});
+        let (allow, ttl) = form_edit_overrides(&output, 1);
+        assert!(allow.expect("explicit allow override").allows(999));
+        assert!(ttl.is_none());
     }
 
     #[test]

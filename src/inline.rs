@@ -2299,6 +2299,60 @@ impl FormSession {
         self.created_at = unix_now();
         self.ttl_secs = ttl_secs;
     }
+
+    /// Apply an in-place edit of the form message (MCUB-fork PR#68):
+    /// the new text/keyboard replace the old ones, but the unit's
+    /// security settings and TTL are inherited, not reset to
+    /// defaults. `allow: None` keeps the existing allow-list
+    /// (disable_security/always_allow/force_me as resolved when the
+    /// form was created); `ttl_secs: None` keeps the existing TTL
+    /// duration and restarts it from the edit, exactly like the
+    /// edited buttons' callback entries upstream
+    /// (`expires_at = now + unit.ttl`). Explicit `allow`/`ttl_secs`
+    /// are the edit-level overrides (`call.edit(disable_security=
+    /// False)` etc. resolved by the Python side). Owner, media and
+    /// message binding always survive an edit.
+    ///
+    /// `text: None` keeps the text, `keyboard: None` keeps the
+    /// buttons (`buttons=` not passed), `Some(empty)` removes them.
+    /// `rich_text: None` leaves the rich source alone,
+    /// `Some(None)` clears it (plain edit of a rich form),
+    /// `Some(Some(html))` replaces it (rich edit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit(
+        &mut self,
+        text: Option<String>,
+        keyboard: Option<InlineKeyboard>,
+        rich_text: Option<Option<String>>,
+        allow: Option<AllowUser>,
+        ttl_secs: Option<u64>,
+    ) {
+        if let Some(text) = text {
+            self.text = text;
+        }
+        if let Some(kb) = keyboard {
+            self.keyboard = if kb.is_empty() { None } else { Some(kb) };
+        }
+        match rich_text {
+            Some(Some(html)) => {
+                self.rich_text = Some(html);
+                self.rich_markdown = None;
+            }
+            // Plain edit: no longer a rich form in either dialect.
+            Some(None) => {
+                self.rich_text = None;
+                self.rich_markdown = None;
+            }
+            None => {}
+        }
+        if let Some(allow) = allow {
+            self.allow = allow;
+        }
+        // Inherited TTL duration, restarted at the edit; an
+        // explicit TTL replaces the duration. ttl 0 = never
+        // expires, before and after the edit.
+        self.touch(ttl_secs.unwrap_or(self.ttl_secs));
+    }
     /// Owner always may press; everyone else needs the allow list.
     pub fn allows(&self, user_id: i64) -> bool {
         self.owner_id == Some(user_id) || self.allow.allows(user_id)
@@ -2519,6 +2573,77 @@ impl FormStore {
             .values()
             .find(|s| !s.is_expired(now) && s.has_callback(data))
             .cloned()
+    }
+
+    /// The live form bound to this Bot API inline_message_id, if any
+    /// (edit outputs from chosen/callback handlers identify the
+    /// form by its inline message, not by form id).
+    pub fn find_by_inline_message_id(
+        &self,
+        inline_message_id: &str,
+    ) -> Option<FormSession> {
+        let now = unix_now();
+        let forms = self.forms.lock().ok()?;
+        forms
+            .values()
+            .find(|s| {
+                !s.is_expired(now)
+                    && s.inline_message_id.as_deref() == Some(inline_message_id)
+            })
+            .cloned()
+    }
+
+    /// Record an in-place edit on the stored session (PR#68):
+    /// new text/keyboard, inherited allow-list and TTL duration
+    /// (see `FormSession::apply_edit`). Without this the session
+    /// kept the pre-edit keyboard, so edited buttons were unknown
+    /// to `callback_access`/`find_by_callback` and non-privileged
+    /// users on the form's allow-list (second player, always_allow
+    /// friend) were denied by the kernel gate. An expired form is
+    /// not resurrected by an edit. Returns false when no live
+    /// session carries this id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit(
+        &self,
+        form_id: &str,
+        text: Option<String>,
+        keyboard: Option<InlineKeyboard>,
+        rich_text: Option<Option<String>>,
+        allow: Option<AllowUser>,
+        ttl_secs: Option<u64>,
+    ) -> bool {
+        let done = if let Ok(mut forms) = self.forms.lock() {
+            match forms.get_mut(form_id) {
+                Some(session) if !session.is_expired(unix_now()) => {
+                    session.apply_edit(text, keyboard, rich_text, allow, ttl_secs);
+                    true
+                }
+                Some(_) => {
+                    forms.remove(form_id);
+                    false
+                }
+                None => false,
+            }
+        } else { false };
+        if done { self.persist(); }
+        done
+    }
+
+    /// `apply_edit` addressed by inline_message_id instead of
+    /// form id; false when no live session is bound to it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_by_inline_message_id(
+        &self,
+        inline_message_id: &str,
+        text: Option<String>,
+        keyboard: Option<InlineKeyboard>,
+        rich_text: Option<Option<String>>,
+        allow: Option<AllowUser>,
+        ttl_secs: Option<u64>,
+    ) -> bool {
+        let Some(session) = self.find_by_inline_message_id(inline_message_id)
+        else { return false };
+        self.apply_edit(&session.id, text, keyboard, rich_text, allow, ttl_secs)
     }
 
     /// Any live form with this callback data allows the user.
@@ -4223,14 +4348,17 @@ impl InlineBot {
                 keyboard.as_ref().or(session.keyboard.as_ref()),
             )
             .await?;
-        let new_text = text.to_string();
-        store.update(form_id, |s| {
-            s.text = new_text;
-            if let Some(kb) = keyboard {
-                // An explicitly empty keyboard removes the buttons.
-                s.keyboard = if kb.is_empty() { None } else { Some(kb) };
-            }
-        });
+        // Session follows the edit with allow/TTL inherited
+        // (PR#68); keyboard None keeps the buttons, Some(empty)
+        // removes them.
+        store.apply_edit(
+            form_id,
+            Some(text.to_string()),
+            keyboard,
+            None,
+            None,
+            None,
+        );
         Ok(result)
     }
 
@@ -9074,6 +9202,179 @@ mod tests {
         assert!(!shared.strict_callbacks());
         shared.set_strict_callbacks(true);
         assert!(shared.strict_callbacks());
+    }
+
+    #[test]
+    fn edited_form_inherits_security_and_ttl() {
+        // PR#68 (TicTacToe): form created disable_security=True
+        // (allow All) with ttl 900; player 2 presses Play, the
+        // handler edits the board in place. The edited buttons
+        // must keep allow All and the unit TTL, not reset to
+        // owner-only / the default callback TTL.
+        let shared = InlineShared::with_owner(10);
+        let kb = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("Play", "start_btn")]);
+        let form_id = shared.create_text_form(
+            "Waiting for player 2",
+            Some(kb),
+            Some(10),
+            AllowUser::all(),
+            900,
+        );
+        shared.forms.set_inline_message_id(&form_id, "1:2:3");
+        // Age the session: without TTL inheritance/restart the
+        // edited board would die 100 s after the edit.
+        shared.forms.update(&form_id, |s| s.created_at = unix_now() - 800);
+
+        let board = InlineKeyboard::new()
+            .row(vec![InlineButton::callback(" ", "cell_0_0")]);
+        assert!(shared.forms.apply_edit(
+            &form_id,
+            Some("Your turn".into()),
+            Some(board),
+            Some(None),
+            None,
+            None,
+        ));
+        let session = shared.forms.get(&form_id).unwrap();
+        assert_eq!(session.text, "Your turn");
+        assert_eq!(session.allow, AllowUser::all());
+        assert_eq!(session.owner_id, Some(10));
+        assert_eq!(session.ttl_secs, 900);
+        assert!(session.expires_at() > unix_now() + 800);
+        assert_eq!(session.inline_message_id.as_deref(), Some("1:2:3"));
+        // Player 2 may press the edited board; the replaced Play
+        // button is no longer a known form callback.
+        assert_eq!(
+            shared.callback_access("cell_0_0", 20),
+            CallbackAccess::Allowed
+        );
+        assert_eq!(
+            shared.forms.find_by_callback("cell_0_0").unwrap().id,
+            form_id
+        );
+        assert!(shared.forms.find_by_callback("start_btn").is_none());
+
+        // Second edit (next move) inherits again, addressed by
+        // inline_message_id like chosen/callback edit outputs.
+        let next = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("X", "cell_1_1")]);
+        assert!(shared.forms.apply_edit_by_inline_message_id(
+            "1:2:3",
+            Some("Moved".into()),
+            Some(next),
+            Some(None),
+            None,
+            None,
+        ));
+        assert_eq!(
+            shared.callback_access("cell_1_1", 20),
+            CallbackAccess::Allowed
+        );
+        assert_eq!(shared.forms.get(&form_id).unwrap().ttl_secs, 900);
+    }
+
+    #[test]
+    fn edited_form_always_allow_and_explicit_overrides() {
+        // always_allow=[friend] resolved into the form allow-list;
+        // edited buttons keep the friend, strangers stay denied.
+        let shared = InlineShared::with_owner(10);
+        let kb = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("Go", "step1")]);
+        let form_id = shared.create_text_form(
+            "Step 1",
+            Some(kb),
+            Some(10),
+            AllowUser::list(vec![10, 20]),
+            600,
+        );
+        let next = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("Next", "step2")]);
+        assert!(shared.forms.apply_edit(
+            &form_id,
+            Some("Step 2".into()),
+            Some(next),
+            Some(None),
+            None,
+            None,
+        ));
+        assert_eq!(
+            shared.callback_access("step2", 20),
+            CallbackAccess::Allowed
+        );
+        assert_eq!(
+            shared.callback_access("step2", 99),
+            CallbackAccess::Denied
+        );
+
+        // Text-only edit (buttons not passed) keeps the keyboard
+        // and the allow-list; TTL duration is inherited.
+        assert!(shared.forms.apply_edit(
+            &form_id,
+            Some("Step 2 (renamed)".into()),
+            None,
+            Some(None),
+            None,
+            None,
+        ));
+        assert_eq!(
+            shared.callback_access("step2", 20),
+            CallbackAccess::Allowed
+        );
+        assert_eq!(shared.forms.get(&form_id).unwrap().ttl_secs, 600);
+
+        // Explicit edit override (disable_security=False resolved
+        // to owner-only, new ttl) replaces the inherited values.
+        let closed = InlineKeyboard::new()
+            .row(vec![InlineButton::callback("Closed", "step3")]);
+        assert!(shared.forms.apply_edit(
+            &form_id,
+            Some("Closed".into()),
+            Some(closed),
+            Some(None),
+            Some(AllowUser::only(10)),
+            Some(120),
+        ));
+        assert_eq!(
+            shared.callback_access("step3", 20),
+            CallbackAccess::Denied
+        );
+        assert_eq!(
+            shared.callback_access("step3", 10),
+            CallbackAccess::Allowed
+        );
+        let session = shared.forms.get(&form_id).unwrap();
+        assert_eq!(session.ttl_secs, 120);
+        assert!(session.expires_at() <= unix_now() + 120);
+
+        // Explicit empty keyboard removes the buttons.
+        assert!(shared.forms.apply_edit(
+            &form_id,
+            Some("Done".into()),
+            Some(InlineKeyboard::new()),
+            Some(None),
+            None,
+            None,
+        ));
+        assert!(shared.forms.get(&form_id).unwrap().keyboard.is_none());
+        assert!(shared.forms.find_by_callback("step3").is_none());
+
+        // An expired form is not resurrected by an edit.
+        let mut old = FormSession::new("old")
+            .with_owner(10)
+            .with_allow(AllowUser::all())
+            .with_ttl(60);
+        old.created_at = unix_now() - 120;
+        let old_id = shared.forms.create(old);
+        assert!(!shared.forms.apply_edit(
+            &old_id,
+            Some("zombie".into()),
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(shared.forms.get(&old_id).is_none());
     }
 
     #[test]

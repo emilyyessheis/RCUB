@@ -10,7 +10,7 @@ _HH_KNOWN_SUBMODULES = frozenset(
     "compat.geek compat.dragon compat.pyroproxy "
     "translations strings main version libraries log _internal "
     "_local_storage tl_cache web web.core web.debugger client "
-    "database pointers".split())
+    "database pointers dispatcher".split())
 
 
 def _hh_patch_stub_finder():
@@ -41,6 +41,112 @@ def _hh_patch_stub_finder():
     finder_cls._ELYS_KNOWN = known | _HH_KNOWN_SUBMODULES
 
 
+def _hh_patch_lifecycle():
+    """Hikka lifecycle over the shim loader:
+
+    * client_ready raising (incl. LoadError) rolls the module
+      back: unloaded, commands gone, load reported failed -
+      the shim logged and kept a half-initialized module live.
+    * inline_ready() fires once after a successful lifecycle
+      when the inline bot is already up.
+    * unload cancels Module.create_task tasks and unregisters
+      utils.atexit handlers owned by the instance before
+      on_unload runs.
+    * watcher tags only_messages/only_bots/no_bots, editable
+      (fwd/sticker/via-bot excluded) and only_out/no_out/in_
+      aliases are honored by dispatch."""
+    if globals().get("_hh_lifecycle_patched"):
+        return
+    globals()["_hh_lifecycle_patched"] = True
+    original_lifecycle = globals().get("_run_lifecycle")
+    original_unload = globals().get("_unload_instance")
+    original_watcher = globals().get("_watcher_passes")
+
+    if original_unload is not None:
+        async def unload_instance(instance, suspend=False):
+            if instance is not None and not getattr(
+                    instance, "_rcub_unloading", False):
+                instance._unloading = True
+                tasks = getattr(instance, "_managed_tasks",
+                                None)
+                if isinstance(tasks, set) and tasks:
+                    current = asyncio.current_task()
+                    pending = [t for t in list(tasks)
+                               if t is not current
+                               and not t.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.wait(pending, timeout=5.0)
+                    tasks.clear()
+                _hh_unregister_atexit(instance)
+            return await original_unload(
+                instance, suspend=suspend)
+
+        globals()["_unload_instance"] = unload_instance
+
+    if original_lifecycle is not None:
+        async def run_lifecycle(instance, stem, errors=None):
+            own_errors = []
+            result = await original_lifecycle(
+                instance, stem, own_errors)
+            if errors is not None:
+                errors.extend(own_errors)
+            client_ready_failed = any(
+                ": client_ready: " in entry
+                for entry in own_errors)
+            if client_ready_failed and result \
+                    and isinstance(instance, HikkaModule):
+                await globals()["_unload_instance"](instance)
+                return False
+            if result and not getattr(
+                    instance, "_inline_ready_called", False):
+                inline_ready = _subclass_method(
+                    instance, "inline_ready")
+                inline = getattr(instance, "inline", None)
+                if inline_ready is not None and (
+                        getattr(inline, "init_complete", False)
+                        or getattr(_INLINE, "bot_username", None)
+                        or getattr(_INLINE, "bot_id", None)):
+                    instance._inline_ready_called = True
+                    try:
+                        await _maybe_await(inline_ready())
+                    except Exception:
+                        _log("[%s] inline_ready failed:\n%s" % (
+                            getattr(instance, "name", stem),
+                            traceback.format_exc()))
+            return result
+
+        globals()["_run_lifecycle"] = run_lifecycle
+
+    if original_watcher is not None:
+        def watcher_passes(event, tags):
+            tags = dict(tags or {})
+            if tags.pop("only_out", None):
+                tags["out"] = True
+            if tags.pop("no_out", None):
+                tags["incoming"] = True
+            if tags.pop("in_", None):
+                tags["incoming"] = True
+            if tags.get("only_messages") and getattr(
+                    event, "action", None) is not None:
+                return False
+            sender = getattr(event, "sender", None)
+            sender_is_bot = bool(getattr(sender, "bot", False))
+            if tags.get("only_bots") and not sender_is_bot:
+                return False
+            if tags.get("no_bots") and sender_is_bot:
+                return False
+            if tags.get("editable") and (
+                    getattr(event, "fwd_from", None)
+                    or getattr(event, "sticker", None)
+                    or getattr(event, "via_bot_id", None)):
+                return False
+            return original_watcher(event, tags)
+
+        globals()["_watcher_passes"] = watcher_passes
+
+
 def _hh_patch_shared(shared):
     if shared.get("_hh_patched"):
         return
@@ -50,6 +156,9 @@ def _hh_patch_shared(shared):
     _hh_patch_exceptions()
     _hh_patch_infinite_loop()
     _hh_patch_database()
+    _hh_patch_security()
+    _hh_patch_client_proxy()
+    _hh_patch_lifecycle()
     _hh_patch_inline_types()
     _hh_patch_inline_proxy()
     _hh_patch_main_translations()
@@ -133,12 +242,20 @@ def _hh_patch_shared(shared):
     validators.MultiChoice = _HikkaMultiChoice
     validators.Hidden = _HikkaHidden
     validators.TelegramID = _HikkaTelegramID
+    validators.Integer = _HikkaInteger
+    validators.Float = _HikkaFloat
+    validators.Choice = _HikkaChoice
+    validators.Emoji = _HikkaEmoji
     globals()["EntityLike"] = _HikkaEntityLike
     globals()["Boolean"] = _HikkaBoolean
     globals()["String"] = _HikkaString
     globals()["MultiChoice"] = _HikkaMultiChoice
     globals()["Hidden"] = _HikkaHidden
     globals()["TelegramID"] = _HikkaTelegramID
+    globals()["Integer"] = _HikkaInteger
+    globals()["Float"] = _HikkaFloat
+    globals()["Choice"] = _HikkaChoice
+    globals()["Emoji"] = _HikkaEmoji
     # _register_top_package hardcodes the global RegExp into
     # every <top>.validators module; point it at the facade so
     # hikka/heroku/rcub_modules all get the Hikka signature.
@@ -244,6 +361,8 @@ def _hh_patch_shared(shared):
         "HikkaReplyMarkup": HerokuReplyMarkup,
         "DragonModule": DragonModule,
         "InlineDownError": InlineDownError,
+        "NestedPointerList": _NestedPointerList,
+        "NestedPointerDict": _NestedPointerDict,
         "logger": _HikkaLogger("types"),
     })
     # validators surface additions (heroku/hikka validators.py).
@@ -338,6 +457,10 @@ def _hh_register_extra_submodules(top, shared):
             NestedPointerDict=_NestedPointerDict,
             NestedPointerList=_NestedPointerList,
             logger=_HikkaLogger("database"))
+        _make_module(
+            prefix + ".dispatcher",
+            SecurityManager=SecurityChecker,
+            SecurityChecker=SecurityChecker)
         _make_module(
             prefix + ".pointers",
             PointerList=PointerList, PointerDict=PointerDict,

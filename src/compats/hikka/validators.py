@@ -27,6 +27,94 @@ class _HikkaRegExp(RegExp):
                 else {"en": str(description)}
 
 
+class _HikkaInteger(Integer):
+    """Hikka Integer(minimum, maximum): positional args are the
+    bounds, not (default, min). The MCUB 3-arg form
+    Integer(default, min, max) and minimum=/maximum= kwargs keep
+    working."""
+
+    def __init__(self, *args, **kwargs):
+        if len(args) == 2 and "default" not in kwargs:
+            minimum, maximum = args
+            args = (kwargs.pop("default", None), minimum, maximum)
+        elif len(args) == 1 and any(
+                k in kwargs for k in ("minimum", "maximum", "min",
+                                      "max")):
+            args = (kwargs.pop("default", None), args[0])
+        super().__init__(*args, **kwargs)
+
+
+class _HikkaFloat(Float):
+    """Hikka Float(minimum, maximum) positional bounds (the shim
+    read them as default/min, so Float(0, 10).validate(5) died),
+    and comma decimals ("1,5") parse like upstream."""
+
+    def __init__(self, *args, **kwargs):
+        if len(args) == 2 and "default" not in kwargs:
+            minimum, maximum = args
+            args = (kwargs.pop("default", None), minimum, maximum)
+        elif len(args) == 1 and any(
+                k in kwargs for k in ("minimum", "maximum", "min",
+                                      "max")):
+            args = (kwargs.pop("default", None), args[0])
+        super().__init__(*args, **kwargs)
+
+    def validate(self, value):
+        if isinstance(value, str):
+            value = value.strip().replace(",", ".")
+        return super().validate(value)
+
+
+class _HikkaChoice(Choice):
+    """Choice validate matches stringified values and returns the
+    canonical choice (config UI round-trips numbers as strings:
+    Choice([1, 2]).validate("1") is 1, not an error)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        choices = self.choices
+
+        def _validate(value):
+            if value in choices:
+                return value
+            for possible in choices:
+                if str(possible) == str(value):
+                    return possible
+            raise ValidationError(
+                "Value must be one of: %s"
+                % ", ".join(map(str, choices)))
+
+        _validate.keywords = {"possible_values": choices}
+        self.validate = _validate
+
+
+class _HikkaEmoji(Emoji):
+    """Hikka Emoji(length, min_len, max_len): positional/kwarg
+    length forms (the shim read Emoji(1) as default=1 and ignored
+    min_len=/max_len= entirely). Grapheme counting and the
+    non-emoji rejection live in the patched Emoji.validate."""
+
+    def __init__(self, *args, **kwargs):
+        length = kwargs.pop("length", None)
+        min_count = kwargs.pop("min_len", None)
+        max_count = kwargs.pop("max_len", None)
+        if args and isinstance(args[0], int) \
+                and not isinstance(args[0], bool):
+            length = args[0]
+            if len(args) > 1:
+                min_count = args[1]
+            if len(args) > 2:
+                max_count = args[2]
+            args = ()
+        if min_count is not None:
+            kwargs["min_count"] = min_count
+        if max_count is not None:
+            kwargs["max_count"] = max_count
+        if length is not None:
+            kwargs["length"] = length
+        super().__init__(*args, **kwargs)
+
+
 class _HikkaBoolean(Boolean):
     """Hikka Boolean: only 0/1 numbers, not any number (MCUB)."""
 
@@ -39,12 +127,36 @@ class _HikkaBoolean(Boolean):
 
 
 class _HikkaString(String):
-    """Hikka String: None -> "" (MCUB: None -> None)."""
+    """Hikka String(length, min_len, max_len): exact length and
+    grapheme-cluster counting (a ZWJ family is one character);
+    None -> "" (MCUB: None -> None). The MCUB form
+    String(default, min_len, max_len) with a str default keeps
+    working."""
+
+    def __init__(self, *args, **kwargs):
+        self.length = kwargs.pop("length", None)
+        if args and isinstance(args[0], int) \
+                and not isinstance(args[0], bool):
+            self.length = args[0]
+            args = (kwargs.pop("default", ""),) + args[1:]
+        super().__init__(*args, **kwargs)
 
     def validate(self, value):
         if value is None:
-            return ""
-        return super().validate(value)
+            value = ""
+        val = str(value)
+        count = _hh_grapheme_len(val)
+        if self.length is not None and count != self.length:
+            raise ValidationError(
+                "Passed value length must be exactly %s"
+                % self.length)
+        if self.min_len is not None and count < self.min_len:
+            raise ValidationError(
+                "String length must be >= %s" % self.min_len)
+        if self.max_len is not None and count > self.max_len:
+            raise ValidationError(
+                "String length must be <= %s" % self.max_len)
+        return val
 
 
 class _HikkaMultiChoice(MultiChoice):
@@ -58,10 +170,19 @@ class _HikkaMultiChoice(MultiChoice):
         def _validate(value):
             if not isinstance(value, (list, tuple, set)):
                 value = [value]
-            invalid = [v for v in value if v not in choices]
-            if invalid:
-                raise ValidationError("Invalid choices: %s" % invalid)
-            return list(value)
+            result = []
+            for item in value:
+                matched = item
+                if item not in choices:
+                    matches = [c for c in choices
+                               if str(c) == str(item)]
+                    if not matches:
+                        raise ValidationError(
+                            "Invalid choices: %s" % [item])
+                    matched = matches[0]
+                if matched not in result:
+                    result.append(matched)
+            return result
 
         _validate.keywords = {"possible_values": choices}
         self.validate = _validate
@@ -81,22 +202,57 @@ class _HikkaHidden(Hidden):
 
 
 class _HikkaTelegramID(TelegramID):
-    """Hikka TelegramID rejects zero by default (MCUB default=0
-    implies allow_zero)."""
+    """Hikka TelegramID: rejects zero by default (MCUB default=0
+    implies allow_zero), strips the -100 channel prefix, and
+    bounds are 0..2**64-1 (the shim allowed negatives and capped
+    at 1e15, rejecting large real ids)."""
 
     def __init__(self, default=0, *args, **kwargs):
         super().__init__(default, *args, **kwargs)
         if not kwargs.get("allow_zero"):
             self.allow_zero = False
+        self.min = self.minimum = 0
+        self.max = self.maximum = 2 ** 64 - 1
+
+    def validate(self, value):
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw.startswith("-100") and len(raw) > 4 \
+                    and raw[4:].isdigit():
+                value = raw[4:]
+        elif isinstance(value, int) \
+                and not isinstance(value, bool):
+            raw = str(value)
+            if raw.startswith("-100") and len(raw) > 4:
+                value = int(raw[4:])
+        return super().validate(value)
 
 
 class _HikkaEntityLike(EntityLike):
-    """Hikka EntityLike also accepts "me" (self)."""
+    """Hikka EntityLike normalizes: "-100123"/"123" -> 123 (int),
+    "username"/"https://t.me/username" -> "@username"; invite
+    links and "me" pass through."""
 
     def validate(self, value):
-        if isinstance(value, str) and value.strip().lower() in (
-                "me", "self"):
-            return value.strip()
+        if isinstance(value, int) \
+                and not isinstance(value, bool):
+            return _HikkaTelegramID(default=None).validate(value)
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw.lower() in ("me", "self"):
+                return raw
+            if raw.lstrip("-").isdigit():
+                if raw.startswith("-100") and len(raw) > 4:
+                    raw = raw[4:]
+                return _HikkaTelegramID(
+                    default=None).validate(raw)
+            match = re.fullmatch(
+                r"(?:https?://)?(?:t\.me|telegram\.me)/"
+                r"@?([A-Za-z0-9_]{5,32})/?", raw, re.I)
+            if match:
+                return "@" + match.group(1)
+            if re.fullmatch(r"[A-Za-z0-9_]{5,32}", raw):
+                return "@" + raw
         return super().validate(value)
 
 
@@ -111,11 +267,32 @@ class _HikkaSeries(Series):
                  min_len=None, max_len=None, fixed_len=None,
                  default=None, **kw):
         if not isinstance(separator, str):
-            # MCUB positional validator / default list.
+            # Heroku Series(validator, min_len, max_len,
+            # fixed_len) / MCUB positional validator / default.
             if validator is None and hasattr(separator, "validate"):
                 validator, separator = separator, ","
+                bounds = list(args)
+                args = ()
+                if bounds and min_len is None:
+                    min_len = bounds.pop(0)
+                if bounds and max_len is None:
+                    max_len = bounds.pop(0)
+                if bounds and fixed_len is None:
+                    fixed_len = bounds.pop(0)
             elif isinstance(separator, (list, tuple)):
                 default, separator = list(separator), ","
+        elif args and all(
+                isinstance(a, int) and not isinstance(a, bool)
+                for a in args):
+            # Series(";", min_len, max_len, fixed_len)
+            bounds = list(args)
+            args = ()
+            if bounds and min_len is None:
+                min_len = bounds.pop(0)
+            if bounds and max_len is None:
+                max_len = bounds.pop(0)
+            if bounds and fixed_len is None:
+                fixed_len = bounds.pop(0)
         if args and validator is None:
             validator = args[0]
         if fixed_len is None:
@@ -294,6 +471,19 @@ def _hh_patch_validator_base():
         return val
 
     Emoji.validate = emoji_validate
+
+    # RandomLinkList str()/bytes() pick a random link (upstream);
+    # the shim rendered the list repr into config values.
+    if not getattr(RandomLinkList, "_hh_patched", False):
+        RandomLinkList._hh_patched = True
+
+        def _random_str(self):
+            picked = self.random()
+            return str(picked) if picked is not None else ""
+
+        RandomLinkList.__str__ = _random_str
+        RandomLinkList.__bytes__ = lambda self: \
+            _random_str(self).encode("utf-8")
 
 
 _VALIDATOR_DOCS = {

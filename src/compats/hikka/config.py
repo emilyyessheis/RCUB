@@ -74,12 +74,20 @@
 # Config facade (hikka_compat/config.py semantics over MCUB classes)
 # ---------------------------------------------------------------------------
 
+_HH_UNSET = object()
+
+
 class _HikkaConfigValue(ConfigValue):
     """ConfigValue(option, default, doc, validator=...): the
     default is validated at construction (original raises on a
-    bad default immediately instead of at first save)."""
+    bad default immediately instead of at first save).
+    value=/folder= (Heroku form) are honored instead of being
+    silently swallowed by **kw: value is the initial value
+    (explicit None included), folder is the category name."""
 
     def __init__(self, *args, **kwargs):
+        value = kwargs.pop("value", _HH_UNSET)
+        self.folder = kwargs.pop("folder", None)
         super().__init__(*args, **kwargs)
         validator = kwargs.get("validator")
         if validator is None and len(args) > 3:
@@ -87,6 +95,8 @@ class _HikkaConfigValue(ConfigValue):
         if validator is not None and self._default is not None \
                 and not callable(self._default):
             self._default = validator.validate(self._default)
+        if value is not _HH_UNSET:
+            self.set_value(value)
 
 
 class _HikkaModuleConfig(ModuleConfig):
@@ -95,6 +105,22 @@ class _HikkaModuleConfig(ModuleConfig):
     surface. Writing an unknown key still raises KeyError."""
 
     def __init__(self, *items, **kwargs):
+        # Category bookkeeping for get_category/grouped_options:
+        # ConfigCategory items and folder= on values name the
+        # group each option belongs to.
+        self._hh_categories = {}
+        self._hh_option_categories = {}
+        for item in items:
+            if isinstance(item, ConfigCategory):
+                self._hh_categories[item.name] = item
+                for child in item.items or []:
+                    key = getattr(child, "key", None)
+                    if key:
+                        self._hh_option_categories[key] = item.name
+            elif isinstance(item, ConfigValue):
+                folder = getattr(item, "folder", None)
+                if folder:
+                    self._hh_option_categories[item.key] = folder
         # Mixed form: "key", default, "doc" triples interleaved
         # with ConfigValue/UI items (Heroku modules do this; the
         # shim only accepts pure triples or pure ConfigValues).
@@ -124,10 +150,23 @@ class _HikkaModuleConfig(ModuleConfig):
         return self._values[key].get_value()
 
     def get(self, key, default=None):
+        # Explicit None is a real value, not "missing": only an
+        # unknown key falls back to default.
         if key not in self._values:
             return default
-        value = self._values[key].get_value()
-        return default if value is None else value
+        return self._values[key].get_value()
+
+    def get_category(self, key):
+        name = self._hh_option_categories.get(key)
+        return self._hh_categories.get(name) if name else None
+
+    def grouped_options(self):
+        import collections
+        result = collections.OrderedDict()
+        for option in self._values:
+            category = self._hh_option_categories.get(option)
+            result.setdefault(category, []).append(option)
+        return result
 
     def getdoc(self, key, message=None):
         cv = self._values.get(key)

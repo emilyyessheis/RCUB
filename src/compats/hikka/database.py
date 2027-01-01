@@ -5,14 +5,15 @@
 
 def _hh_patch_infinite_loop():
     """interval=0 normalizes to 0.1 (was 5.0), stop() returns an
-    awaitable, and stop_clause is re-read every iteration (the
-    shim set it True once and never checked it again, so
-    db-set False never stopped the loop)."""
+    awaitable, stop_clause is re-read every iteration, and
+    restart/double-stop/immediate-cancel are race-free: each
+    start bumps a generation, so a cancelled old task finishing
+    late cannot flip status=False under the new loop (restart
+    used to kill itself) or clear the new task handle."""
     if getattr(InfiniteLoop, "_hh_patched", False):
         return
     InfiniteLoop._hh_patched = True
     original_init = InfiniteLoop.__init__
-    original_loop = InfiniteLoop.actual_loop
 
     def __init__(self, func, interval=5, autostart=False,
                  wait_before=False, stop_clause=None):
@@ -23,68 +24,425 @@ def _hh_patch_infinite_loop():
         except (TypeError, ValueError):
             value = 0.1
         self.interval = max(0.1, value)
+        self._hh_generation = 0
 
     async def _wait_stopped(self, task):
         if task is not None:
             try:
-                await task
+                await asyncio.shield(task)
             except (asyncio.CancelledError, Exception):
                 pass
         return True
 
+    def start(self, *args, **kwargs):
+        task = self._task
+        if task is not None and not task.done():
+            return task
+        self._hh_generation = getattr(
+            self, "_hh_generation", 0) + 1
+        generation = self._hh_generation
+        self.status = True
+        task = asyncio.ensure_future(
+            self.actual_loop(*args, _hh_generation=generation,
+                             **kwargs))
+        self._task = task
+        _STATE.loop_tasks.append(task)
+
+        def _done(finished, _gen=generation):
+            if getattr(self, "_hh_generation", None) == _gen:
+                if self._task is finished:
+                    self._task = None
+                self.status = False
+
+        task.add_done_callback(_done)
+        return task
+
     def stop(self, *args, **kwargs):
+        # Bump the generation first: the dying task's finally/
+        # done-callback must not touch a later restart.
+        self._hh_generation = getattr(
+            self, "_hh_generation", 0) + 1
         self.status = False
         task = self._task
-        if task is not None:
+        self._task = None
+        if task is not None and not task.done():
             task.cancel()
-            self._task = None
         try:
             asyncio.get_running_loop()
         except RuntimeError:
             return None
         return asyncio.ensure_future(self._wait_stopped(task))
 
-    async def actual_loop(self, *args, **kwargs):
-        if not isinstance(self._stop_clause, str) \
-                or not self._stop_clause:
-            return await original_loop(self, *args, **kwargs)
-        while self.module_instance is None:
-            await asyncio.sleep(0.1)
+    def restart(self, *args, **kwargs):
+        self.stop()
+        return self.start(*args, **kwargs)
+
+    async def actual_loop(self, *args, _hh_generation=None,
+                          **kwargs):
+        generation = _hh_generation
+        if generation is None:
+            generation = getattr(self, "_hh_generation", 0)
+
+        def current():
+            return getattr(self, "_hh_generation", 0) == generation
+
         try:
-            self.module_instance.set(self._stop_clause, True)
-        except Exception:
+            while self.module_instance is None:
+                if not current():
+                    return
+                await asyncio.sleep(0.1)
+            if isinstance(self._stop_clause, str) \
+                    and self._stop_clause:
+                try:
+                    self.module_instance.set(
+                        self._stop_clause, True)
+                except Exception:
+                    pass
+            if current():
+                self.status = True
+            while current() and self.status:
+                if isinstance(self._stop_clause, str) \
+                        and self._stop_clause:
+                    try:
+                        if self.module_instance.get(
+                                self._stop_clause) is False:
+                            break
+                    except Exception:
+                        pass
+                if self._wait_before:
+                    await asyncio.sleep(self.interval)
+                if not current():
+                    break
+                try:
+                    self.last_run = time.time()
+                    await _maybe_await(self.func(
+                        self.module_instance, *args, **kwargs))
+                    self.last_error = None
+                    self.fail_count = 0
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    self.last_error = e
+                    self.fail_count += 1
+                    if type(e).__name__ == "StopLoop":
+                        break
+                    _log("loop %s failed:\n%s" % (
+                        getattr(self.func, "__name__", "?"),
+                        traceback.format_exc()))
+                if not self._wait_before:
+                    await asyncio.sleep(self.interval)
+        except asyncio.CancelledError:
             pass
-        self.status = True
-        while self.status:
-            try:
-                if self.module_instance.get(
-                        self._stop_clause) is False:
-                    break
-            except Exception:
-                pass
-            if self._wait_before:
-                await asyncio.sleep(self.interval)
-            try:
-                await _maybe_await(self.func(
-                    self.module_instance, *args, **kwargs))
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                if type(sys.exc_info()[1]).__name__ == "StopLoop":
-                    break
-                import traceback as _tb
-                _log("loop %s failed:\n%s" % (
-                    getattr(self.func, "__name__", "?"),
-                    _tb.format_exc()))
-            if not self._wait_before:
-                await asyncio.sleep(self.interval)
-        self.status = False
+        finally:
+            if current():
+                self.status = False
+                if self._task is asyncio.current_task():
+                    self._task = None
 
     InfiniteLoop.__init__ = __init__
     InfiniteLoop._wait_stopped = _wait_stopped
+    InfiniteLoop.start = start
     InfiniteLoop.stop = stop
+    InfiniteLoop.restart = restart
     InfiniteLoop.actual_loop = actual_loop
     InfiniteLoop.MIN_INTERVAL = 0.1
+
+# --- Pointer nested containers -------------------------------------------
+# pointer()["a"]["b"] = 1 / pointer()[0].append(x) must persist:
+# nested dict/list values are wrapped in live containers whose
+# every mutation saves through the top-level pointer, and saves/
+# snapshots unwrap back to plain JSON shapes (deep, so mutating
+# .data/copy() cannot leak into the stored value).
+
+def _hh_wrap_nested(value, save):
+    if isinstance(value, (_NestedPointerDict, _NestedPointerList)):
+        value._hh_save = save
+        return value
+    if isinstance(value, dict):
+        return _NestedPointerDict(value, save)
+    if isinstance(value, list):
+        return _NestedPointerList(value, save)
+    return value
+
+
+def _hh_unwrap_nested(value):
+    if isinstance(value, dict):
+        return {k: _hh_unwrap_nested(v)
+                for k, v in dict.items(value)}
+    if isinstance(value, list):
+        return [_hh_unwrap_nested(v) for v in list.__iter__(value)]
+    if hasattr(value, "_asdict"):
+        return _hh_unwrap_nested(value._asdict())
+    return value
+
+
+class _NestedPointerDict(dict):
+    """Nested dict inside a pointer: mutations save the parent."""
+
+    def __init__(self, data, save):
+        self._hh_save = save
+        super().__init__({k: _hh_wrap_nested(v, save)
+                          for k, v in dict(data).items()})
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, _hh_wrap_nested(value,
+                                                 self._hh_save))
+        self._hh_save()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._hh_save()
+
+    def __ior__(self, other):
+        merged = dict(other)
+        super().update({k: _hh_wrap_nested(v, self._hh_save)
+                        for k, v in merged.items()})
+        self._hh_save()
+        return self
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return dict.__getitem__(self, key)
+        value = _hh_wrap_nested(default, self._hh_save)
+        super().__setitem__(key, value)
+        self._hh_save()
+        return value
+
+    def pop(self, key, *args):
+        existed = key in self
+        value = super().pop(key, *args)
+        if existed:
+            self._hh_save()
+        return value
+
+    def popitem(self):
+        item = super().popitem()
+        self._hh_save()
+        return item
+
+    def update(self, *args, **kwargs):
+        merged = dict(*args, **kwargs)
+        super().update({k: _hh_wrap_nested(v, self._hh_save)
+                        for k, v in merged.items()})
+        self._hh_save()
+
+    def clear(self):
+        super().clear()
+        self._hh_save()
+
+    def copy(self):
+        return _hh_unwrap_nested(self)
+
+
+class _NestedPointerList(list):
+    """Nested list inside a pointer: mutations save the parent."""
+
+    def __init__(self, data, save):
+        self._hh_save = save
+        super().__init__(_hh_wrap_nested(v, save) for v in data)
+
+    def __setitem__(self, index, value):
+        if isinstance(index, slice):
+            value = [_hh_wrap_nested(v, self._hh_save)
+                     for v in value]
+        else:
+            value = _hh_wrap_nested(value, self._hh_save)
+        super().__setitem__(index, value)
+        self._hh_save()
+
+    def __delitem__(self, index):
+        super().__delitem__(index)
+        self._hh_save()
+
+    def __iadd__(self, values):
+        super().__iadd__(_hh_wrap_nested(v, self._hh_save)
+                         for v in list(values))
+        self._hh_save()
+        return self
+
+    def __imul__(self, count):
+        # Rebuild repeats as independent copies: aliased nested
+        # containers would mutate every copy at once.
+        plain = _hh_unwrap_nested(self)
+        super().__init__(_hh_wrap_nested(v, self._hh_save)
+                         for v in plain * count)
+        self._hh_save()
+        return self
+
+    def append(self, value):
+        super().append(_hh_wrap_nested(value, self._hh_save))
+        self._hh_save()
+
+    def extend(self, values):
+        super().extend(_hh_wrap_nested(v, self._hh_save)
+                       for v in list(values))
+        self._hh_save()
+
+    def insert(self, index, value):
+        super().insert(index, _hh_wrap_nested(value,
+                                              self._hh_save))
+        self._hh_save()
+
+    def remove(self, value):
+        super().remove(value)
+        self._hh_save()
+
+    def pop(self, index=-1):
+        value = super().pop(index)
+        self._hh_save()
+        return value
+
+    def clear(self):
+        super().clear()
+        self._hh_save()
+
+    def sort(self, *args, **kwargs):
+        super().sort(*args, **kwargs)
+        self._hh_save()
+
+    def reverse(self):
+        super().reverse()
+        self._hh_save()
+
+    def copy(self):
+        return _hh_unwrap_nested(self)
+
+
+def _hh_patch_pointers():
+    """PointerList/PointerDict nested-mutation persistence +
+    operator/pop/setdefault semantics (see nested classes)."""
+    if getattr(PointerList, "_hh_patched", False):
+        return
+    PointerList._hh_patched = True
+    PointerDict._hh_patched = True
+
+    def list_init(self, setter, initial=None):
+        self._setter = setter
+        list.__init__(self, (_hh_wrap_nested(v, self._save)
+                             for v in (initial or [])))
+
+    def list_save(self):
+        self._setter(_hh_unwrap_nested(self))
+
+    def list_data_get(self):
+        return _hh_unwrap_nested(self)
+
+    def list_data_set(self, value):
+        list.clear(self)
+        list.extend(self, (_hh_wrap_nested(v, self._save)
+                           for v in (value or [])))
+        self._save()
+
+    PointerList.__init__ = list_init
+    PointerList._save = list_save
+    PointerList.data = property(list_data_get, list_data_set)
+    PointerList.tolist = list_data_get
+    PointerList.copy = list_data_get
+
+    def list_setitem(self, index, value):
+        if isinstance(index, slice):
+            value = [_hh_wrap_nested(v, self._save)
+                     for v in value]
+        else:
+            value = _hh_wrap_nested(value, self._save)
+        list.__setitem__(self, index, value)
+        self._save()
+
+    def list_iadd(self, values):
+        list.__iadd__(self, (_hh_wrap_nested(v, self._save)
+                             for v in list(values)))
+        self._save()
+        return self
+
+    def list_imul(self, count):
+        plain = _hh_unwrap_nested(self)
+        list.__init__(self, (_hh_wrap_nested(v, self._save)
+                             for v in plain * count))
+        self._save()
+        return self
+
+    def list_append(self, value):
+        list.append(self, _hh_wrap_nested(value, self._save))
+        self._save()
+
+    def list_extend(self, values):
+        list.extend(self, (_hh_wrap_nested(v, self._save)
+                           for v in list(values)))
+        self._save()
+
+    def list_insert(self, index, value):
+        list.insert(self, index,
+                    _hh_wrap_nested(value, self._save))
+        self._save()
+
+    PointerList.__setitem__ = list_setitem
+    PointerList.__iadd__ = list_iadd
+    PointerList.__imul__ = list_imul
+    PointerList.append = list_append
+    PointerList.extend = list_extend
+    PointerList.insert = list_insert
+
+    def dict_init(self, setter, initial=None):
+        self._setter = setter
+        dict.__init__(self, {k: _hh_wrap_nested(v, self._save)
+                             for k, v in (initial or {}).items()})
+
+    def dict_save(self):
+        self._setter(_hh_unwrap_nested(self))
+
+    def dict_data_get(self):
+        return _hh_unwrap_nested(self)
+
+    def dict_data_set(self, value):
+        dict.clear(self)
+        dict.update(self, {k: _hh_wrap_nested(v, self._save)
+                           for k, v in dict(value or {}).items()})
+        self._save()
+
+    PointerDict.__init__ = dict_init
+    PointerDict._save = dict_save
+    PointerDict.data = property(dict_data_get, dict_data_set)
+    PointerDict.todict = dict_data_get
+    PointerDict.copy = dict_data_get
+
+    def dict_setitem(self, key, value):
+        dict.__setitem__(self, key,
+                         _hh_wrap_nested(value, self._save))
+        self._save()
+
+    def dict_update(self, *args, **kwargs):
+        merged = dict(*args, **kwargs)
+        dict.update(self, {k: _hh_wrap_nested(v, self._save)
+                           for k, v in merged.items()})
+        self._save()
+
+    def dict_ior(self, other):
+        dict_update(self, other)
+        return self
+
+    def dict_setdefault(self, key, default=None):
+        if key in self:
+            return dict.__getitem__(self, key)
+        value = _hh_wrap_nested(default, self._save)
+        dict.__setitem__(self, key, value)
+        self._save()
+        return value
+
+    def dict_pop(self, key, *args):
+        # dict.pop semantics: missing key without a default is a
+        # KeyError, and a no-op pop must not rewrite the store.
+        existed = key in self
+        value = dict.pop(self, key, *args)
+        if existed:
+            self._save()
+        return value
+
+    PointerDict.__setitem__ = dict_setitem
+    PointerDict.update = dict_update
+    PointerDict.__ior__ = dict_ior
+    PointerDict.setdefault = dict_setdefault
+    PointerDict.pop = dict_pop
+
 
 
 class _TypedPointerList(PointerList):
@@ -116,26 +474,32 @@ class _TypedPointerList(PointerList):
             elif isinstance(value, tuple):
                 stored.append(list(value))
             else:
-                stored.append(value)
+                stored.append(_hh_unwrap_nested(value))
         self._setter(stored)
 
     def append(self, value):
-        list.append(self, self._convert(value))
+        list.append(self, _hh_wrap_nested(
+            self._convert(value), self._save))
         self._save()
 
     def extend(self, values):
-        list.extend(self, [self._convert(v) for v in values])
+        list.extend(self, [_hh_wrap_nested(
+            self._convert(v), self._save) for v in values])
         self._save()
 
     def insert(self, index, value):
-        list.insert(self, index, self._convert(value))
+        list.insert(self, index, _hh_wrap_nested(
+            self._convert(value), self._save))
         self._save()
 
     def __setitem__(self, index, value):
         if isinstance(index, slice):
-            value = [self._convert(v) for v in value]
+            value = [_hh_wrap_nested(self._convert(v),
+                                     self._save)
+                     for v in value]
         else:
-            value = self._convert(value)
+            value = _hh_wrap_nested(self._convert(value),
+                                    self._save)
         list.__setitem__(self, index, value)
         self._save()
 
@@ -167,11 +531,12 @@ class _TypedPointerDict(PointerDict):
             elif isinstance(value, tuple):
                 stored[key] = list(value)
             else:
-                stored[key] = value
+                stored[key] = _hh_unwrap_nested(value)
         self._setter(stored)
 
     def __setitem__(self, key, value):
-        dict.__setitem__(self, key, self._convert(value))
+        dict.__setitem__(self, key, _hh_wrap_nested(
+            self._convert(value), self._save))
         self._save()
 
 
@@ -296,35 +661,7 @@ def _hh_patch_database():
     _DbBucket.clear = bucket_clear
     _DbBucket.setdefault = bucket_setdefault
 
-    def list_sort(self, *args, **kwargs):
-        list.sort(self, *args, **kwargs)
-        self._save()
-
-    def list_reverse(self):
-        list.reverse(self)
-        self._save()
-
-    def list_imul(self, n):
-        list.__imul__(self, n)
-        self._save()
-        return self
-
-    PointerList.sort = list_sort
-    PointerList.reverse = list_reverse
-    PointerList.__imul__ = list_imul
-
-    def dict_popitem(self):
-        item = dict.popitem(self)
-        self._save()
-        return item
-
-    def dict_ior(self, other):
-        dict.update(self, other)
-        self._save()
-        return self
-
-    PointerDict.popitem = dict_popitem
-    PointerDict.__ior__ = dict_ior
+    _hh_patch_pointers()
 
     original_delete = _ModuleDbProxy.delete
     original_pointer = _ModuleDbProxy.pointer

@@ -6,8 +6,13 @@ def _hh_get_args_raw(message):
     # Original parses raw_text/text and drops the command word;
     # message.args is only a fallback for textless events (it
     # can be stale on replies/forwards/synthetic events).
-    text = getattr(message, "raw_text", None) \
-        or getattr(message, "text", "") or ""
+    # A plain string is the command text itself.
+    if isinstance(message, str):
+        text = message
+    else:
+        text = getattr(message, "raw_text", None) \
+            or getattr(message, "text", None) \
+            or getattr(message, "message", "") or ""
     if str(text).strip():
         parts = str(text).strip().split(maxsplit=1)
         return parts[1].strip() if len(parts) > 1 else ""
@@ -16,14 +21,29 @@ def _hh_get_args_raw(message):
 
 
 def _hh_get_args(message):
-    return [item for item in _hh_get_args_raw(message).split()
-            if item]
+    # Quoted arguments stay together (shlex), unbalanced quotes
+    # fall back to a plain split.
+    raw = _hh_get_args_raw(message)
+    if not raw:
+        return []
+    import shlex
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        parts = raw.split()
+    return [item for item in parts if item]
 
 
 def _hh_get_args_split_by(message, separator):
-    return [part.strip()
-            for part in _hh_get_args_raw(message).split(separator)
-            if part.strip()]
+    raw = _hh_get_args_raw(message)
+    if isinstance(separator, str):
+        sections = raw.split(separator)
+    else:
+        sections = [raw]
+        for sep in separator:
+            sections = [part for section in sections
+                        for part in section.split(sep)]
+    return [part.strip() for part in sections if part.strip()]
 
 
 def _hh_get_args_html(message):
@@ -615,10 +635,108 @@ def _hh_ensure_child_watcher():
         return None
 
 
-def _hh_atexit(func, *args, **kwargs):
+_HH_ATEXIT_HANDLERS = []
+
+
+def _hh_atexit(func, *args, use_signal=None, **kwargs):
+    """utils.atexit(func, use_signal=None, *args): register an
+    exit/signal handler, tracked by owning module instance so
+    unload can unregister it (a reloaded module must not fire
+    the old instance's handler)."""
+    if use_signal:
+        import signal as _signal
+        _signal.signal(
+            use_signal, lambda *_: func(*args, **kwargs))
+        return func
     import atexit as _atexit_mod
-    _atexit_mod.register(func, *args, **kwargs)
+    import functools
+    callback = functools.partial(func, *args, **kwargs)
+    _atexit_mod.register(callback)
+    owner = getattr(func, "__self__", None)
+    if owner is not None:
+        _HH_ATEXIT_HANDLERS.append((owner, callback))
     return func
+
+
+def _hh_unregister_atexit(owner):
+    import atexit as _atexit_mod
+    removed = 0
+    kept = []
+    for entry_owner, callback in _HH_ATEXIT_HANDLERS:
+        if entry_owner is owner:
+            try:
+                _atexit_mod.unregister(callback)
+            except Exception:
+                pass
+            removed += 1
+        else:
+            kept.append((entry_owner, callback))
+    _HH_ATEXIT_HANDLERS[:] = kept
+    return removed
+
+
+def _hh_merge(a, b, deep=True):
+    """utils.merge(a, b, deep=True): merge a INTO b (mutates and
+    returns b); a wins on conflicts, dicts merge recursively,
+    lists union in order. The shim's shallow {**a, **b} had the
+    winner backwards and dropped nested keys."""
+    for key, a_value in dict(a).items():
+        b_value = b.get(key)
+        if key not in b:
+            b[key] = a_value
+        elif isinstance(a_value, dict) \
+                and isinstance(b_value, dict) and deep:
+            b[key] = _hh_merge(a_value, b_value, deep=deep)
+        elif isinstance(a_value, list) \
+                and isinstance(b_value, list):
+            b[key] = list(dict.fromkeys(b_value + a_value))
+        else:
+            b[key] = a_value
+    return b
+
+
+def _hh_remove_html(text, escape=False, keep_emojis=False):
+    raw = "" if text is None else str(text)
+    if keep_emojis:
+        cleaned = re.sub(
+            r"</?(?!tg-emoji\b|emoji\b)[A-Za-z][^>]*>", "",
+            raw, flags=re.IGNORECASE)
+    else:
+        cleaned = re.sub(r"<[^>]+>", "", raw)
+    return _escape_html(cleaned) if escape else cleaned
+
+
+def _hh_escape_quotes(text):
+    return _escape_html("" if text is None else str(text)) \
+        .replace('"', "&quot;").replace("'", "&#x27;")
+
+
+def _hh_get_dir(mod=None):
+    mod_file = getattr(mod, "__file__", None)
+    if mod_file:
+        return os.path.dirname(os.path.abspath(mod_file))
+    return os.path.dirname(os.path.abspath(_DB_PATH))
+
+
+def _hh_safe_getattr(obj, attr, default=None):
+    try:
+        return getattr(obj, attr, default)
+    except Exception:
+        return default
+
+
+def _hh_normalize_prefixes(value):
+    values = [value] if isinstance(value, str) else value or []
+    return list(dict.fromkeys(
+        p for p in values if isinstance(p, str) and p))
+
+
+def _hh_format_prefixes(value):
+    prefixes = _hh_normalize_prefixes(value)
+    if not prefixes:
+        return "."
+    return prefixes[0] if len(prefixes) == 1 \
+        else "[" + ", ".join(prefixes) + "]"
 
 
 def _hh_get_prefix():
@@ -720,6 +838,20 @@ def _hh_patch_utils_attrs():
         "find_caller": _hh_find_caller,
         "ensure_child_watcher": _hh_ensure_child_watcher,
         "atexit": _hh_atexit,
+        "unregister_atexit": _hh_unregister_atexit,
+        "merge": _hh_merge,
+        "remove_html": _hh_remove_html,
+        "escape_quotes": _hh_escape_quotes,
+        "get_dir": _hh_get_dir,
+        "safe_getattr": _hh_safe_getattr,
+        "normalize_prefixes": _hh_normalize_prefixes,
+        "format_prefixes": _hh_format_prefixes,
+        "TAG_RE": re.compile(
+            r"</?([a-zA-Z][a-zA-Z0-9\-]*)(?:\s[^<>]*)?>"),
+        "TELEGRAM_HTML_TAGS": {
+            "strong", "b", "em", "i", "tg-spoiler", "u", "del",
+            "s", "blockquote", "code", "pre", "a", "tg-emoji",
+            "emoji"},
         "get_prefix": _hh_get_prefix,
         "get_prefixes": _hh_get_prefixes,
         "debug_placeholders": _hh_debug_placeholders,
