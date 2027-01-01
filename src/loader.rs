@@ -251,26 +251,35 @@ fn pack_section(
     if let Some(hit) = cache.lock().unwrap().get(&key) {
         return Arc::clone(hit);
     }
-    let map = Arc::new(text
+    // Embedded copy is the base, the on-disk pack overlays it:
+    // a stale pack file on the device (older than the binary)
+    // must not hide keys added in newer versions -- the form
+    // used to render raw keys like update_channel_title. File
+    // values still win, so custom packs keep working.
+    let file_map = text
         .map(|t| parse_langpack_section(&t, section))
-        .unwrap_or_default());
-    // Empty file section used to fall through to embedded; keep
-    // that: only cache/return non-empty file results, else parse
-    // embedded (also cached under its own key via recursion guard
-    // on the embedded key prefix).
-    if map.is_empty() && !key.starts_with("embedded:") {
-        if let Some(t) = embedded_pack(lang) {
-            let ekey = format!("embedded:{lang}:{section}");
-            if let Some(hit) = cache.lock().unwrap().get(&ekey) {
-                return Arc::clone(hit);
-            }
-            let emap = Arc::new(parse_langpack_section(t, section));
-            cache.lock().unwrap().insert(ekey, Arc::clone(&emap));
-            return emap;
-        }
-    }
+        .unwrap_or_default();
+    let map = Arc::new(if key.starts_with("embedded:") {
+        file_map
+    } else {
+        merge_pack_section(
+            embedded_pack(lang)
+                .map(|t| parse_langpack_section(t, section))
+                .unwrap_or_default(),
+            file_map,
+        )
+    });
     cache.lock().unwrap().insert(key, Arc::clone(&map));
     map
+}
+
+/// Embedded langpack section as base, on-disk values on top.
+fn merge_pack_section(
+    mut base: HashMap<String, String>,
+    overlay: HashMap<String, String>,
+) -> HashMap<String, String> {
+    base.extend(overlay);
+    base
 }
 
 /// Langpack template with {placeholder} substitution. Missing key in
@@ -1697,6 +1706,22 @@ pub fn module_package_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pack_section_merge_embedded_base_file_overlay() {
+        // Stale on-disk pack without the new key + embedded copy
+        // that has it: the key must resolve, file values win.
+        let embedded = parse_langpack_section(
+            "kernel:\n  update_channel_title: Channel\n  old: embedded\n",
+            "kernel");
+        let file = parse_langpack_section(
+            "kernel:\n  old: from file\n", "kernel");
+        let merged = merge_pack_section(embedded, file);
+        assert_eq!(merged.get("update_channel_title").map(|s| s.as_str()),
+                   Some("Channel"));
+        assert_eq!(merged.get("old").map(|s| s.as_str()),
+                   Some("from file"));
+    }
+
     use super::*;
 
     #[test]

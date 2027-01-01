@@ -3262,7 +3262,12 @@ pub fn input_message_content(text: &str, parse_mode: Option<&str>) -> Value {
     } else {
         text.to_string()
     };
-    let mut content = json!({"message_text": text});
+    // Forms are UI, not posts: a repo link in the header must
+    // not unfold into a giant GitHub preview card.
+    let mut content = json!({
+        "message_text": text,
+        "link_preview_options": {"is_disabled": true},
+    });
     if let Some(mode) = parse_mode {
         content["parse_mode"] = json!(mode);
     }
@@ -3657,6 +3662,8 @@ pub fn edit_message_text_params(
     let mut params = Map::new();
     target.apply(&mut params);
     params.insert("text".into(), json!(text));
+    params.insert("link_preview_options".into(),
+                  json!({"is_disabled": true}));
     if let Some(mode) = parse_mode {
         params.insert("parse_mode".into(), json!(mode));
     }

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.33";
+const VERSION: &str = "2.4.34";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -4801,6 +4801,16 @@ fn updch_saved_text(lang: &str, channel: &str) -> String {
     )
 }
 
+/// Confirmation screen after picking a channel: saved text, but
+/// the Stable/Fast keyboard stays (✅ on the picked channel) so
+/// the user can switch right there instead of reopening .updatecfg.
+fn updch_saved_screen(lang: &str, channel: &str, token: &str)
+    -> (String, inline::InlineKeyboard)
+{
+    let (_, kb) = updch_screen(lang, Some(channel), token);
+    (updch_saved_text(lang, channel), kb)
+}
+
 fn updch_plain_text(lang: &str, prefix: &str) -> String {
     format!(
         "{}\n<b>{}</b>\n{}\n{}",
@@ -4841,6 +4851,12 @@ fn updch_pending_insert(pending: PendingUpdch) -> String {
 fn updch_pending_take(token: &str) -> Option<PendingUpdch> {
     UPDCH_PENDING.lock().unwrap_or_else(|e| e.into_inner())
         .as_mut().and_then(|map| map.remove(token))
+}
+
+fn updch_pending_put(token: &str, pending: PendingUpdch) {
+    UPDCH_PENDING.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(token.to_string(), pending);
 }
 
 /// Parse updch_<token>_<channel> callback data.
@@ -19487,16 +19503,27 @@ async fn handle_new_callback(
         if let Some((token, channel)) = updch_parse(data) {
             set_update_channel(channel);
             reload_cfg(st).await;
-            edit(updch_saved_text(lang, channel),
-                inline::InlineKeyboard::new()).await;
+            // Keyboard stays with ✅ on the picked channel: the
+            // user can switch again right in this form.
+            let (text, kb) = updch_saved_screen(lang, channel, &token);
+            edit(text, kb).await;
             answer(None, false).await;
-            if let Some(pending) = updch_pending_take(&token) {
+            if let Some(mut pending) = updch_pending_take(&token) {
                 if pending.continue_update {
+                    // The pending .update runs exactly once; later
+                    // taps on the kept keyboard only switch channel.
+                    pending.continue_update = false;
+                    let msg = pending.msg.clone();
+                    let (name, args, prefix, plang) = (
+                        pending.name.clone(), pending.args.clone(),
+                        pending.prefix.clone(), pending.lang.clone());
+                    updch_pending_put(&token, pending);
                     tokio::spawn(async move {
-                        update_cmd_main(&pending.msg, &pending.name,
-                            &pending.args, &pending.prefix,
-                            &pending.lang).await;
+                        update_cmd_main(&msg, &name, &args, &prefix,
+                            &plang).await;
                     });
+                } else {
+                    updch_pending_put(&token, pending);
                 }
             }
         } else {
@@ -23667,6 +23694,14 @@ mod integrator_tests {
         assert_eq!(updch_parse("updch__fast"), None);
         assert_eq!(updch_parse("updch_a1_beta"), None);
         assert_eq!(updch_parse("cfg_menu"), None);
+        // After picking, the keyboard stays with the mark moved.
+        let (saved, kb) = updch_saved_screen("en", "stable", "a1");
+        assert!(saved.contains("Stable"), "{saved}");
+        let rows = format!("{kb:?}");
+        assert!(rows.contains("updch_a1_stable"), "{rows}");
+        assert!(rows.contains("updch_a1_fast"), "{rows}");
+        assert!(rows.contains("✅ Stable"), "{rows}");
+        assert!(!rows.contains("✅ Fast"), "{rows}");
     }
 
     #[test]

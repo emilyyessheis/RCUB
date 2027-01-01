@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.33";
+pub const VERSION: &str = "2.4.34";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -2830,12 +2830,58 @@ fn man_list(prefix: &str, lang: &str, page: usize, show_hidden: bool, rich: bool
     out
 }
 
+/// One-line description of a system module for .man detail
+/// (system modules have no file metadata to read it from).
+fn system_module_description(name: &str, lang: &str) -> &'static str {
+    match name {
+        "updates" => tr2(lang,
+            "Обновления RCUB: каналы Stable/Fast, хотфиксы, рестарт и остановка",
+            "RCUB updates: Stable/Fast channels, hotfixes, restart and stop"),
+        "terminal" => tr2(lang, "Терминал: выполнение команд оболочки",
+            "Terminal: run shell commands"),
+        "config" => tr2(lang, "Конфигурация модулей и ядра",
+            "Module and kernel configuration"),
+        "loader" => tr2(lang, "Установка, выгрузка и список модулей",
+            "Install, unload and list modules"),
+        "man" => tr2(lang, "Справка по модулям и командам",
+            "Module and command reference"),
+        "evaluator" => tr2(lang, "Выполнение кода на Python и других языках",
+            "Evaluate Python and other language code"),
+        "settings" => tr2(lang, "Настройки юзербота: префикс, алиасы, очистка",
+            "Userbot settings: prefix, aliases, cleanup"),
+        "security_module" => tr2(lang, "Права доступа: sudo, админы, правила",
+            "Access control: sudo, admins, rules"),
+        "api_protection" => tr2(lang, "Защита аккаунта от API-спама",
+            "Account protection against API spam"),
+        "translations" => tr2(lang, "Язык юзербота и языковые пакеты",
+            "Userbot language and language packs"),
+        "tr" => tr2(lang, "Перевод текста",
+            "Text translation"),
+        "userbot-backup" => tr2(lang, "Резервные копии конфига, базы и модулей",
+            "Backups of config, database and modules"),
+        "log_bot" => tr2(lang, "Лог-чат и уведомления",
+            "Log chat and notifications"),
+        "switch_inline" => tr2(lang, "Инлайн-бот: настройка и токен",
+            "Inline bot setup and token"),
+        "tester" => tr2(lang, "Диагностика: пинг, компаты, логи",
+            "Diagnostics: ping, compats, logs"),
+        "installation" => tr2(lang, "Гайд по установке и поддержка",
+            "Installation guide and support"),
+        "command" => tr2(lang, "Команды инлайн-бота",
+            "Inline bot commands"),
+        "MCUB_info" => tr2(lang, "Информация о юзерботе",
+            "Userbot information"),
+        _ => "",
+    }
+}
+
 fn man_detail(name: &str, prefix: &str, lang: &str, rich: bool) -> Option<String> {
     let (sys, usr) = man_entries(lang, true);
     let entry = sys.iter().chain(usr.iter()).find(|e| e.name.eq_ignore_ascii_case(name))?;
     let cfg = load_config_json();
     let (version, author, description) = if entry.system {
-        (VERSION.to_string(), "@Hairpin00".to_string(), String::new())
+        (VERSION.to_string(), "@Hairpin00".to_string(),
+         system_module_description(&entry.name, lang).to_string())
     } else {
         let live = user_module_meta(&entry.name);
         let stem = live.as_ref().map(|m| m.stem.clone())
