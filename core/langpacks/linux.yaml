@@ -193,6 +193,10 @@ kernel:
 
     <blockquote>stderr ▶</blockquote> <pre>{raw_tb}</pre>'
   open_inline_form: <i><b>[ .... ] Opening inline form...</b></i>
+  update_channel_title: 'update channel (select)'
+  update_channel_text: '<b>Stable</b> — updates after verification.\n<b>Fast</b> — hotfixes and new versions as soon as they land.'
+  update_channel_saved: '[  OK  ] update channel: <b>{channel}</b>'
+  update_channel_plain: 'usage: <code>{prefix}updatecfg stable</code> | <code>{prefix}updatecfg fast</code>'
 
 tr:
   loading: "[ .... ] Translating..."

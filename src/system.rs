@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.32";
+pub const VERSION: &str = "2.4.33";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -8028,6 +8028,13 @@ fn update_stage_line(key: &str, lang: &str) -> String {
             tg_href("5253864872780769235", "❗️"),
             tr2(lang, "Перезапуск..", "Restarting..")
         ),
+        "hotfix" => format!(
+            "{} {}",
+            tg_href("5426958067763804056", "⏳"),
+            tr2(lang,
+                "Хотфикс найден! Скачивание и применение..",
+                "Hotfix found! Downloading and applying..")
+        ),
         _ => format!(
             "{} {}",
             tg_href("5426958067763804056", "⏳"),
@@ -8095,7 +8102,7 @@ impl UpdateFlow {
         // unpack / install (and git signature/merge/build) run
         // under the Downloading/Fetching line with no edit at all.
         if state == StepState::Active
-            && matches!(key, "check" | "fetch" | "download" | "restart")
+            && matches!(key, "check" | "fetch" | "download" | "restart" | "hotfix")
         {
             if let Some((k, _)) = self.steps.iter().find(|(k, _)| *k == key) {
                 self.current = Some((*k, state));
@@ -8210,6 +8217,7 @@ pub fn update_progress_text(stage: &str, lang: &str) -> String {
         "pull" | "download" | "build" | "install" => {
             update_stage_line("download", lang)
         }
+        "hotfix" => update_stage_line("hotfix", lang),
         _ => update_stage_line("restart", lang),
     }
 }
@@ -8275,6 +8283,7 @@ fn apply_update_git(branch: &str, force: bool, lang: &str) -> String {
             digest: String::new(),
             html_url: format!(
                 "https://github.com/{UPDATE_REPO}/releases/tag/v{VERSION}"),
+            prerelease: false,
         }));
     }
     flow.active("signature");
@@ -8416,12 +8425,19 @@ fn apply_update_url_inner(url: &str, expected_sha: &str, lang: &str, _pinned_rel
     }
     flow.active("download");
     let download = dir.join("download");
-    let result = crate::fetch::fetch_to_file(
-        url,
-        &download,
-        &crate::fetch::FetchOpts::new(256 * 1024 * 1024, 300),
-    )
-    .map(|()| (0, String::new()));
+    // Fast-channel background prefetch: a digest-verified cached
+    // asset applies with no network wait at all.
+    let result = match cached_asset(expected_sha.trim()) {
+        Some(cached) => std::fs::copy(&cached, &download)
+            .map(|_| (0, String::new()))
+            .map_err(|e| e.to_string()),
+        None => crate::fetch::fetch_to_file(
+            url,
+            &download,
+            &crate::fetch::FetchOpts::new(256 * 1024 * 1024, 300),
+        )
+        .map(|()| (0, String::new())),
+    };
     let cleanup = |dir: &Path| {
         let _ = std::fs::remove_dir_all(dir);
     };
@@ -8572,6 +8588,7 @@ struct ReleaseInfo {
     asset_url: String,
     digest: String,
     html_url: String,
+    prerelease: bool,
 }
 
 fn parse_release_json(text: &str, asset: &str) -> Option<ReleaseInfo> {
@@ -8606,7 +8623,11 @@ fn parse_release_json(text: &str, asset: &str) -> Option<ReleaseInfo> {
         .trim()
         .trim_start_matches("sha256:")
         .to_string();
-    Some(ReleaseInfo { tag, asset_url, digest, html_url })
+    let prerelease = root
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Some(ReleaseInfo { tag, asset_url, digest, html_url, prerelease })
 }
 
 /// Tag from a github.com/.../releases/tag/<tag> redirect target.
@@ -8678,6 +8699,7 @@ fn fetch_latest_release_web(asset: &str) -> Result<ReleaseInfo, String> {
         tag,
         asset_url,
         digest,
+        prerelease: false,
     })
 }
 
@@ -8740,11 +8762,454 @@ fn already_latest_text(lang: &str, release: &ReleaseInfo) -> String {
     )
 }
 
+// ------------------------------------------------- update channels
+// Stable: latest release + promoted hotfixes only. Fast: newest
+// release including pre-releases + hotfixes straight from the
+// `hotfixes` branch. Channel lives in config "update_channel"
+// ("stable"|"fast", default stable; the choice form is main.rs).
+
+pub fn update_channel(cfg: &Json) -> &'static str {
+    match cfg.get("update_channel").and_then(|v| v.as_str()) {
+        Some("fast") => "fast",
+        _ => "stable",
+    }
+}
+
+/// Pick the release a channel installs from the releases list:
+/// fast takes the newest non-draft (pre-release included) that
+/// is newer than the running version; stable takes the newest
+/// non-prerelease. None when nothing is newer.
+fn pick_release_for_channel(
+    releases: &[ReleaseInfo],
+    channel: &str,
+    current: &str,
+) -> Option<ReleaseInfo> {
+    releases
+        .iter()
+        .filter(|r| channel == "fast" || !r.prerelease)
+        .filter(|r| version_tuple(&r.tag) > version_tuple(current))
+        .max_by(|a, b| version_tuple(&a.tag).cmp(&version_tuple(&b.tag)))
+        .cloned()
+}
+
+fn parse_releases_json(text: &str, asset: &str) -> Vec<ReleaseInfo> {
+    let Some(root) = Json::parse(text) else { return Vec::new() };
+    let Some(items) = root.as_arr() else { return Vec::new() };
+    items
+        .iter()
+        .filter(|r| r.get("draft").and_then(|v| v.as_bool()) != Some(true))
+        .filter_map(|r| parse_release_json(&r.stringify(), asset))
+        .collect()
+}
+
+fn fetch_release_for_channel(channel: &str) -> Result<ReleaseInfo, String> {
+    if channel != "fast" {
+        return fetch_latest_release();
+    }
+    let asset = update_asset().ok_or_else(|| {
+        format!("no prebuilt RCUB release for architecture {}", std::env::consts::ARCH)
+    })?;
+    let url = format!(
+        "https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=20");
+    let mut opts = crate::fetch::FetchOpts::new(4 * 1024 * 1024, 20);
+    opts.headers = vec![
+        ("Accept".into(), "application/vnd.github+json".into()),
+        ("X-GitHub-Api-Version".into(), "2022-11-28".into()),
+    ];
+    opts.user_agent = Some(format!("RCUB/{VERSION}"));
+    let listed = crate::fetch::fetch_bytes(&url, &opts)
+        .map(|bytes| parse_releases_json(
+            &String::from_utf8_lossy(&bytes), asset));
+    match listed {
+        Ok(releases) => pick_release_for_channel(&releases, "fast", VERSION)
+            .or_else(|| releases.iter()
+                .filter(|r| !r.prerelease)
+                .max_by(|a, b| version_tuple(&a.tag)
+                    .cmp(&version_tuple(&b.tag)))
+                .cloned())
+            .ok_or_else(|| "no RCUB releases found".to_string()),
+        // API down/rate-limited: stable web fallback still answers;
+        // pre-releases are simply invisible until the API is back.
+        Err(_) => fetch_latest_release_web(asset),
+    }
+}
+
+// ------------------------------------------------------------- hotfixes
+// Python-part fixes (compats + sidecar) from the `hotfixes`
+// branch, applied without a core restart: files land in the
+// .rcub_hotfix overlay, pymodules restarts only the sidecar and
+// rolls back if it does not come up. Manifest format: HOTFIXES.md.
+
+#[derive(Clone, Debug, PartialEq)]
+struct HotfixFile {
+    /// Path in the hotfixes branch / manifest, e.g.
+    /// "compats/hikka/loader.py" or "sidecar.py".
+    path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Hotfix {
+    id: String,
+    min_core_version: String,
+    /// "fast" (default) or "stable" (promoted after checking).
+    channel: String,
+    files: Vec<HotfixFile>,
+}
+
+fn parse_hotfix_manifest(text: &str) -> Vec<Hotfix> {
+    let Some(root) = Json::parse(text) else { return Vec::new() };
+    let items: Vec<&Json> = match root.get("hotfixes").and_then(|v| v.as_arr()) {
+        Some(arr) => arr.iter().collect(),
+        None => vec![&root],
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let id = item.get("id")
+                .or_else(|| item.get("version"))
+                .and_then(|v| v.as_str())?
+                .trim()
+                .to_string();
+            if id.is_empty() || id.len() > 128 {
+                return None;
+            }
+            let promoted = item.get("promoted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let channel = if promoted {
+                "stable".to_string()
+            } else {
+                match item.get("channel").and_then(|v| v.as_str()) {
+                    Some("stable") => "stable".to_string(),
+                    _ => "fast".to_string(),
+                }
+            };
+            let files = item.get("files")?.as_arr()?.iter()
+                .filter_map(|f| {
+                    let path = f.get("path")?.as_str()?.trim().to_string();
+                    let sha256 = f.get("sha256")?.as_str()?
+                        .trim().to_ascii_lowercase();
+                    if sha256.len() != 64
+                        || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                        || hotfix_target(&path).is_none()
+                    {
+                        return None;
+                    }
+                    Some(HotfixFile { path, sha256 })
+                })
+                .collect::<Vec<_>>();
+            if files.is_empty() {
+                return None;
+            }
+            Some(Hotfix {
+                id,
+                min_core_version: item.get("min_core_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0")
+                    .trim()
+                    .to_string(),
+                channel,
+                files,
+            })
+        })
+        .collect()
+}
+
+/// Manifest path -> on-disk target relative to the sidecar base
+/// dir. Only compat python files and the sidecar itself; no
+/// traversal, no absolute paths, no other extensions.
+fn hotfix_target(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.starts_with('/') || path.contains("..") || path.contains('\\') {
+        return None;
+    }
+    if matches!(path, "sidecar" | "sidecar.py" | ".rcub_sidecar.py") {
+        return Some(".rcub_sidecar.py".to_string());
+    }
+    let rel = path.strip_prefix("compats/").unwrap_or(path);
+    let mut parts = rel.split('/');
+    let fw = parts.next()?;
+    let file = parts.next()?;
+    if parts.next().is_some()
+        || fw.is_empty()
+        || !fw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !file.ends_with(".py")
+        || file.len() <= 3
+        || !file.chars().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '.' | '-'))
+    {
+        return None;
+    }
+    Some(format!("compats/{fw}/{file}"))
+}
+
+#[derive(Debug, PartialEq)]
+enum HotfixDecision {
+    Apply(Hotfix),
+    AlreadyApplied,
+    NotPromoted,
+    NeedsCore(String),
+    None,
+}
+
+fn select_hotfix(
+    manifest: &[Hotfix],
+    channel: &str,
+    applied_id: &str,
+    current_version: &str,
+) -> HotfixDecision {
+    // Newest entry wins: manifest order is oldest -> newest.
+    let Some(hotfix) = manifest.last() else {
+        return HotfixDecision::None;
+    };
+    if hotfix.id == applied_id {
+        return HotfixDecision::AlreadyApplied;
+    }
+    if channel != "fast" && hotfix.channel != "stable" {
+        return HotfixDecision::NotPromoted;
+    }
+    if version_tuple(&hotfix.min_core_version) > version_tuple(current_version) {
+        return HotfixDecision::NeedsCore(hotfix.min_core_version.clone());
+    }
+    HotfixDecision::Apply(hotfix.clone())
+}
+
+fn hotfix_base_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RCUB_BASE_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    let cfg = config_path();
+    match cfg.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn applied_hotfix_id(base: &Path) -> String {
+    std::fs::read_to_string(base.join(".rcub_hotfix").join("state.json"))
+        .ok()
+        .and_then(|text| Json::parse(&text))
+        .and_then(|state| state.get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn hotfix_raw_url(path: &str) -> String {
+    format!(
+        "https://raw.githubusercontent.com/{UPDATE_REPO}/hotfixes/{path}")
+}
+
+/// Download + verify + stage one hotfix into the overlay and
+/// mark it pending; pymodules restarts the sidecar onto it (and
+/// rolls back from backup/ if it does not come up).
+fn install_hotfix(hotfix: &Hotfix, base: &Path) -> Result<(), String> {
+    let root = base.join(".rcub_hotfix");
+    let stage = root.join("stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    let mut opts = crate::fetch::FetchOpts::new(4 * 1024 * 1024, 30);
+    opts.user_agent = Some(format!("RCUB/{VERSION}"));
+    // Download and verify everything BEFORE touching live files.
+    let mut bodies: Vec<(String, Vec<u8>)> = Vec::new();
+    for file in &hotfix.files {
+        let target = hotfix_target(&file.path)
+            .ok_or_else(|| format!("unsafe hotfix path {}", file.path))?;
+        let bytes = crate::fetch::fetch_bytes(&hotfix_raw_url(&file.path), &opts)
+            .map_err(|e| format!("hotfix {}: {e}", file.path))?;
+        let actual = sha256_hex(&bytes);
+        if !crate::web::constant_time_eq(&actual, &file.sha256) {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(format!(
+                "hotfix {} SHA256 mismatch (manifest {}, got {}), aborted",
+                file.path, file.sha256, actual));
+        }
+        bodies.push((target, bytes));
+    }
+    // Backup the current generation, then write overlay + live.
+    let backup = root.join("backup");
+    let files_dir = root.join("files");
+    let _ = std::fs::remove_dir_all(&backup);
+    let _ = std::fs::remove_dir_all(&files_dir);
+    for (target, bytes) in &bodies {
+        let live = base.join(target);
+        if live.is_file() {
+            let saved = backup.join(target);
+            if let Some(parent) = saved.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(&live, &saved).map_err(|e| e.to_string())?;
+        }
+        for dst in [files_dir.join(target), live] {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dst, bytes).map_err(|e| e.to_string())?;
+        }
+    }
+    let state = Json::Obj(vec![
+        ("id".into(), Json::Str(hotfix.id.clone())),
+        ("files".into(), Json::Arr(hotfix.files.iter().map(|f| {
+            Json::Obj(vec![
+                ("target".into(), Json::Str(
+                    hotfix_target(&f.path).unwrap_or_default())),
+                ("sha256".into(), Json::Str(f.sha256.clone())),
+            ])
+        }).collect())),
+    ]);
+    std::fs::write(root.join("state.json"), state.stringify_pretty())
+        .map_err(|e| e.to_string())?;
+    // Bytecode of the previous generation must not shadow it.
+    let _ = std::fs::remove_dir_all(base.join("__pycache__"));
+    if let Ok(entries) = std::fs::read_dir(base.join("compats")) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_dir_all(entry.path().join("__pycache__"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
+    // Marker last: pymodules sees it on the next request and
+    // restarts only the sidecar onto the overlay.
+    std::fs::write(root.join("pending"), &hotfix.id)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// .update step 1: hotfix from the `hotfixes` branch. Returns
+/// Some(final text) when a hotfix was applied or hard-failed;
+/// None to continue with the core release check (no hotfix, not
+/// promoted for this channel, already applied, manifest
+/// unreachable, or the hotfix needs a newer core).
+fn try_apply_hotfix(
+    flow: &mut UpdateFlow,
+    channel: &str,
+    lang: &str,
+) -> Option<String> {
+    let mut opts = crate::fetch::FetchOpts::new(1024 * 1024, 20);
+    opts.user_agent = Some(format!("RCUB/{VERSION}"));
+    let manifest = crate::fetch::fetch_bytes(
+        &hotfix_raw_url("hotfixes.json"), &opts)
+        .ok()
+        .map(|bytes| parse_hotfix_manifest(
+            &String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default();
+    if manifest.is_empty() {
+        return None;
+    }
+    let base = hotfix_base_dir();
+    let applied = applied_hotfix_id(&base);
+    match select_hotfix(&manifest, channel, &applied, VERSION) {
+        HotfixDecision::Apply(hotfix) => {
+            flow.active("hotfix");
+            match install_hotfix(&hotfix, &base) {
+                Ok(()) => {
+                    flow.done("hotfix");
+                    Some(flow.finish(format!(
+                        "{} {}: <code>{}</code>. {}",
+                        tg_href("5118861066981344121", "✅"),
+                        tr2(lang, "Хотфикс применён", "Hotfix applied"),
+                        esc(&hotfix.id),
+                        tr2(lang,
+                            "Сайдкар перезапустится, ядро не трогаем",
+                            "The sidecar will restart, the core stays up"),
+                    )))
+                }
+                Err(e) => Some(flow.fail("hotfix", format!(
+                    "{} <code>{}</code>",
+                    tg_href("5388785832956016892", "❌"),
+                    esc(&trunc(&e, 500))))),
+            }
+        }
+        // NeedsCore falls through: the core update below is the fix.
+        _ => None,
+    }
+}
+
+// ------------------------------------------- fast background prefetch
+// On the fast channel the newest release asset is downloaded in
+// the background (digest verified) into .rcub-update-cache next
+// to the binary, so .update only applies it. The periodic loop
+// lives here; main.rs may also call start_fast_prefetch_loop().
+
+fn update_cache_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".rcub-update-cache")
+}
+
+fn cached_asset(digest: &str) -> Option<PathBuf> {
+    if digest.len() != 64 {
+        return None;
+    }
+    let path = update_cache_dir().join(format!("{digest}.tar.gz"));
+    match sha256_file(&path) {
+        Some(actual) if crate::web::constant_time_eq(
+            &actual.to_ascii_lowercase(), &digest.to_ascii_lowercase()) =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn prefetch_fast_update_once() {
+    let cfg = load_config_json();
+    if update_channel(&cfg) != "fast" || in_docker() {
+        return;
+    }
+    let Ok(release) = fetch_release_for_channel("fast") else { return };
+    if version_tuple(&release.tag) <= version_tuple(VERSION)
+        || release.digest.len() != 64
+        || cached_asset(&release.digest).is_some()
+    {
+        return;
+    }
+    let dir = update_cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{}.part", release.digest));
+    let opts = crate::fetch::FetchOpts::new(256 * 1024 * 1024, 300);
+    if crate::fetch::fetch_to_file(&release.asset_url, &tmp, &opts).is_ok()
+        && sha256_file(&tmp).as_deref() == Some(release.digest.as_str())
+    {
+        let _ = std::fs::rename(
+            &tmp, dir.join(format!("{}.tar.gz", release.digest)));
+        eprintln!("[update] prefetched {} for fast channel", release.tag);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+pub fn start_fast_prefetch_loop() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(60));
+            prefetch_fast_update_once();
+            std::thread::sleep(Duration::from_secs(6 * 3600));
+        });
+    });
+}
+
 fn apply_update_release(force: bool, lang: &str) -> String {
+    start_fast_prefetch_loop();
+    let channel = update_channel(&load_config_json());
     let mut flow = UpdateFlow::new(lang,
-        &["check", "download", "verify", "unpack", "install", "restart"]);
+        &["check", "hotfix", "download", "verify", "unpack", "install", "restart"]);
     flow.active("check");
-    let release = match fetch_latest_release() {
+    // Hotfix first (Python part, no core restart); force means
+    // reinstall the core, so it skips straight to the release.
+    if !force {
+        if let Some(text) = try_apply_hotfix(&mut flow, channel, lang) {
+            return text;
+        }
+    }
+    let release = match fetch_release_for_channel(channel) {
         Ok(r) => r,
         Err(e) => {
             return flow.fail("check", format!(
@@ -8773,11 +9238,13 @@ fn apply_update_release(force: bool, lang: &str) -> String {
 }
 
 fn check_update_release(lang: &str) -> String {
+    start_fast_prefetch_loop();
+    let channel = update_channel(&load_config_json());
     let header = format!(
         "{} <a href=\"https://github.com/{UPDATE_REPO}\">RCUB</a>",
         tg_href("5253464392850221514", "🔃")
     );
-    match fetch_latest_release() {
+    match fetch_release_for_channel(channel) {
         Ok(release) => {
             if version_tuple(&release.tag) > version_tuple(VERSION) {
                 let url = if release.html_url.starts_with(
@@ -11348,6 +11815,7 @@ mod tests {
             asset_url: String::new(),
             digest: String::new(),
             html_url: "https://github.com/emilyyessheis/RCUB/releases/tag/v2.4.17".into(),
+            prerelease: false,
         };
         let expected = format!(
             "{header}\n{} Already the latest version: \
@@ -11359,6 +11827,105 @@ mod tests {
             latest_flow.finish(already_latest_footer("en", &release)),
             expected);
         assert!(!expected.contains("RCUB v"), "{expected}");
+    }
+
+
+    #[test]
+    fn hotfix_manifest_channel_and_prerelease_pick() {
+        let sha = "a".repeat(64);
+        let manifest = parse_hotfix_manifest(&format!(
+            r#"{{"hotfixes":[
+              {{"id":"hf1","min_core_version":"2.4.0","channel":"stable",
+                "files":[{{"path":"compats/hikka/loader.py","sha256":"{sha}"}}]}},
+              {{"id":"hf2","min_core_version":"2.4.30",
+                "files":[{{"path":"sidecar.py","sha256":"{sha}"}},
+                         {{"path":"../evil.py","sha256":"{sha}"}},
+                         {{"path":"compats/mcub/inline.py","sha256":"short"}}]}}
+            ]}}"#));
+        // Unsafe path and short hash entries are dropped.
+        assert_eq!(manifest.len(), 2);
+        assert_eq!(manifest[1].files.len(), 1);
+        assert_eq!(manifest[1].channel, "fast");
+        // Fast applies the newest; stable waits for promotion.
+        assert!(matches!(
+            select_hotfix(&manifest, "fast", "", "2.4.32"),
+            HotfixDecision::Apply(h) if h.id == "hf2"));
+        assert_eq!(
+            select_hotfix(&manifest, "stable", "", "2.4.32"),
+            HotfixDecision::NotPromoted);
+        // Already applied is not re-downloaded.
+        assert_eq!(
+            select_hotfix(&manifest, "fast", "hf2", "2.4.32"),
+            HotfixDecision::AlreadyApplied);
+        // min_core_version above the running core blocks apply.
+        assert_eq!(
+            select_hotfix(&manifest, "fast", "", "2.4.29"),
+            HotfixDecision::NeedsCore("2.4.30".into()));
+        // promoted: true counts as stable.
+        let promoted = parse_hotfix_manifest(&format!(
+            r#"{{"id":"hf3","promoted":true,"min_core_version":"2.4.0",
+                "files":[{{"path":"heroku/utils.py","sha256":"{sha}"}}]}}"#));
+        assert!(matches!(
+            select_hotfix(&promoted, "stable", "", "2.4.32"),
+            HotfixDecision::Apply(h) if h.id == "hf3"));
+        // Target mapping + traversal rejection.
+        assert_eq!(hotfix_target("sidecar.py").as_deref(),
+                   Some(".rcub_sidecar.py"));
+        assert_eq!(hotfix_target("hikka/loader.py").as_deref(),
+                   Some("compats/hikka/loader.py"));
+        assert_eq!(hotfix_target("compats/hikka/loader.py").as_deref(),
+                   Some("compats/hikka/loader.py"));
+        assert!(hotfix_target("../config.json").is_none());
+        assert!(hotfix_target("compats/hikka/../../config.py").is_none());
+        assert!(hotfix_target("/etc/passwd.py").is_none());
+        assert!(hotfix_target("compats/hikka/loader.txt").is_none());
+        // Hash refusal: install verifies before touching live
+        // files (fetch itself is not exercised here).
+        assert_ne!(sha256_hex(b"real"), sha);
+        // Channel default + fast.
+        assert_eq!(update_channel(&Json::Obj(vec![])), "stable");
+        assert_eq!(update_channel(&Json::parse(
+            r#"{"update_channel":"fast"}"#).unwrap()), "fast");
+        assert_eq!(update_channel(&Json::parse(
+            r#"{"update_channel":"beta"}"#).unwrap()), "stable");
+        // Prerelease pick: fast takes newest incl. prerelease,
+        // stable skips prereleases, nothing newer -> None.
+        let mk = |tag: &str, pre: bool| ReleaseInfo {
+            tag: tag.into(),
+            asset_url: format!(
+                "https://github.com/emilyyessheis/RCUB/releases/download/{tag}/RCUB-arm64.tar.gz"),
+            digest: String::new(),
+            html_url: String::new(),
+            prerelease: pre,
+        };
+        let releases = vec![
+            mk("v2.4.33-fast.1", true),
+            mk("v2.4.32", false),
+            mk("v2.4.31", false),
+        ];
+        assert_eq!(
+            pick_release_for_channel(&releases, "fast", "2.4.32")
+                .map(|r| r.tag),
+            Some("v2.4.33-fast.1".into()));
+        assert_eq!(
+            pick_release_for_channel(&releases, "stable", "2.4.32"),
+            None);
+        assert_eq!(
+            pick_release_for_channel(&releases, "stable", "2.4.31")
+                .map(|r| r.tag),
+            Some("v2.4.32".into()));
+        // Releases list parsing skips drafts.
+        let list = parse_releases_json(
+            r#"[{"tag_name":"v2.4.33-fast.1","prerelease":true,"draft":false,
+                 "assets":[{"name":"RCUB-arm64.tar.gz",
+                   "browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v2.4.33-fast.1/RCUB-arm64.tar.gz",
+                   "digest":"sha256:abc"}]},
+                {"tag_name":"v9.9.9","prerelease":true,"draft":true,
+                 "assets":[{"name":"RCUB-arm64.tar.gz",
+                   "browser_download_url":"https://github.com/emilyyessheis/RCUB/releases/download/v9.9.9/RCUB-arm64.tar.gz"}]}]"#,
+            "RCUB-arm64.tar.gz");
+        assert_eq!(list.len(), 1);
+        assert!(list[0].prerelease);
     }
 
     #[test]

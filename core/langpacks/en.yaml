@@ -194,6 +194,10 @@ kernel:
   <blockquote>Error:</blockquote>
   <pre>{raw_tb}</pre>'
   open_inline_form: <i><b>Open inline form...</b></i>
+  update_channel_title: 'Update channel'
+  update_channel_text: '<b>Stable</b> — updates after checking.\n<b>Fast</b> — hotfixes and new versions as soon as they are ready.'
+  update_channel_saved: 'Update channel: <b>{channel}</b>'
+  update_channel_plain: 'Pick a channel: <code>{prefix}updatecfg stable</code> or <code>{prefix}updatecfg fast</code>'
 tr:
   loading: Translating...
   no_args: No args

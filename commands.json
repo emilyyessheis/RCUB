@@ -547,6 +547,13 @@
  },
  {
   "module": "updates",
+  "name": "updatecfg",
+  "channel": "command",
+  "doc_en": "choose update channel [stable|fast]",
+  "doc_ru": "выбpaть кaнaл oбнoвлeний [stable|fast]"
+ },
+ {
+  "module": "updates",
   "name": "stop",
   "channel": "command",
   "doc_en": "stop userbot",

@@ -183,6 +183,10 @@ kernel:
 
     <blockquote>Oшибки:</blockquote> <pre>{raw_tb}</pre>'
   open_inline_form: <i><b>Oткpывaю инлaйн фopмy...</b></i>
+  update_channel_title: 'Канал обновлений'
+  update_channel_text: '<b>Stable</b> — обновления после проверки.\n<b>Fast</b> — хотфиксы и новые версии сразу, как готовы.'
+  update_channel_saved: 'Канал обновлений: <b>{channel}</b>'
+  update_channel_plain: 'Выбери канал: <code>{prefix}updatecfg stable</code> или <code>{prefix}updatecfg fast</code>'
 tr:
   loading: Пepeвoжy...
   no_args: No args

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.32";
+const VERSION: &str = "2.4.33";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -3577,8 +3577,31 @@ async fn handle(client: Client, msg: Message, st: Arc<State>, edited: bool, dedu
         }
         _ => {}
     }
+    if name == "updatecfg" {
+        let arg = args.trim().to_lowercase();
+        if matches!(arg.as_str(), "stable" | "fast") {
+            set_update_channel(&arg);
+            edit(&msg, &updch_saved_text(&lang, &arg)).await;
+        } else if arg.is_empty() {
+            updch_form_cmd(&client, &msg, &st, &name, &args,
+                &prefix, &lang, false).await;
+        } else {
+            edit(&msg, &updch_plain_text(&lang, &prefix)).await;
+        }
+        if let Ok(c) = load_config() {
+            *st.cfg.lock().await = c;
+        }
+        return;
+    }
     if matches!(name.as_str(), "update" | "updates" | "checkupdate") {
-        update_cmd_main(&msg, &name, &args, &prefix, &lang).await;
+        if update_channel().is_none() {
+            // First run: pick Stable/Fast on the form, then the
+            // callback continues this very update.
+            updch_form_cmd(&client, &msg, &st, &name, &args,
+                &prefix, &lang, true).await;
+        } else {
+            update_cmd_main(&msg, &name, &args, &prefix, &lang).await;
+        }
         if let Ok(c) = load_config() {
             *st.cfg.lock().await = c;
         }
@@ -4715,6 +4738,175 @@ fn write_update_restart_context(chat_id: i64, msg_id: i32, checklist_html: &str)
         "restart.tmp", format!("{chat_id},{msg_id},{ts:.3},update"));
 }
 
+
+// ------------------------------------------------------- update channel
+// Stable/Fast update channels: config.json "update_channel":
+// "stable" | "fast"; absent = not configured. First .update with
+// no channel opens the choice form and continues the update with
+// the picked channel; .updatecfg reopens the same form any time.
+fn update_channel() -> Option<&'static str> {
+    match read_config_value().get("update_channel")
+        .and_then(Json::as_str)
+    {
+        Some("stable") => Some("stable"),
+        Some("fast") => Some("fast"),
+        _ => None,
+    }
+}
+
+fn set_update_channel(channel: &str) {
+    let mut cfg = read_config_value();
+    cfg["update_channel"] = json!(channel);
+    let _ = write_config_value(&cfg);
+}
+
+fn updch_str(lang: &str, key: &str, vars: &[(&str, &str)]) -> String {
+    loader::loader_section_str(lang, "kernel", key, vars)
+}
+
+fn updch_header() -> String {
+    format!(
+        "{} <a href=\"https://github.com/emilyyessheis/RCUB\">RCUB</a>",
+        tg("5253464392850221514", "🔃"))
+}
+
+/// (text, keyboard) of the channel-choice form. `token` ties the
+/// buttons to the pending request (continue-update vs cfg-only);
+/// the current channel button is marked with ✅.
+fn updch_screen(lang: &str, current: Option<&str>, token: &str)
+    -> (String, inline::InlineKeyboard)
+{
+    let mark = |ch: &str| if current == Some(ch) { "✅ " } else { "" };
+    let text = format!(
+        "{}\n<b>{}</b>\n{}",
+        updch_header(),
+        updch_str(lang, "update_channel_title", &[]),
+        updch_str(lang, "update_channel_text", &[]),
+    );
+    let kb = kb_rows(vec![vec![
+        btn(&format!("{}Stable", mark("stable")),
+            &format!("updch_{token}_stable"), "success"),
+        btn(&format!("{}Fast", mark("fast")),
+            &format!("updch_{token}_fast"), "primary"),
+    ]]);
+    (text, kb)
+}
+
+fn updch_saved_text(lang: &str, channel: &str) -> String {
+    let name = if channel == "fast" { "Fast" } else { "Stable" };
+    format!(
+        "{}\n{}",
+        updch_header(),
+        updch_str(lang, "update_channel_saved", &[("channel", name)]),
+    )
+}
+
+fn updch_plain_text(lang: &str, prefix: &str) -> String {
+    format!(
+        "{}\n<b>{}</b>\n{}\n{}",
+        updch_header(),
+        updch_str(lang, "update_channel_title", &[]),
+        updch_str(lang, "update_channel_text", &[]),
+        updch_str(lang, "update_channel_plain", &[("prefix", prefix)]),
+    )
+}
+
+/// A channel choice waiting on the form buttons. `continue_update`
+/// carries the original .update command so picking a channel from
+/// the first-run form proceeds straight into the update flow.
+struct PendingUpdch {
+    msg: Message,
+    name: String,
+    args: String,
+    prefix: String,
+    lang: String,
+    continue_update: bool,
+}
+
+static UPDCH_PENDING: std::sync::Mutex<
+    Option<HashMap<String, PendingUpdch>>> =
+    std::sync::Mutex::new(None);
+static UPDCH_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn updch_pending_insert(pending: PendingUpdch) -> String {
+    let n = UPDCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("{n:x}");
+    UPDCH_PENDING.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(token.clone(), pending);
+    token
+}
+
+fn updch_pending_take(token: &str) -> Option<PendingUpdch> {
+    UPDCH_PENDING.lock().unwrap_or_else(|e| e.into_inner())
+        .as_mut().and_then(|map| map.remove(token))
+}
+
+/// Parse updch_<token>_<channel> callback data.
+fn updch_parse(data: &str) -> Option<(String, &'static str)> {
+    let rest = data.strip_prefix("updch_")?;
+    let (token, channel) = rest.rsplit_once('_')?;
+    let channel = match channel {
+        "stable" => "stable",
+        "fast" => "fast",
+        _ => return None,
+    };
+    if token.is_empty() {
+        return None;
+    }
+    Some((token.to_string(), channel))
+}
+
+/// Open the channel-choice form. Without an inline bot (or when
+/// the form cannot be delivered) the command message becomes the
+/// plain fallback telling how to pick by text.
+async fn updch_form_cmd(
+    client: &Client,
+    msg: &Message,
+    st: &Arc<State>,
+    name: &str,
+    args: &str,
+    prefix: &str,
+    lang: &str,
+    continue_update: bool,
+) {
+    if bot_username(st).await.is_none() {
+        edit(msg, &updch_plain_text(lang, prefix)).await;
+        return;
+    }
+    let token = updch_pending_insert(PendingUpdch {
+        msg: msg.clone(),
+        name: name.to_string(),
+        args: args.to_string(),
+        prefix: prefix.to_string(),
+        lang: lang.to_string(),
+        continue_update,
+    });
+    let (text, kb) = updch_screen(lang, update_channel(), &token);
+    let mut session = inline::FormSession::new(text)
+        .with_owner(st.ctx.owner_id())
+        .with_allow(inline::AllowUser::only(st.ctx.owner_id()))
+        .with_ttl(900)
+        .with_keyboard(kb);
+    session.data = json!({"system": "update_channel"});
+    let chat_id = msg.peer_id().bot_api_dialog_id().unwrap_or(0);
+    let (delivery, _form_id) = send_form_delivery(
+        client, st, chat_id, session, None, false, true, false,
+    ).await;
+    if delivery == FormDelivery::Failed {
+        updch_pending_take(&token);
+        edit(msg, &updch_plain_text(lang, prefix)).await;
+        return;
+    }
+    if !continue_update && api_gate("DeleteMessages").is_ok() {
+        // cfg-style: the form replaces the command message. For a
+        // pending .update the command message stays: the update
+        // flow edits it with its progress stages.
+        let _ = msg.delete().await;
+    }
+}
+
 /// .update / .updates / .checkupdate with a live process: the
 /// blocking system handler runs in spawn_blocking and emits every
 /// real stage (checking -> downloading -> SHA256 -> unpacking ->
@@ -5332,6 +5524,9 @@ async fn async_main() -> R<()> {
                     }
                 });
             }
+            // Fast channel: prefetch the next core asset in the
+            // background so .update only applies + restarts.
+            system::start_fast_prefetch_loop();
             // log_bot.py update_check_loop: every 60 s, only in a
             // git checkout; notify once per newest SHA.
             let (lc, sess, lang2, prefix2) =
@@ -19288,6 +19483,28 @@ async fn handle_new_callback(
         }
     };
 
+    if data.starts_with("updch_") {
+        if let Some((token, channel)) = updch_parse(data) {
+            set_update_channel(channel);
+            reload_cfg(st).await;
+            edit(updch_saved_text(lang, channel),
+                inline::InlineKeyboard::new()).await;
+            answer(None, false).await;
+            if let Some(pending) = updch_pending_take(&token) {
+                if pending.continue_update {
+                    tokio::spawn(async move {
+                        update_cmd_main(&pending.msg, &pending.name,
+                            &pending.args, &pending.prefix,
+                            &pending.lang).await;
+                    });
+                }
+            }
+        } else {
+            answer(None, false).await;
+        }
+        return;
+    }
+
     if data.starts_with("inst_") {
         if let Some((text, kb)) =
             installation_screen(data, lang, st.ctx.owner_id(), st.ctx.premium())
@@ -22404,6 +22621,15 @@ async fn handle_inline_event(token: &str, st: &Arc<State>, ev: inline::InlineEve
                 handle_new_callback(&bot, st, &cb, &prefix, &lang).await;
                 return;
             }
+            if cb.data.starts_with("updch_") {
+                if role != "owner" {
+                    let _ = bot.answer_callback_query(&cb.id,
+                        Some(if ru { "🚫 Нет доступа" } else { "🚫 No access" }), true).await;
+                    return;
+                }
+                handle_new_callback(&bot, st, &cb, &prefix, &lang).await;
+                return;
+            }
             if cb.data.starts_with("cfg_")
                 || cb.data.starts_with("catalog_")
                 || cb.data.starts_with("dlm_")
@@ -23422,6 +23648,25 @@ mod integrator_tests {
                    TermFormNext::Fallback);
         assert_eq!(term_form_next(FormDelivery::PlainFallback, false),
                    TermFormNext::BindLater);
+    }
+
+    #[test]
+    fn updch_screen_and_parse() {
+        let (text, kb) = updch_screen("en", Some("fast"), "a1");
+        assert!(text.contains("tg://emoji?id=5253464392850221514"));
+        let rows = format!("{kb:?}");
+        assert!(rows.contains("updch_a1_stable"), "{rows}");
+        assert!(rows.contains("updch_a1_fast"), "{rows}");
+        assert!(rows.contains("✅ Fast"), "{rows}");
+        assert!(rows.contains("Success"), "{rows}");
+        assert!(rows.contains("Primary"), "{rows}");
+        assert_eq!(updch_parse("updch_a1_stable"),
+            Some(("a1".to_string(), "stable")));
+        assert_eq!(updch_parse("updch_0_fast"),
+            Some(("0".to_string(), "fast")));
+        assert_eq!(updch_parse("updch__fast"), None);
+        assert_eq!(updch_parse("updch_a1_beta"), None);
+        assert_eq!(updch_parse("cfg_menu"), None);
     }
 
     #[test]

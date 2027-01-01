@@ -196,6 +196,8 @@ pub struct PyModules {
     event_types: Arc<RwLock<Vec<String>>>,
     handler: Arc<RwLock<Option<ActionHandler>>>,
     meta_fp: Arc<RwLock<String>>,
+    base_dir: PathBuf,
+    hotfix_restarting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Inner {
@@ -276,8 +278,17 @@ impl PyModules {
             event_types: Arc::new(RwLock::new(Vec::new())),
             handler: Arc::new(RwLock::new(handler)),
             meta_fp: Arc::new(RwLock::new(String::new())),
+            base_dir: base_dir.clone(),
+            hotfix_restarting: Arc::new(
+                std::sync::atomic::AtomicBool::new(false)),
         };
         this.load_all().await?;
+        // A hotfix applied just before a core restart: the overlay
+        // is already synced; clear the pending marker if the
+        // sidecar answers, roll back if it does not.
+        if hotfix_pending(&this.base_dir) {
+            this.finish_pending_hotfix().await;
+        }
         Ok(this)
     }
 
@@ -880,7 +891,54 @@ impl PyModules {
         }
     }
 
+
+    /// Restart only the sidecar (hotfix application): respawn,
+    /// reload modules, ping. Core process and Telegram session
+    /// stay up.
+    pub async fn restart_sidecar(&self) -> Result<(), String> {
+        self.respawn_force().await?;
+        self.load_all().await?;
+        if self.ping().await {
+            Ok(())
+        } else {
+            Err("sidecar did not answer ping after restart".into())
+        }
+    }
+
+    /// Pending hotfix marker (written by system.rs .update):
+    /// restart the sidecar onto the overlay; if it does not come
+    /// up, restore the backed-up files, drop the overlay and
+    /// restart onto the embedded generation.
+    async fn finish_pending_hotfix(&self) {
+        use std::sync::atomic::Ordering;
+        if self.hotfix_restarting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let marker = self.base_dir.join(".rcub_hotfix").join("pending");
+        let result = self.restart_sidecar().await;
+        match result {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&marker);
+                eprintln!("[hotfix] sidecar restarted on hotfix overlay");
+            }
+            Err(e) => {
+                eprintln!("[hotfix] sidecar failed on hotfix ({e}); rolling back");
+                rollback_hotfix_overlay(&self.base_dir);
+                let _ = std::fs::remove_file(&marker);
+                if let Err(e2) = self.restart_sidecar().await {
+                    eprintln!("[hotfix] rollback restart failed: {e2}");
+                }
+            }
+        }
+        self.hotfix_restarting.store(false, Ordering::SeqCst);
+    }
+
     async fn request(&self, req: &Value, timeout: Duration) -> Result<Value, String> {
+        if hotfix_pending(&self.base_dir)
+            && !self.hotfix_restarting.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            Box::pin(self.finish_pending_hotfix()).await;
+        }
         let handler = self.handler.read().ok().and_then(|h| h.clone());
         let first = {
             let mut inner = self.inner.lock().await;
@@ -1029,7 +1087,101 @@ fn sync_sidecar_files(base_dir: &Path) -> Result<PathBuf, String> {
         }
         let _ = std::fs::write(&stamp_path, &stamp);
     }
+    // Hotfix overlay wins over the embedded generation: files
+    // verified against the applied manifest hashes are copied
+    // over the synced embedded copies. A hash mismatch means a
+    // torn/foreign overlay -- ignore it, embedded stays.
+    apply_hotfix_overlay(base_dir);
     Ok(modules_dir)
+}
+
+/// `.rcub_hotfix/state.json` written by system.rs when a hotfix
+/// is applied: {"id": ..., "files": [{"target": "compats/hikka/
+/// loader.py"|".rcub_sidecar.py", "sha256": ...}]} with the file
+/// bodies under `.rcub_hotfix/files/<target>` and the previous
+/// generation under `.rcub_hotfix/backup/<target>`.
+fn hotfix_state(base_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(
+        base_dir.join(".rcub_hotfix").join("state.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn hotfix_pending(base_dir: &Path) -> bool {
+    base_dir.join(".rcub_hotfix").join("pending").exists()
+}
+
+fn hotfix_target_ok(target: &str) -> bool {
+    target == ".rcub_sidecar.py"
+        || (target.starts_with("compats/")
+            && target.ends_with(".py")
+            && !target.contains("..")
+            && !target.contains('\\'))
+}
+
+fn apply_hotfix_overlay(base_dir: &Path) {
+    let Some(state) = hotfix_state(base_dir) else { return };
+    let Some(files) = state.get("files").and_then(Value::as_array) else {
+        return;
+    };
+    for f in files {
+        let (Some(target), Some(sha)) = (
+            f.get("target").and_then(Value::as_str),
+            f.get("sha256").and_then(Value::as_str),
+        ) else { continue };
+        if !hotfix_target_ok(target) {
+            eprintln!("[hotfix] ignoring unsafe target {target}");
+            continue;
+        }
+        let src = base_dir.join(".rcub_hotfix").join("files").join(target);
+        let Ok(bytes) = std::fs::read(&src) else { continue };
+        if crate::system::sha256_hex(&bytes) != sha.to_ascii_lowercase() {
+            eprintln!("[hotfix] overlay hash mismatch for {target}; skipped");
+            continue;
+        }
+        let dst = base_dir.join(target);
+        if std::fs::read(&dst).ok().as_deref() == Some(bytes.as_slice()) {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&dst, &bytes).is_ok() {
+            eprintln!("[hotfix] overlay applied: {target}");
+        }
+    }
+}
+
+/// Restore backed-up pre-hotfix files and drop the overlay, so
+/// the next sync returns to the embedded generation.
+fn rollback_hotfix_overlay(base_dir: &Path) {
+    let root = base_dir.join(".rcub_hotfix");
+    if let Some(state) = hotfix_state(base_dir) {
+        if let Some(files) = state.get("files").and_then(Value::as_array) {
+            for f in files {
+                let Some(target) = f.get("target").and_then(Value::as_str)
+                else { continue };
+                if !hotfix_target_ok(target) {
+                    continue;
+                }
+                let backup = root.join("backup").join(target);
+                let dst = base_dir.join(target);
+                if backup.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::copy(&backup, &dst);
+                } else {
+                    // File did not exist before the hotfix.
+                    let _ = std::fs::remove_file(&dst);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(root.join("files"));
+    let _ = std::fs::remove_file(root.join("state.json"));
+    // Embedded generation re-syncs on the next respawn; force it
+    // by dropping the stamp.
+    let _ = std::fs::remove_file(base_dir.join(".rcub_sidecar.stamp"));
 }
 
 fn resolve_modules_dir(base: &Path) -> PathBuf {
@@ -1723,7 +1875,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.32"
+_VERSION = "2.4.33"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8372,7 +8524,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.32"})
+        url, headers={"User-Agent": "RCUB/2.4.33"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)

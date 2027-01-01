@@ -807,3 +807,11 @@ Startup (device was Kernel 1.35 s / Modules 3.91 s, MCUB 0.94/1.22):
   [boot] phase breakdown always.
 - Inline: spawned form answers, 4s+4s rich/plain budgets,
   5s curl budget for answer calls.
+
+## Round 2027-01-01e: update channels (2.4.33)
+
+- Stable/Fast channels: first .update inline form, .updatecfg,
+  langpack strings, colored buttons.
+- Hotfixes from hotfixes branch: manifest + sha256 + min core,
+  sidecar-only restart, rollback, promotion for Stable.
+- Fast core: prerelease installs, background prefetch cache.

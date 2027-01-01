@@ -1,6 +1,6 @@
 [package]
 name = "rcub"
-version = "2.4.32"
+version = "2.4.33"
 edition = "2021"
 rust-version = "1.89"
 authors = ["@buthot"]

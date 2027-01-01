@@ -183,6 +183,10 @@ kernel:
 
     <blockquote>Помилки:</blockquote> <pre>{raw_tb}</pre>'
   open_inline_form: <i><b>Відкриваю інлайн форму...</b></i>
+  update_channel_title: 'Канал оновлень'
+  update_channel_text: '<b>Stable</b> — оновлення після перевірки.\n<b>Fast</b> — хотфікси та нові версії одразу, як готові.'
+  update_channel_saved: 'Канал оновлень: <b>{channel}</b>'
+  update_channel_plain: 'Обери канал: <code>{prefix}updatecfg stable</code> або <code>{prefix}updatecfg fast</code>'
 tr:
   loading: Перекладаю...
   no_args: No args

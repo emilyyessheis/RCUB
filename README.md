@@ -8,7 +8,7 @@
 
 Author: **@buthot**
 
-[![Version](https://img.shields.io/badge/version-2.4.32-blue)](https://github.com/emilyyessheis/RCUB/releases)
+[![Version](https://img.shields.io/badge/version-2.4.33-blue)](https://github.com/emilyyessheis/RCUB/releases)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 </div>
@@ -22,6 +22,20 @@ per-framework compat layers.
 > config, expect bugs, and report them with logs. Run exactly **one**
 > copy per account / inline bot — a second poller steals inline updates
 > and breaks forms (`409 Conflict`).
+
+## What's new in 2.4.33
+
+- **Update channels: Stable / Fast.** First `.update` asks
+  with an inline form (colored buttons, langpack text);
+  `.updatecfg` switches anytime.
+- **Hotfixes without a core restart**: Python-side fixes
+  (compats/sidecar) ship from the `hotfixes` branch with a
+  hashed manifest, apply on `.update` with sidecar-only
+  restart and automatic rollback. Fast gets them instantly,
+  Stable after promotion. See HOTFIXES.md.
+- **Fast core updates**: pre-release builds install on the
+  Fast channel, prefetched in the background so `.update`
+  only applies and restarts. Stable stays on latest.
 
 ## What's new in 2.4.32
 
