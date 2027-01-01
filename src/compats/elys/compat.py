@@ -13,5 +13,7 @@ _exec_compat_parts([
     "configurator.py",
     "inline_tl.py",
     "assets.py",
+    "qr.py",
+    "surface.py",
     "register.py",
 ])

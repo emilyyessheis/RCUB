@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.36";
+pub const VERSION: &str = "2.4.37";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -10159,7 +10159,7 @@ fn compats_text() -> String {
     // Internal surfaces, not module-framework compats: never listed.
     const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon", "tetko"];
     // Stable per src/compats/<name>/README.md; the rest are beta.
-    const STABLE: &[&str] = &["mcub", "hikka", "heroku"];
+    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "elys"];
     let names: Vec<&str> = crate::pymodules::compat_names()
         .into_iter()
         .filter(|name| !HIDDEN.contains(name))

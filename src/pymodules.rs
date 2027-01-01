@@ -502,6 +502,17 @@ impl PyModules {
         }
     }
 
+    /// Install an Ataraxia Ethene .atx package from a local file
+    /// path via the ataraxia compat (pack.install): unpacks to
+    /// modules_loaded/.ataraxia/<id>/ and writes the <id>.py shim.
+    /// Returns the sidecar reply: {ok, id, name, version, author}
+    /// or {ok: false, error}. Loading the shim is the caller's
+    /// reload, same as a normal .im.
+    pub async fn atx_install(&self, path: &str) -> Result<Value, String> {
+        let req = json!({"type": "atx_install", "path": path});
+        self.request(&req, CALL_TIMEOUT).await
+    }
+
     pub async fn watcher(
         &self,
         text: &str,
@@ -1744,8 +1755,10 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("elys/internal.py", include_str!("compats/elys/internal.py")),
     ("elys/log.py", include_str!("compats/elys/log.py")),
     ("elys/pointers.py", include_str!("compats/elys/pointers.py")),
+    ("elys/qr.py", include_str!("compats/elys/qr.py")),
     ("elys/register.py", include_str!("compats/elys/register.py")),
     ("elys/storage.py", include_str!("compats/elys/storage.py")),
+    ("elys/surface.py", include_str!("compats/elys/surface.py")),
     ("mcub/compat.py", include_str!("compats/mcub/compat.py")),
     ("mcub/inline.py", include_str!("compats/mcub/inline.py")),
     ("mcub/loader.py", include_str!("compats/mcub/loader.py")),
@@ -1876,7 +1889,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.36"
+_VERSION = "2.4.37"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -8525,7 +8538,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.36"})
+        url, headers={"User-Agent": "RCUB/2.4.37"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -15003,6 +15016,24 @@ class _ModuleDbProxy:
         self._check_write(module)
         return _DB.mark_installed(module)
 
+    # Asset channel (hikka/heroku/elys Database surface): modules
+    # call self.db.store_asset/fetch_asset/ensure_content_channel.
+    async def store_asset(self, message, *args, **kwargs):
+        return await _DB.store_asset(message, *args, **kwargs)
+
+    async def fetch_asset(self, asset_id, *args, **kwargs):
+        return await _DB.fetch_asset(asset_id, *args, **kwargs)
+
+    async def ensure_content_channel(self, *args, **kwargs):
+        return await _DB.ensure_content_channel(*args, **kwargs)
+
+    def flush(self):
+        flush = getattr(_DB, "flush", None)
+        return flush() if callable(flush) else _DB.save()
+
+    def update(self, *args, **kwargs):
+        return _DB.update(*args, **kwargs)
+
     def __getattr__(self, name):
         if name in _DB_DANGEROUS_METHODS or name.startswith("_"):
             self._deny(name)
@@ -18393,6 +18424,7 @@ class _StubFinder:
         "inline.token_obtainment utils.args utils.elys "
         "utils.entity utils.git utils.messages utils.network "
         "utils.other utils.placeholders utils.platform utils.rich "
+        "_reference_finder secure.customtl secure.patcher "
         "loaded".split())
 
 
@@ -20667,6 +20699,16 @@ def _compat_fixups(shared):
                     pass
     _wrap_framework_identity("rcub_modules.version")
     _wrap_framework_identity("rcub_modules.main")
+    # Relative-import mirrors (rcub_modules.emojis etc.) must be
+    # attributes of their parent package: `from .. import emojis`
+    # reads the attribute, not sys.modules. Later compats may
+    # recreate the parent, so re-assert after every compat load.
+    for _name, _mod in list(sys.modules.items()):
+        if _name.startswith("rcub_modules.") and "." in _name:
+            _parent_name, _, _child = _name.rpartition(".")
+            _parent = sys.modules.get(_parent_name)
+            if _parent is not None and not hasattr(_parent, _child):
+                setattr(_parent, _child, _mod)
     # Relative imports (from .. import loader) land on
     # rcub_modules.loader: it must carry every framework's loader
     # attributes (elys Database, ataraxia Screen, InlineManager),
@@ -22809,6 +22851,39 @@ async def _handle_hotaru_compat(req):
     return collector.result()
 
 
+async def _handle_atx_install(req):
+    """Rust .im/.dlm on a .atx file: install via the ataraxia
+    compat pack.install, honest error instead of a crash."""
+    path = req.get("path") or ""
+    try:
+        with open(path, "rb") as _f:
+            data = _f.read(21 * 1024 * 1024 + 1)
+    except Exception as e:
+        return {"type": "result", "ok": False,
+                "error": "cannot read package: %s" % e}
+    if len(data) > 21 * 1024 * 1024:
+        return {"type": "result", "ok": False,
+                "error": "package too large"}
+    _ensure_compats(["ataraxia"])
+    install = globals().get("_ataraxia_install_atx")
+    if install is None:
+        return {"type": "result", "ok": False,
+                "error": "ataraxia compat is not loaded"}
+    try:
+        meta = install(data)
+    except Exception as e:
+        reason = getattr(e, "reason", None)
+        detail = getattr(e, "detail", None) or str(e)
+        error = ("%s: %s" % (reason, detail)) if reason else \
+            ("%s: %s" % (type(e).__name__, e))
+        return {"type": "result", "ok": False, "error": error}
+    return {"type": "result", "ok": True,
+            "id": str(getattr(meta, "id", "") or ""),
+            "name": str(getattr(meta, "name", "") or ""),
+            "version": str(getattr(meta, "version", "") or ""),
+            "author": str(getattr(meta, "author", "") or "")}
+
+
 def _detect_framework(path):
     """Framework of a user module by its imports (man type line):
     hotaru/ataraxia/elys/heroku/hikka, else mcub.
@@ -24626,6 +24701,8 @@ async def _main():
                 _send(await _handle_command(req))
             elif req_type == "hotaru_compat":
                 _send(await _handle_hotaru_compat(req))
+            elif req_type == "atx_install":
+                _send(await _handle_atx_install(req))
             elif req_type == "watcher":
                 _send(await _handle_watcher(req))
             elif req_type == "event":

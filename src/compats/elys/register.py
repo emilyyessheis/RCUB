@@ -370,3 +370,4 @@ def register_elys_compat(shared):
     shared["elys.emojis"] = emojis_mod
     shared["elys.pointers"] = pointers_mod
     shared["elys.log"] = log_mod
+    _elys_surface_fill()

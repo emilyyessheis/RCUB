@@ -18,18 +18,6 @@ def _configurator_attrs():
     }
 
 
-def _qr_attrs():
-    class DataOverflowError(Exception):
-        pass
-
-    class QRCode:
-        def __init__(self, *args, **kwargs):
-            raise NotImplementedError(
-                "elys.qr.QRCode is not implemented in RCUB compat "
-                "(QR login is Rust-owned)")
-
-    return {"QRCode": QRCode, "DataOverflowError": DataOverflowError}
-
 
 def _mcub_compat_attrs():
     """MCUB modules are native in RCUB, so the elys-side adapter

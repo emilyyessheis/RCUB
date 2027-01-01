@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.36";
+const VERSION: &str = "2.4.37";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -2860,12 +2860,145 @@ fn wipe_module_data(names: &[String]) {
     }
 }
 
+
+/// Ataraxia Ethene .atx package install (.im reply / .im URL /
+/// .dlm URL): sidecar pack.install unpacks into
+/// modules_loaded/.ataraxia/<id>/ + <id>.py shim, then the shim
+/// loads through the normal reload like a plain .py module.
+/// Owner command is the consent, same as .im on a .py file.
+async fn install_atx_file(
+    st: &Arc<State>,
+    path: &std::path::Path,
+    prefix: &str,
+    lang: &str,
+    source_url: Option<&str>,
+) -> Result<InstallOutcome, String> {
+    let fail = |error: &str| -> String {
+        format!("{} <b>{}</b>\n<code>{}</code>",
+            tg("5388785832956016892", "❌"),
+            if lang == "ru" {
+                "Не удалось установить .atx пакет"
+            } else {
+                "Failed to install .atx package"
+            },
+            esc(&error.chars().take(500).collect::<String>()))
+    };
+    let Some(py) = &st.py else {
+        return Err(fail("Python sidecar is not running"));
+    };
+    let before_errors = py.load_errors();
+    let resp = py.atx_install(&path.to_string_lossy()).await
+        .map_err(|e| fail(&e))?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let error = resp.get("error").and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        return Err(fail(error));
+    }
+    let id = resp.get("id").and_then(|v| v.as_str())
+        .unwrap_or("").to_string();
+    let dir = ensure_modules_dir();
+    let shim_path = dir.join(format!("{id}.py"));
+    let package_dir = dir.join(".ataraxia").join(&id);
+    let cleanup = |dir: &std::path::Path| {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.py")));
+        let _ = std::fs::remove_dir_all(
+            dir.join(".ataraxia").join(&id));
+    };
+    if !loader::valid_stem(&id) {
+        cleanup(&dir);
+        return Err(fail(&format!("invalid module id {id}")));
+    }
+    if system::SYSTEM_MODULES.iter().any(|m| m.eq_ignore_ascii_case(&id))
+        && loader_cfg_bool("loader_protect_system")
+    {
+        cleanup(&dir);
+        return Err(loader::loader_str(
+            lang, "system_module_install_attempt",
+            &[("module_name", &id)]));
+    }
+    let shim = std::fs::read_to_string(&shim_path)
+        .unwrap_or_default();
+    let failure = match py.reload().await {
+        Ok(_) => install_failure(st, &id, &shim, &before_errors),
+        Err(e) => Some(InstallFailure::Failed(e)),
+    };
+    if let Some(fail_kind) = failure {
+        let mut log = loader::InstallLog::new(lang);
+        log.add_key("log_install_error",
+                    &[("error", &fail_kind.message())]);
+        let text = fail_kind.render(&mut log, prefix, false);
+        cleanup(&dir);
+        let _ = py.reload().await;
+        sync_man_meta(st);
+        return Err(text);
+    }
+    let _ = package_dir;
+    sync_man_meta(st);
+    let commands = commands_with_docs(st, &id, &shim, lang);
+    let source_link = match source_url {
+        Some(url) => {
+            store_module_source(&id, Some(url));
+            source_link_text(url)
+        }
+        None => module_source_url(&id)
+            .map(|url| source_link_text(&url)).unwrap_or_default(),
+    };
+    let loaded = module_loaded_text(
+        st, &id, &shim, prefix, lang, &commands,
+        st.inline_shared.bot_username().as_deref().unwrap_or("bot"),
+        &source_link, None);
+    Ok(InstallOutcome {
+        text: loaded.text,
+        banner: loaded.banner,
+        stem: id,
+        display_name: loaded.display_name,
+    })
+}
+
+/// Download a .atx by URL and install it (shared .im/.dlm path).
+async fn install_atx_url(
+    st: &Arc<State>,
+    url: &str,
+    prefix: &str,
+    lang: &str,
+) -> Result<InstallOutcome, String> {
+    let result = loader::fetch_https(url, 20 * 1024 * 1024, 60).await
+        .map_err(|e| format!("{} <b>{}</b> <code>{}</code>",
+            tg("5388785832956016892", "❌"),
+            if lang == "ru" { "Не удалось скачать .atx" }
+            else { "Failed to download .atx" },
+            esc(&e.to_string().chars().take(200).collect::<String>())))?;
+    let dir = ensure_modules_dir();
+    let temp = dir.join(format!("_atx_tmp_{}.atx",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos()).unwrap_or(0)));
+    std::fs::write(&temp, &result.body)
+        .map_err(|e| e.to_string())?;
+    let outcome = install_atx_file(st, &temp, prefix, lang,
+                                   Some(url)).await;
+    let _ = std::fs::remove_file(&temp);
+    outcome
+}
+
 /// loader `.iload` (+im/loadmod/lm): reply .py / URL -> install core
 /// with the original Install Log, progress and final design.
 async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, prefix: &str, lang: &str) {
     let arg = args.trim();
     let lower_arg = arg.to_lowercase();
     if lower_arg.starts_with("https://") || lower_arg.starts_with("http://") {
+        if loader::is_atx_url(arg) {
+            let _guard = st.install_lock.lock().await;
+            match install_atx_url(st, arg, prefix, lang).await {
+                Ok(outcome) => {
+                    edit_install_outcome(client, msg, st, &outcome).await;
+                }
+                Err(text) => {
+                    edit(msg, &loader::truncate_html(&text, 4000)).await;
+                }
+            }
+            return;
+        }
         let clean = lower_arg.split(['?', '#']).next().unwrap_or(&lower_arg);
         let cmd = if clean.ends_with(".hbk") { Some("hbackup") }
             else if loader::is_archive_url(arg)
@@ -2926,6 +3059,54 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
     };
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or("").to_string();
     let lower = base.to_lowercase();
+    // Ataraxia Ethene package: .atx installs via the ataraxia
+    // compat pack.install, then loads like a normal module.
+    if loader::is_atx_name(&base) {
+        if file_size > 20 * 1024 * 1024 {
+            edit(msg, &format!("{} <b>{}</b>",
+                tg("5388785832956016892", "❌"),
+                if lang == "ru" { ".atx пакет слишком большой" }
+                else { ".atx package too large" })).await;
+            return;
+        }
+        let _guard = st.install_lock.lock().await;
+        let dir = ensure_modules_dir();
+        let temp = dir.join(format!("_atx_tmp_{}.atx",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos()).unwrap_or(0)));
+        match download_message_media_resilient(client, &reply, &temp).await {
+            Ok(true) => {
+                let outcome = install_atx_file(
+                    st, &temp, prefix, lang, None).await;
+                let _ = std::fs::remove_file(&temp);
+                match outcome {
+                    Ok(outcome) => {
+                        edit_install_outcome(
+                            client, msg, st, &outcome).await;
+                    }
+                    Err(text) => {
+                        edit(msg, &loader::truncate_html(&text, 4000))
+                            .await;
+                    }
+                }
+            }
+            other => {
+                let err = match other {
+                    Err(e) => e,
+                    _ => "no media".into(),
+                };
+                let _ = std::fs::remove_file(&temp);
+                edit(msg, &format!("{} <b>{}</b> <code>{}</code>",
+                    tg("5388785832956016892", "❌"),
+                    if lang == "ru" { "Не удалось скачать .atx" }
+                    else { "Failed to download .atx" },
+                    esc(&err.chars().take(200).collect::<String>())))
+                    .await;
+            }
+        }
+        return;
+    }
     // Hotaru packages: .hmod/.hkernel install and .hbk restore go
     // through the loader Hotaru compat (Capability Consent etc.),
     // never through a HotaruMCUB user module.
@@ -19296,6 +19477,18 @@ async fn dlm_cmd_main(
         } else {
             target.clone()
         };
+        if loader::is_atx_url(&url) && !send_only {
+            let _guard = st.install_lock.lock().await;
+            match install_atx_url(st, &url, prefix, lang).await {
+                Ok(outcome) => {
+                    edit_install_outcome(client, msg, st, &outcome).await;
+                }
+                Err(text) => {
+                    edit(msg, &loader::truncate_html(&text, 4000)).await;
+                }
+            }
+            return;
+        }
         if loader::is_archive_url(&url) && !send_only {
             // Archive pack: Hotaru compat installer (MCUB archive
             // pack loader is not ported; compat rejects non-Hotaru).

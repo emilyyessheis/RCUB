@@ -1315,6 +1315,20 @@ pub fn stem_from_url(url: &str) -> String {
     };
     sanitize_stem(&stem).unwrap_or(stem)
 }
+/// Ataraxia Ethene package (.atx): file name or URL path ends
+/// with .atx (query/fragment ignored for URLs). A bare ".atx"
+/// with no stem is not a package name.
+pub fn is_atx_name(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let lower = base.to_lowercase();
+    lower.len() > 4 && lower.ends_with(".atx")
+}
+
+pub fn is_atx_url(url: &str) -> bool {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    is_atx_name(clean)
+}
+
 pub fn is_archive_url(url: &str) -> bool {
     let clean = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
     [".zip", ".tar.gz", ".tgz", ".tar", ".tar.zst", ".zst"]
@@ -1936,6 +1950,15 @@ mod tests {
 
     #[test]
     fn stems_and_repo_list() {
+        assert!(is_atx_name("reg_date.atx"));
+        assert!(is_atx_name("REG_DATE.ATX"));
+        assert!(is_atx_name("a/b/mod.atx"));
+        assert!(!is_atx_name(".atx"));
+        assert!(!is_atx_name("mod.py"));
+        assert!(!is_atx_name("mod.atx.py"));
+        assert!(is_atx_url("https://x.dev/m/reg_date.atx?dl=1"));
+        assert!(is_atx_url("https://x.dev/reg_date.atx#frag"));
+        assert!(!is_atx_url("https://x.dev/reg_date.py?f=.atx"));
         assert!(valid_stem("EmyShotGPT"));
         assert!(!valid_stem("_foo"));
         assert!(!valid_stem("123"));
