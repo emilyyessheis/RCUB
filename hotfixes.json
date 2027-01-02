@@ -1,13 +1,17 @@
 {
   "hotfixes": [
     {
-      "id": "2027-01-01-test",
-      "min_core_version": "2.4.33",
-      "channel": "fast",
+      "id": "2027-01-02-ataraxia-inlinebot",
+      "min_core_version": "2.4.46",
+      "channel": "stable",
       "files": [
         {
-          "path": "compats/mcub/version.py",
-          "sha256": "a2ec75127b838a6410eb37d0e61b651d4159457f07b50a4d74fc4f963f57f0e1"
+          "path": "compats/ataraxia/inline_bot.py",
+          "sha256": "a9c89100e968caaf88d7986bd5c7cec24aa04b8e91f240111f1b1d2f2103008a"
+        },
+        {
+          "path": "compats/ataraxia/tree.py",
+          "sha256": "bc59eb22efa5744cca2091db88bde5d2dea7368b678bbde535dfccec76e9f7ec"
         }
       ]
     }
