@@ -1,7 +1,7 @@
 {
   "hotfixes": [
     {
-      "id": "2027-01-02-client-api-conversation",
+      "id": "2027-01-02-client-api-conversation-2",
       "min_core_version": "2.4.46",
       "channel": "stable",
       "files": [
@@ -11,7 +11,11 @@
         },
         {
           "path": "compats/hikka/module.py",
-          "sha256": "f23071e4a125d3563b3b52365e9a0df26c5c1bd33ed687e7c410739326119434"
+          "sha256": "716a65a7847e3b30342d0016f528a9422ca19d8091ea9be4aa8b34c72b1f04d7"
+        },
+        {
+          "path": "compats/hikka/loader.py",
+          "sha256": "7f769237e1ee6541739030d577b7a98aa9e7796db098c98431949cbc682f16ed"
         },
         {
           "path": "compats/ataraxia/inline_bot.py",

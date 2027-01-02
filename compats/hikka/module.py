@@ -88,19 +88,29 @@ def _hh_patch_module_class(cls):
     cls.aiogram_watchers = members("aiogram_watcher")
 
     def _translator_getter(self):
-        return globals().get("_translator")
+        return self.__dict__.get("_hh_translator",
+                                 globals().get("_translator"))
 
-    cls.translator = property(_translator_getter)
+    def _translator_setter(self, value):
+        object.__setattr__(self, "_hh_translator", value)
+
+    cls.translator = property(_translator_getter, _translator_setter)
 
     def _api_getter(self):
-        # self.api.call(request): raw TL API via client.api
+        # Module-assigned api (self.api = FHetaAPI(self)) wins;
+        # otherwise self.api.call(request): raw TL via client.api
+        if "_hh_api" in self.__dict__:
+            return self.__dict__["_hh_api"]
         client = (self.__dict__.get("client")
                   or self.__dict__.get("_client")
                   or getattr(self, "client", None))
         return getattr(client, "api", None)
 
+    def _api_setter(self, value):
+        object.__setattr__(self, "_hh_api", value)
+
     if "api" not in cls.__dict__:
-        cls.api = property(_api_getter)
+        cls.api = property(_api_getter, _api_setter)
 
     def _ui_getter(self):
         ui = self.__dict__.get("_hh_ui")
@@ -115,11 +125,17 @@ def _hh_patch_module_class(cls):
     cls.ui = property(_ui_getter, _ui_setter)
 
     def _allclients_getter(self):
+        if "_hh_allclients" in self.__dict__:
+            return self.__dict__["_hh_allclients"]
         ref = getattr(self, "allmodules", None)
         return getattr(ref, "allclients", []) or []
 
     if "allclients" not in cls.__dict__:
-        cls.allclients = property(_allclients_getter)
+        def _allclients_setter(self, value):
+            object.__setattr__(self, "_hh_allclients", value)
+
+        cls.allclients = property(_allclients_getter,
+                                  _allclients_setter)
 
     async def request_join(self, *args, **kwargs):
         return True
