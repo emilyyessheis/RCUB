@@ -1,0 +1,1139 @@
+type_module:
+  __global__: 1
+  module_style_class: Class
+  module_style_kernel: Kernel
+  module_style_client_old: Client (legacy)
+  module_type_native: "native MCUB package: {style} style"
+  module_type_hikka: "Heroku/Hikka compat package: may fail"
+  module_type_hikka_library: "Heroku/Hikka compat library package: may fail"
+  module_config_info: "Module config present: {count} key(s)"
+
+lang: en
+
+'null':
+  __global__: 1
+  'null': 'null'
+
+error:
+  __global__: on
+  error: "❌ [STDERR]: {error}"
+  full_error: '🚫 <b>Error:</b> <code>{error}</code>
+
+    🥁 Full logs:
+
+    <pre>{full_error}</pre>'
+  timeout: "⏱ connection timed out"
+  unknown: "❌ unknown error"
+  api_error: "❌ api error: {error}"
+  permission_denied: "❌ permission denied"
+
+buttons:
+  __global__: 1
+  close: 🙈 Close
+  'yes': 💠 Yes
+  'no': 🚫 No
+  back: < Back
+  next: 'Next >'
+  update: 🔄 Update
+  page: 'Page: {}'
+  back_menu: 🔙 Menu
+
+langbutton:
+  __global__: 1
+  btn_ru: 🇷🇺 ru_RU.UTF-8
+  btn_en: 🇬🇧 en_US.UTF-8
+  btn_uk: 🇺🇦 uk_UK.UTF-8
+
+core_inline:
+  guest_inline_only: Guest command available in chat
+  guest_inline_also: Guest command also available
+  guest_inline_send: 'send: {command}'
+  no_access: "I'm sorry, but you don't have access!"
+  no_access_why: "why(1)?"
+  no_access_reason: "inline query rejected: permission denied for inline mode"
+  no_access_reason_trusted: "trusted user: command <code>{cmd}</code>: denied by trust access ACL"
+  no_access_id: 'ID'
+  mcub_bot_title: mcubd
+  version: uname -r
+  modules: packages
+  bot_limit_warn1: "Error: too many bots. rm one bot && retry"
+  bot_limit_warn2: "Warning: bot still exists. Next failure will terminate process."
+  bot_limit_give_up: "Killed. Clean up your bots manually and re-run."
+  bot_limit_prompt: "Done? [Y/n]: "
+  info_description: uname -a
+  command: cmd
+  execute: exec()
+  no_commands: "ls: cannot access '/proc/cmds': No such file or directory"
+  inline_command_no_access: "command <code>{cmd}</code>: Permission denied"
+  form_not_found: "ENOENT: No such file or directory (TTL=0)"
+  form_id: inode
+  error: "[STDERR]"
+  error_description: E
+  btn_default: Button
+  json_parsing_error: "json: unexpected token - parse error"
+  form_expired: "ENOENT: No such file or directory"
+  traceback_invalid_id: "ESRCH: No such process (invalid PID)"
+  traceback_expired: "cache: entry evicted (TTL expired)"
+  full_traceback: Full traceback
+  critical_error: "Kernel panic - not syncing: Fatal exception"
+  invalid_request: "EINVAL: Invalid argument"
+  no_similar_errors: "grep: no matches found"
+  similar_errors: Similar panics
+  invalid_format: "EINVAL: Invalid data format"
+  muted_for_hour: '{error_type} ({source}) → /dev/null for 1h'
+  executing: "[ .... ] Starting process..."
+  catalog_not_loaded: "apt-cache: cache is empty - run apt update"
+  catalog_title: apt list --installed
+  page: pg
+  no_description: "(no manpage)"
+  author: Maintainer
+  commands: cmds
+
+terminal:
+  shell: 'shell:'
+  empty: "→ /dev/null"
+  command_already_running: "EBUSY: Process already running (PID exists)"
+  system_command: 'syscall:'
+  executing: "[ .... ] Forking..."
+  launch_error: 'execve() failed:'
+  already_completed: "waitpid(): Process already exited"
+  seconds: s
+  exit_code: 'exit status'
+  command_stopped: "Stopped (SIGSTOP)"
+  stop_error: 'kill: failed:'
+  no_running_commands: "ps aux: no matching processes"
+  stdout: 'stdout ▶'
+  stderr: 'stderr ▶'
+  command_not_specified: "bash: $1: unbound variable"
+  iterm_no_bot: "systemctl status inline-bot: not-found (inline_bot_username). export inline_bot_token first"
+  input_button: stdin
+  stop_button: exit
+  next_command_button: next command
+  config_update_interval: "stdout flush interval (sec, 1-30). Also triggered on SIGIO."
+
+command:
+  hello: <tg-emoji emoji-id="6012620675829734836">❤️</tg-emoji> mcubd v1 - running on MCUB-fork
+  developers: 'Maintainers:'
+  fork: 'fork:'
+  original: 'upstream:'
+  github_repo: git remote -v
+  original_mcub: Original MCUBFB
+  support: Support
+  profile: 'cat /proc/self/status'
+  name: 'Name:'
+  prefix: 'Prefix:'
+  kernel_version: 'uname -r:'
+  goodbye: <tg-emoji emoji-id="6012610604131424315">🥺</tg-emoji> systemctl stop mcubd...
+  bot_removed: "mcubd.service: removed from chat"
+  hello_installed: <tg-emoji emoji-id="6012620675829734836">❤️</tg-emoji> "[  OK  ] mcubd installed and running!"
+  main_commands: 'man mcubd - available commands:'
+  new_prefix: new prefix
+  module_name: name
+  setprefix: 'setenv PREFIX'
+  logs: 'tail -f /var/log/mcub.log:'
+  info: 'uname -a:'
+  ping: 'ping -c1:'
+  module_management: 'apt-get:'
+  load: 'apt-get install:'
+  remove: 'apt-get remove:'
+  list_modules: 'dpkg -l:'
+  choose_language: '<tg-emoji emoji-id="6010399722471168034">❔</tg-emoji> locale-gen: select locale'
+  start_init_error: 'init: start failed:'
+  backup_setup: "cron: auto-backup setup"
+  backup_enable: '<tg-emoji emoji-id="6012610604131424315">🥺</tg-emoji> cron: enable auto-backup daemon?'
+  backup_interval: 'crontab -e: select interval:'
+  backup_created: "mcub-backup.service: started!"
+  backup_skip: "--skip"
+  backup_enabled: '<tg-emoji emoji-id="6012423240478103267">🥰</tg-emoji> [  OK  ] mcub-backup.service started'
+  backup_disabled: "[  OK  ] mcub-backup.service stopped"
+  backup_not_found: "ENOENT: backup package not found"
+
+eval:
+  code: src
+  result: stdout
+  result_file: "stdout → file"
+  executed_in: real
+  ms: ms
+  usage_js: .js <src> - run JavaScript (node)
+  usage_rb: .rb <src> - run Ruby
+  usage_go: .go <src> - run Go
+  usage_rs: .rs <src> - run Rust
+  lang_js: node
+  lang_rb: ruby
+  lang_go: golang
+  lang_rs: rustc
+  not_installed: '{lang}: not found in $PATH'
+  result_header_error: '[FAIL]'
+  result_header_stdout: '[STDOUT]'
+  result_header_return: '[EXIT]'
+  result_header_output: '[STDOUT]'
+  result_header_empty: '[EMPTY]'
+
+zen:
+  success: "[  OK  ] Reboot <b>successful</b>"
+  loading: "[ .... ] Mounting packages..."
+  loaded: "[  OK  ] <b>{mcub}.service</b> - active (running)"
+  errors: "[FAILED] <b>{mcub}.service</b> - failed (exit-code)"
+
+kernel:
+  success: "[  OK  ] Reboot <b>successful</b>"
+  loading: "[ .... ] Mounting packages..."
+  loaded: "[  OK  ] <b>{mcub}.service</b> - active (running)"
+  errors: "[FAILED] <b>{mcub}.service</b> - failed (exit-code)"
+  modules_not_loaded: "Failed packages:"
+  call_failed: <b>execve(<code>{cmd}</code>) failed - RPC errno:</b> <code>{rpc_msg}</code>
+  call_failed_traceback: '<b>execve(<code>{cmd}</code>) → exit 1</b>
+
+    <b><i>dmesg tail:</i></b>
+
+    <pre>{traceback}</pre>'
+  could_not_edit: 'EACCES: could not edit RPC error message: {error}'
+  warning_not_allowed_inline: "EPERM: inline forms not permitted in this context"
+  open_inline_form_error: '<i><b>EACCES: open() inline form failed</b></i>
+
+    <blockquote>stderr ▶</blockquote> <pre>{raw_tb}</pre>'
+  open_inline_form: <i><b>[ .... ] Opening inline form...</b></i>
+  update_channel_title: 'update channel (select)'
+  update_channel_text: '<b>Stable</b> — updates after verification.\n<b>Fast</b> — hotfixes and new versions as soon as they land.'
+  update_channel_saved: '[  OK  ] update channel: <b>{channel}</b>'
+  update_channel_plain: 'usage: <code>{prefix}updatecfg stable</code> | <code>{prefix}updatecfg fast</code>'
+
+tr:
+  loading: "[ .... ] Translating..."
+  no_args: "bash: missing operand"
+  specify_text: "read: specify stdin or reply to message"
+  no_text: "ENODATA: no stdin for translation"
+  network_error: 'ENETDOWN: Network error:'
+  translation_failed: "EFAULT: Failed to fetch translation"
+  request_timeout: "ETIMEDOUT: Connection timed out"
+  decode_error: "EILSEQ: Response decode error"
+  translation_error_generic: '[STDERR] Translation error:'
+
+utils_piped:
+  exported: 'export {name} → env'
+
+api_protection:
+  enabled: "[  OK  ] API protection enabled"
+  disabled: "[  --  ] API protection disabled"
+  usage: '⚙️ Usage: <code>.api_protection [on/off] [parameter value]</code>'
+  are_you_sure: "rm -rf: are you sure? [y/N]"
+  true: "iptables: DROP → ACCEPT"
+  false: "iptables: ACCEPT → DROP"
+  bot_stopped: '<tg-emoji emoji-id="5431895003821513760">❄️</tg-emoji> mcubd: SIGSTOP for <b>{seconds}</b>s'
+  bot_unlocked: '<tg-emoji emoji-id="5431895003821513760">❄️</tg-emoji> mcubd: SIGCONT after <b>{seconds}</b>s'
+  processing: "[ .... ] Processing..."
+  error_processing: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <b>[STDERR] processing failed</b>'
+  stats: '📋 API Statistics
+
+    <blockquote>⏱ Last <b>{interval}</b>s</blockquote>
+
+    • Total requests: <b>{total_all}</b>
+
+    • Relevant: <b>{total_relevant}</b>
+
+    📋 Top methods (all):
+
+    {methods}'
+  suspend: "🥶 iptables: protection suspended for <code>{seconds}</code>s"
+  api_reset_done: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> <b>iptables -F - Statistics, analytics and blocking flushed</b>'
+  api_suspend: '<tg-emoji emoji-id="5372892693024218813">🥶</tg-emoji> <b>iptables: protection suspended</b> for <code>{seconds}</code>s'
+  api_param_set: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> sysctl <code>{param}</code> = <code>{value}</code>'
+  api_param_error: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <b>EINVAL: invalid parameter or value</b>'
+  api_overload_notify: '<tg-emoji emoji-id="5904692292324692386">⚠️</tg-emoji> <b>iptables: API limit exceeded!</b>
+
+    <blockquote>⏱ Relevant requests in <b>{interval}</b>s: <b>{total}</b> (threshold <u>{threshold}</u>)</blockquote>
+
+    • <b>Trigger</b>: <code>{trigger}</code>
+
+    • <b>Block</b>: <code>{block_seconds}</code>s (attempt #{trigger_count})
+
+    📋 <b>Top methods:</b>
+
+    {methods}'
+  api_warn_threshold: '<tg-emoji emoji-id="5406792732452613826">🔶</tg-emoji> <b>WARN:</b> <i>{percent}%</i> of threshold (<code>{current}/{threshold}</code> in <b>{interval}</b>s)'
+  api_predict_block: '<tg-emoji emoji-id="5445259009311391329">🔮</tg-emoji> <b>Predictive warning</b>: threshold exceeded in <code>~{eta}</code>s
+
+    <blockquote>⚡ Acceleration: <u>{accel}</u> req/s²</blockquote>'
+  yes: "Yes"
+  no: "No"
+  analyze_eta_safe: <tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> <i>Not expected</i>
+  analyze_eta_now: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <b>Already exceeded</b>'
+  analyze_eta_in: <code>~{seconds}</code>s
+  analyze_profile_insufficient: <i>insufficient data</i>
+  mcub_not_supported: '<tg-emoji emoji-id="5904692292324692386">⚠️</tg-emoji> <b>Telethon-MCUB not detected</b> - native protection unavailable'
+  mcub_mode_set: '<tg-emoji emoji-id="5253671358734281000">🛡</tg-emoji> <b>MCUB protection mode:</b> <code>{mode}</code><i>{dry}</i>'
+  mcub_mode_dry: "<i>(dry-run: violations logged → /dev/null, not blocked)</i>"
+  mcub_mode_usage: '<tg-emoji emoji-id="5332654441508119011">⚙️</tg-emoji> <b>Usage:</b> <code>.api_mode [off|safe|strict|custom] [dry]</code>'
+  mcub_violation: |-
+    <tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> <b>MCUB: syscall blocked</b>
+    <blockquote>
+    • <b>Method:</b> <code>{method}</code>
+    • <b>Mode:</b> <code>{mode}</code>
+    • <b>Reason:</b> <i>{reason}</i></blockquote>
+  mcub_status: '<tg-emoji emoji-id="5253671358734281000">🛡</tg-emoji> <b>MCUB protection</b>
+
+    <blockquote>• <b>Mode:</b> <code>{mode}</code> • <b>Dry-run:</b> <i>{dry}</i> • <b>Allowlist:</b> <code>{allowlist}</code></blockquote>'
+  mcub_choose_mode: '<tg-emoji emoji-id="5253671358734281000">🛡</tg-emoji> <b>iptables: choose MCUB protection mode:</b>'
+  mcub_mode_default: 👾 Default ({mode})
+
+updates:
+  restarting: "[ .... ] systemctl restart <b>{mcub}</b>..."
+  already_updated: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> <b>Already latest: {version} - nothing to do</b>'
+  git_pull_success: '<tg-emoji emoji-id="5332654441508119011">📝</tg-emoji> <b>git pull → OK</b>
+
+
+    <code>{output}</code>'
+  update_success: '<tg-emoji emoji-id="5332654441508119011">⚗️</tg-emoji> <b>apt-get upgrade → done</b> {emoji}
+
+    systemctl restart in 2s...'
+  error: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <b>[STDERR]:</b> <code>{error}</code>'
+  stopping: '<tg-emoji emoji-id="5372892693024218813">🧲</tg-emoji> <b>kill -SIGTERM <i>{mcub}</i>...</b> {emoji}'
+  backup_not_found: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <b>ENOENT: backup not found</b>'
+
+man:
+  module: Package
+  description: Description
+  version: Version
+  no_description: "(no manpage)"
+  unknown: Unknown
+  aliases: Aliases
+  no_commands: "(no commands)"
+  author: Maintainer
+  found_modules: Found packages
+  and_more: '... and <code>{count}</code> more'
+  no_exact_match: "grep: no exact match found"
+  module_not_found: "dpkg: package not found"
+  system_modules: System packages
+  user_modules_page: "User packages (pg {page} | count<code> {count}</code>)"
+  close: exit 0
+  inline_bot_not_configured: "ENOENT: inline bot not configured
+
+Set inline_bot_token in /etc/mcub.conf"
+  no_inline_results: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> "grep: no inline results"'
+  error: "[STDERR]"
+  command: cmd
+  closed: "exit 0"
+  page_error: "[STDERR]"
+  module_hidden: 👁️🗨️ <b>Package hidden from dpkg -l.</b>
+  module_already_hidden: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> <b>EEXIST: Package is already hidden.</b>'
+  module_unhidden: "[  OK  ] Package removed from hidden list."
+  module_not_hidden: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> <b>ENOENT: This package is not hidden.</b>'
+  manhide_usage: '😕 Usage: <code>.manhide [package]</code>'
+  manunhide_usage: '😕 Usage: <code>.manunhide [package]</code>'
+  system_module_note: "{blocked} <b>EPERM: This is a system package - cannot be removed by package manager</b>"
+  kernel_not_full_loaded: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> <b>[ .... ] Kernel has not yet mounted all packages</b> (<code>{status}</code>)'
+  placeholders_title: Custom placeholders
+
+settings:
+  prefix_usage: '❌ Usage: {prefix}setprefix [symbol] [id/@username/reply]'
+  prefix_one_char: '❌ <b>EINVAL: Prefix must be exactly 1 character</b>'
+  prefix_target_invalid: '❌ <b>EINVAL: owner target is invalid</b>'
+  prefix_owner_changed: '✅ <b>owner</b> <code>{owner_id}</code> <b>prefix updated:</b> <code>{prefix_old}</code> → <code>{prefix}</code>'
+  alias_usage: '❌ Usage: `{prefix}addalias alias = command`'
+  alias_created: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> alias created: <code>{prefix}{alias}</code>=<code>{prefix}{command}</code>'
+  alias_target_not_found: '❌ ENOENT: <code>{command}</code> not found - check command name'
+  delalias_usage: '❌ Usage: `{prefix}delalias alias`'
+  delalias_done: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> unalias: <code>{prefix}{alias}</code> - done'
+  delalias_not_found: "❌ ENOENT: alias <code>{alias}</code> not found"
+  aliases_empty: "📋 alias: no aliases defined"
+  iloadalias_usage: '❌ Usage: `{prefix}iloadalias <url>` | pipe JSON file via reply'
+  iloadalias_fetch_error: '❌ EIO: failed to fetch aliases from <code>{url}</code>'
+  iloadalias_invalid_json: '❌ EILSEQ: invalid JSON format'
+  iloadalias_invalid_format: '❌ EINVAL: JSON must contain "aliases" mapping'
+  iloadalias_done: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> aliases loaded: <b>{count}</b>'
+  unla_uploading: '📤 <b>exporting aliases...</b>'
+  unla_file_caption: '📄 <b>Aliases:</b> aliases.json
+
+    <blockquote><code>{prefix}iloadalias</code> to import</blockquote>'
+  2fa_enabled: 🔐 2FA <tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> enabled (PAM inline confirmation)
+
+translations:
+  lang_changed: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> locale-gen: locale set to: {lang}'
+  select_language: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> locale-gen: select locale'
+  reloadlang_done: 'locale-gen: reloaded from disk'
+  other_languages: '🌐 other locales'
+  select_other_language: '🌐 locale-gen: select another locale'
+  no_other_languages: 'locale-gen: no additional locales installed'
+  install_language: '➕ locale-gen from URL'
+  back_to_languages: '🔙 main locales'
+  install_language_success: '✅ locale <code>{lang}</code> installed: <code>{path}</code>'
+  install_language_error: '❌ locale-gen failed: <code>{error}</code>'
+  use_installed_language: '✅ export LANG={lang}'
+  piped_on: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> Pipeline <b>enabled</b>
+
+    <blockquote>Commands execute sequentially via |</blockquote>'
+  piped_off: '<tg-emoji emoji-id="5902002809573740949">✅</tg-emoji> Pipeline <b>disabled</b>
+
+    <blockquote>Normal mode</blockquote>'
+  btn_reset_prefix: "unset PREFIX"
+  btn_reset_alias: "unalias -a"
+  btn_api_protection: '{status} iptables'
+  btn_powersave: '{status} nice'
+  btn_2fa: '{status} PAM 2fa'
+  btn_mcubinfo: uname -a
+  btn_kernel_version: 'uname -r: {version}'
+  btn_confirm: "[  OK  ] Confirm"
+  btn_cancel: "^C Cancel"
+  cleardb_confirm: '⚠️ <b>rm -f /var/db/mcub.db?</b>
+
+    <blockquote>This will permanently delete the database file.</blockquote>'
+  cleardb_done: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> "rm -f <code>{path}</code> - done"'
+  cleardb_missing: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> "ENOENT: <code>{path}</code> already missing"'
+  cleardb_error: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> "EACCES: rm -f failed: <code>{error}</code>"'
+  clearmodules_confirm: '⚠️ <b>rm -rf /usr/lib/mcub/packages/*?</b>
+
+    <blockquote>All files from <code>{path}</code> will be removed.</blockquote>'
+  clearmodules_done: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> "rm -rf: removed <code>{count}</code> packages"'
+  clearmodules_missing: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> ENOENT: <code>{path}</code> already empty or missing'
+  clearmodules_error: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> "EACCES: rm -rf failed: <code>{error}</code>"'
+  clearcache_confirm: '⚠️ <b>sync && echo 3 > /proc/sys/vm/drop_caches?</b>
+
+    <blockquote>Kernel and packages may store data in cache. After drop, part of the data will be recreated.</blockquote>'
+  clearcache_done: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> sync && drop_caches - done'
+  clearcache_error: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> "EPERM: drop_caches failed: <code>{error}</code>"'
+  mcubinfo_html: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> <b>What is a userbot?</b>
+
+    <blockquote expandable>This is a program that works through your personal Telegram account using the client API. Unlike regular bots (<code>Bot API</code>), a userbot has access to all the functions of a regular user - can send messages, manage groups, automate actions and much more.</blockquote>
+
+
+    <tg-emoji emoji-id="5435957248314579621">⭐</tg-emoji> <b>Advantages:</b> <blockquote expandable><tg-emoji emoji-id="5226945370684140473">➕</tg-emoji> <b>Full automation</b> - can set up auto-replies, chat monitoring, channel and group management
+
+    <tg-emoji emoji-id="5226945370684140473">➕</tg-emoji> <b>Unlimited capabilities</b> - access to all Telegram features, including those unavailable to regular bots
+
+    <tg-emoji emoji-id="5226945370684140473">➕</tg-emoji> <b>Flexibility and customization</b> - can write custom code for any tasks
+
+    <tg-emoji emoji-id="5226945370684140473">➕</tg-emoji> <b>Direct connection</b> - work directly with Telegram servers without unnecessary intermediate layers.</blockquote>
+
+
+    <tg-emoji emoji-id="5471950641918121951">☃️</tg-emoji> <b>Main risks and disadvantages:</b>
+
+    <blockquote expandable><tg-emoji emoji-id="5229113891081956317">➖</tg-emoji> <b>Account blocking</b> - Telegram may block an account for suspicious activity (spam, mass actions)
+
+    <tg-emoji emoji-id="5229113891081956317">➖</tg-emoji> <b>Lack of official support</b> - User API is not officially documented, may be unstable
+
+    <tg-emoji emoji-id="5229113891081956317">➖</tg-emoji> <b>User responsibility</b> - the account owner is responsible for the bot''s actions that violate Telegram rules
+
+    <tg-emoji emoji-id="5229113891081956317">➖</tg-emoji> <b>Risk to main account</b> - it is recommended to use a separate account for the userbot</blockquote>'
+
+installation:
+  choose: |-
+    <b>{mcub_emoji} install</b>
+
+    select target distro:
+  choose_category: |-
+    <b>{mcub_emoji} install</b>
+
+    select target device:
+  arch: |-
+    {emoji} <b>Arch Linux:</b>
+    <pre>sudo pacman -Sy
+    sudo pacman -S --noconfirm python3 git rust curl
+    git clone https://github.com/emilyyessheis/RCUB.git
+    cd RCUB
+    ./install.sh
+    ./run.sh</pre>
+    {emoji_venv} When installing RCUB inside <u><code>proot-distro</code></u> or <u><code>WSL</code></u> it is recommended to create a <u>venv</u>:</b>
+    <pre>python3 -m venv .venv
+    source .venv/bin/activate</pre>
+    {emoji_tip}<b> TIP: recommended to add to cfg shell (bash):</b>
+    <pre><code class="language-shell">echo 'source $HOME/.venv/activate' >> ~/.bashrc</code></pre>
+    {emoji_elif} <b>elif: Fish:</b><pre><code class='language-shell'>echo 'source $HOME/.venv/activate.fish' >> ~/.config/fish/config.fish</code></pre>
+  debian: |-
+    {emoji} <b>Debian based:</b>
+    <pre>sudo apt update
+    sudo apt install -y python3 git cargo curl
+    git clone https://github.com/emilyyessheis/RCUB.git
+    cd RCUB
+    ./install.sh
+    ./run.sh</pre>
+    {emoji_tip} When installing RCUB inside <u><code>proot-distro</code></u> or <u><code>WSL</code></u> it is recommended to create a <u>venv</u>:</b>
+    <pre>python3 -m venv .venv
+    source .venv/bin/activate</pre>
+    {emoji_tip}<b> TIP: recommended to add to cfg shell (bash):</b>
+    <pre><code class="language-shell">echo 'source $HOME/.venv/activate' >> ~/.bashrc</code></pre>
+    {emoji_elif} <b>elif: Fish:</b><pre><code class='language-shell'>echo 'source $HOME/.venv/activate.fish' >> ~/.config/fish/config.fish</code></pre>
+  termux: |-
+    {emoji} <b>Termux:</b>
+    <pre>pkg update
+    pkg install -y python3 git curl tar
+    mkdir -p ~/rcub && cd ~/rcub
+    curl -L -o RCUB-arm64.tar.gz https://github.com/emilyyessheis/RCUB/releases/latest/download/RCUB-arm64.tar.gz
+    tar -xzf RCUB-arm64.tar.gz
+    ./install.sh
+    ./run.sh</pre>
+    {emoji_venv}<b> To avoid issues with <u>pydantic_core</u> and <u>Telethon</u>, we recommend installing <u>Rust</u>:</b>
+    <pre>pkg install rust</pre>
+  btn_arch: |-
+    pacman -S mcub
+  btn_debian: |-
+    apt install mcub
+  btn_termux: |-
+    ssh termux ./install.sh
+  loading: |-
+    fork() -> execve(install)...
+  unknown_platform: |-
+    EINVAL: unsupported target platform
+  link: |-
+    <tg-emoji emoji-id="5429571366384842791">🔎</tg-emoji> Support: <a href="https://t.me/+kwehq1TcgnVhZjcy">click</a>
+  phone: |-
+    Phone
+  vds: |-
+    VDS
+  source: |-
+    The source code can be read <a href='https://github.com/hairpin01/MCUB-fork''>here</a>
+
+loader:
+  wait: '{wait} <b>[ .... ] Please wait...</b>'
+  reply_to_py: '{warning} <b>EINVAL: Reply to a .py file</b>'
+  system_module_update_attempt: '{confused} <b>EPERM: Tried to update a system package</b> <code>{module_name}</code>
+
+    <blockquote><i>{blocked} Cannot update system packages using <code>loadera</code></i></blockquote>'
+  system_module_unload_attempt: '{confused} <b>EPERM: Tried to unload a system package</b> <code>{module_name}</code>
+
+    <blockquote><i>{blocked} Cannot unload system packages</i></blockquote>'
+  starting_install: '{action} <b>packages</b>'
+  installing: '{test} <b>apt-get install</b>'
+  updating: '{reload} <b>apt-get upgrade</b>'
+  updating_version: '{reload} <b>apt-get install</b> <code>{old_version}</code> <b>→ </b><code>{new_version}</code>'
+  log_start: "=- Starting {action} package {module_name}"
+  log_filename: '=> filename: {filename}'
+  log_downloading: "=- curl -O {file_path}"
+  log_downloaded: "=> curl: exit 0"
+  log_file_read: "=> cat: exit 0"
+  log_checking_compatibility: "=- Checking package compatibility..."
+  log_getting_metadata: "dpkg --info: reading metadata..."
+  log_author: 'Maintainer: {author}'
+  log_version: 'Version: {version}'
+  log_description: 'Description: {description}'
+  log_deps_found: '=> Found deps: {deps}'
+  installing_deps: '{dependencies} <b>apt-get install dependencies:</b>
+
+    <blockquote expandable><code>{deps_list}</code></blockquote>'
+  log_deps_installer_missing: '=X ENOSYS: dependency installer "{fallback}" missing, using fallback'
+  log_removing_old: "=- rm: removing old cmds for {module_name}"
+  log_loading_module: "=- dlopen({module_name})..."
+  log_module_loaded: "=> dlopen: exit 0"
+  log_commands_found: '=> cmds found: {count}'
+  log_guest_commands_found: '=> guest cmds found: {count}'
+  module_loaded: '{success} <b>apt-get install</b> <code>{module_name}</code> <b>- done</b> (<code>{version}</code>) {emoji}
+
+    <blockquote expandable>{idea} <b>Description:</b> {description}</blockquote>
+
+    <blockquote expandable>{commands_list}</blockquote>
+
+    <blockquote>{emoji_author} Maintainer: {author}</blockquote>
+
+    {source_link}'
+  placeholders_title: Custom placeholders
+  placeholders_block: "
+
+<blockquote expandable>🧩 <b>{title}:</b>
+  
+  <i>{placeholders}</i></blockquote>"
+  no_cmd_desc: '{no_cmd} "(no manpage for this cmd)"'
+  command_line: '{crystal} <code>{prefix}{cmd}</code> - <b>{desc}</b>'
+  aliases_text: ' (alias: {alias_text})'
+  log_aliases_found: 'alias {cmd}={aliases}'
+  log_install_error: '=X EFAULT: dlopen error: {error}'
+  install_failed: '<b>{blocked} apt-get install → exit 1</b>
+
+    <b>{idea} Install log:</b>
+
+    <pre>{log}</pre>'
+  log_conflict: '✗ EEXIST: command conflict: {error}'
+  conflict_system: '{shield} <b>EEXIST: System command conflict!</b>
+
+    <blockquote>Command <code>{prefix}{command}</code> already owned by system package.</blockquote>
+
+    <b>Install log:</b>
+
+    <pre>{log}</pre>'
+  conflict_user: '{error} <b>EEXIST: Package command conflict!</b>
+
+    <blockquote>Command <code>{prefix}{command}</code> already owned by package <code>{owner_module}</code>.</blockquote>
+
+    <b>Install log:</b>
+
+    <pre>{log}</pre>'
+  log_critical: '=X Kernel panic: {error}'
+  log_traceback: 'dmesg:
+
+    {traceback}'
+  dlm_usage: '{warning} <b>Usage:</b> <code>{prefix}dlm [-send/-s/-list] module_name or URL</code>'
+  dlm_list_loading: '{loading} <b>[ .... ] apt-cache search...</b>'
+  dlm_list_title: '{folder} <b>dpkg -l - packages from repositories:</b>
+
+    <blockquote expandable>{list}</blockquote>'
+  dlm_list_errors: '
+
+
+    {warning} <b>[STDERR]:</b>
+
+    <blockquote expandable>{errors}</blockquote>'
+  dlm_list_failed: '{warning} <b>EFAULT: apt-cache search failed</b>'
+  dlm_searching: '{loading} <b>[ .... ] apt-cache search {module_name}...</b>'
+  module_info: '{file} <b>Package:</b> <code>{module_name}</code>
+
+    {idea} <b>Description:</b> <i>{description}</i>
+
+    {crystal} <b>Version:</b> <code>{version}</code>
+
+    {angel} <b>Maintainer:</b> <i>{author}</i>
+
+    {folder} <b>Size:</b> <code>{size} bytes</code>
+
+    {cloud} <b>Repo:</b> <code>{repo}</code>'
+  module_not_found: '{warning} <b>ENOENT: {module_name} not found in any repository</b>'
+  dlm_send_usage: '{warning} <b>Usage:</b> <code>{prefix}dlm -send module_name or URL</code>'
+  system_module_install_attempt: '{confused} <b>EPERM: Tried to install a system package</b> <code>{module_name}</code>
+
+    <blockquote><i>{blocked} System packages cannot be installed via <code>dlm</code></i></blockquote>'
+  downloading_module: '{download} wget'
+  log_mode: '=+ mode: {mode}'
+  log_type: '=+ type: {type}'
+  log_download_url: '=- wget {url}'
+  log_download_success: '=> wget: exit 0 (HTTP {status})'
+  log_download_failed: '=X wget: exit 1 (HTTP {status})'
+  url_download_error: '{warning} <b>ENETDOWN: wget failed</b> (HTTP {status})'
+  log_download_exception: '=X wget: exception: {error}'
+  url_exception: '{warning} <b>ENETDOWN:</b> {error}'
+  log_checking_repos: "=- apt-cache: checking repos ({count} items)"
+  log_using_repo: '=- apt: using repo: {repo}'
+  log_found_in_repo: "=> apt: found in specified repo"
+  log_not_found_in_repo: "=X ENOENT: not found in specified repo"
+  log_checking_repo: '=- apt: checking repo {index}: {repo}'
+  log_repo_error: '=X EFAULT: repo {repo}: {error}'
+  module_not_found_repos: '{warning} <b>ENOENT:<code> {module_name} </code>not found in repositories</b>'
+  log_saving_for_send: "=- tee: saving file for send"
+  sending_module: '{upload} <b>[ .... ] scp {module_name}...</b>'
+  file_sent_caption: '<blockquote expandable>{file} <b>Package:</b> <code>{module_name}.py</code>
+
+    {idea} <b>description:</b> <i>{description}</i>
+
+    {crystal} <b>version:</b> <code>{version}</code>
+
+    {angel} <b>maintainer:</b> <i>{author}</i>
+
+    {folder} <b>size:</b> <code>{size} bytes</code></blockquote>'
+  log_file_sent: "=> scp: exit 0 - rm tmp"
+  log_install_mode: "=- install mode - continuing..."
+  log_saving_file: '=- tee: {file_path}'
+  log_loading_to_kernel: "=- insmod: loading to kernel"
+  log_module_loaded_kernel: "=> insmod: exit 0"
+  conflict_system_alt: '{shield} <b>EEXIST: Package tried to overwrite a system command</b> (<code>{command}</code>)
+
+    <blockquote><i>Not an error - <b>precaution</b></i></blockquote>
+
+    <b>Install log:</b>
+
+    <pre>{log}</pre>'
+  conflict_user_alt: '{error} <b>EEXIST: Package conflict</b> <i>(command overlap)</i>
+
+    <blockquote><i>See /var/log/mcub.log 🔭</i></blockquote>
+
+    <b>Install log:</b>
+
+    <pre>{log}</pre>'
+  um_usage: '{warning} <b>Usage:</b> <code>{prefix}um module_name</code>'
+  module_protection_unlm: '{warning} <b>A module </b>"<code>{module}</code>"<b> cannot simply be uploaded as a file</b>'
+  module_not_found_um: '{warning} <b>ENOENT: {module_name} not found</b>'
+  um_not_found: '<code>{module_name}</code> - ENOENT'
+  um_system_module: '<code>{module_name}</code> - EPERM: system package'
+  um_success_header: '{success} <b>rmmod: {count} done</b>'
+  um_failed_header: '{blocked} <b>Failed: {count}</b>'
+  um_data_wiped: 'Module data cleaned'
+  unlm_usage: '{warning} <b>Usage:</b> <code>{prefix}unlm module_name</code>'
+  module_file_not_found: '{warning} <b>ENOENT: Package file not found</b>'
+  uploading_module: '{upload} <b>[ .... ] scp {module_name}...</b>'
+  file_upload_caption: '{file} <b>Package:</b> {module_name}.py
+
+
+    <blockquote><code>{prefix}im</code> to install</blockquote>
+
+    {source_link}'
+  reloading: '{reload} <b>[ .... ] rmmod && insmod <code>{module_name}</code>...</b>'
+  reload_success: '{success} <b>insmod: {module_name} - done</b> {emoji}
+
+
+    <blockquote expandable>{cmd_text}</blockquote>'
+  no_commands: "(no commands)"
+  reload_error: '{warning} <b>[STDERR] - see /var/log/mcub.log</b>'
+  no_modules: '{folder} <b>dpkg -l: no packages loaded</b>'
+  loaded_modules: '{crystal} <b>dpkg -l - loaded packages:</b>
+
+
+    '
+  system_modules: '{shield} <b>System packages:</b>
+
+
+    '
+  addrepo_usage: '{warning} <b>Usage:</b> <code>{prefix}addrepo URL</code>'
+  delrepo_usage: '{warning} <b>Usage:</b> <code>{prefix}delrepo index</code>'
+  catalog_title: '<b>🌩️ Official MCUB Repository</b> <code>{repo_url}</code>
+
+
+    '
+  catalog_custom: '<i>{repo_name}</i> <code>{repo_url}</code>
+
+
+    '
+  no_modules_catalog: "📭 apt-cache: no packages"
+  catalog_page: <tg-emoji emoji-id="5453892731094973831">❄️</tg-emoji> pg {page}/{total_pages}
+  catalog_error: '<tg-emoji emoji-id="5767151002666929821">🚫</tg-emoji> "EFAULT: apt-cache failed: {error}"'
+  catalog_main_menu: '<blockquote><b>📦 MCUB package catalog</b>
+
+  select action:</blockquote>'
+  catalog_install_btn: 🧩 apt install name/URL
+  catalog_open_btn: 🫥 apt-cache browse
+  catalog_install_menu: '<blockquote><b>Install from repo/URL</b></blockquote>
+  <blockquote>Enter package name from configured repos or direct .py/.zip URL.</blockquote>'
+  catalog_install_input_btn: 🧩 stdin name or URL
+  catalog_install_placeholder: module_name or https://.../module.py
+  catalog_search_repo_btn: 🔎 grep this repo
+  catalog_search_all_btn: 🌐 grep all repos
+  catalog_search_placeholder: package name...
+  catalog_search_expired: '<blockquote><b>search expired</b></blockquote>'
+  catalog_search_empty: 📭 no matches
+  catalog_search_result: '<blockquote><b>Search:</b> <code>{query}</code></blockquote>
+<blockquote>{body}</blockquote>
+<blockquote>{page}</blockquote>'
+  catalog_back_btn: 🔙 cd ..
+  dlm_repo_choice_title: '{cloud} <b>EEXIST: Package</b> <code>{module_name}</code> <b>found in multiple repos</b>
+
+    <blockquote>Choose where to {action}</blockquote>'
+  dlm_repo_choice_action_install: "apt-get install"
+  dlm_repo_choice_action_send: "wget"
+  dlm_repo_choice_expired: '🗿 ETIMEDOUT: repo selection expired'
+  dlm_repo_choice_cancel: "^C Cancel"
+  dlm_repo_choice_cancelled: "^C - selection cancelled"
+  btn_back: cd ..
+  btn_next: cd ./next
+  log_hikka_detected: "=+ Hikka/Heroku package detected - loading via compat layer"
+  hikka_no_compat: '{warning} <b>ENOENT: compat layer not found.</b>'
+  hikka_disabled: '{warning} <b>EPERM: Hikka/Heroku packages disabled via loader config (loader_allow_hikka_modules).</b>'
+  reload_all: '{reload} <b>[ .... ] rmmod && insmod all packages...</b>'
+  reload_all_success: '{success} <b>insmod: all packages reloaded!</b>
+
+    <blockquote>{count}</blockquote>'
+  reload_all_success_one: '{success} <b>insmod: all packages reloaded!</b>
+
+    {count} (<code>{name}</code>)'
+  reload_all_failed: '{warning} <b>EFAULT: failed to reload {count} package(s):</b>
+
+    <blockquote expandable>{failed_list}</blockquote>'
+  reload_all_partial: '{success} <b>insmod: packages reloaded!</b>
+
+    {success_count}
+
+    {warning} <b>[STDERR]: {failed_count} failed</b>
+
+    <blockquote expandable>{failed_list}</blockquote>'
+  failed_module: '• <code>{name}</code>
+
+
+    '
+  and_more: • <code>+{count} more</code>
+
+switch_inline:
+  bot_usage: '{no_args} usage: <code>{prefix}set_inline_bot @username_bot</code> <i>username must end with bot</i>'
+  token_usage: '{no_args} usage: <code>{prefix}set_inline_token BOT_TOKEN</code>'
+  creating_bot: '{creating} systemctl start <code>@{username}</code>...'
+  create_error: '{error} EFAULT: failed to provision inline bot: <code>{error_text}</code>'
+  applied: '{success} <b>inline-bot.service applied.</b> <i>restart mcub.service</i>'
+
+log_bot:
+  git_timeout: '<tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> "git: ETIMEDOUT (no network)"'
+  updates_available: "🔄 apt: {count} updates available"
+  up_to_date: "[  OK  ] Already up to date"
+  git_error: '<tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> git: exit 1'
+  setup_log_group: "🤖 [ .... ] Setting up journald group"
+  searching_logs: "grep: error searching /var/log/mcub.log"
+  creating_log_group: "📝 [ .... ] Creating log group..."
+  bot_prepare_error: "EFAULT: Failed to prepare mcubd for adding"
+  chat_id_error: "❌ ENOENT: Failed to get created chat ID"
+  avatar_error: '<tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> EACCES: Failed to set avatar'
+  invite_error: '<tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> EPERM: Failed to get invite link'
+  bot_added: "[  OK  ] mcubd added"
+  bot_add_error: '<tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> EFAULT: Failed to add mcubd after creation'
+  chat_create_error: "❌ EFAULT: Chat creation error"
+  log_setup_title: "[ .... ] Setting up journald group..."
+  log_setup_success: "[  OK  ] journald group configured"
+  log_setup_fail: "[FAILED] Failed to configure"
+  test_title: "[ .... ] Testing log pipe..."
+  test_bot_available: "mcubd: active (running)"
+  test_bot_not_available: "mcubd: inactive (dead)"
+  test_bot_auth: "mcubd: authorized"
+  test_bot_not_auth: "mcubd: not authorized"
+  test_log_chat_id: "journald chat ID"
+  test_not_set: "not set"
+  test_time: "time"
+  test_success: "[  OK  ] Test message sent"
+  test_fail: "[FAILED] Failed to send"
+  test_error: "[STDERR] Test error"
+  bot_running: "[  OK  ] running"
+  bot_not_running: "[FAILED] not running"
+  bot_sending: "pipe → mcubd"
+  errors: "[STDERR]"
+  startup_via_bot: "[  OK  ] Startup message via mcubd"
+  startup_via_userbot: "⚠️ Startup message via userbot"
+  startup_error: "[FAILED] send error"
+  send_log_error: "[FAILED] EPIPE: failed to send to log"
+  started: "started! PID ready"
+  update_status: "apt status"
+  prefix: "PREFIX"
+  new_commits_header: '<tg-emoji emoji-id="5465300082628763143">💬</tg-emoji> <b>git log: {count} new commits on</b> <code>{branch}</code>'
+  new_commits_btn: 🔄 git pull && make
+  update_running: '<tg-emoji emoji-id="5326015457155620929">📦</tg-emoji> <b>[ .... ] apt-get upgrade...</b>'
+  update_done: '<tg-emoji emoji-id="5404733115245562664">🔋</tg-emoji> "HEAD → <code>{sha}</code>"
+
+    <blockquote><tg-emoji emoji-id="5411225658393134885">🗿</tg-emoji> systemctl restart</blockquote>'
+  update_error: '"[FAILED] apt error: <code>{error}</code>"'
+  and_more_commits: '... and {} more commits'
+  banner_load: '<tg-emoji emoji-id="5326015457155620929">😐</tg-emoji> <b>[ .... ] Loading banner...</b>'
+  version: '<tg-emoji emoji-id="5472164874886846699">✨</tg-emoji> <b>dpkg -l | grep:</b> <code>{version}</code> (<code>{name}</code>)'
+
+userbot_backup:
+  creating_backup: '<tg-emoji emoji-id="5426958067763804056">⏳</tg-emoji> <i>"[ .... ] tar czf backup.tar.gz..."</i>'
+  backup_created: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> <b>"tar: exit 0 - backup created"</b>'
+  backup_failed: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <i><b>"tar: exit 1 - backup failed"</b></i>'
+  reply_to_backup: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <u>"EINVAL: Reply to a backup message"</u>'
+  not_backup_file: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> <u>"EINVAL: Not a backup archive"</u>'
+  restoring: '<tg-emoji emoji-id="5426958067763804056">⏳</tg-emoji> <i>"[ .... ] tar xzf backup.tar.gz..."</i>'
+  restored: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> "tar xzf: exit 0 -"'
+  no_files: '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji> <u>"ENOENT: No files to restore"</u>'
+  restore_error: '"[STDERR] tar: exit 1:"'
+  chat_id: 'Chat ID:'
+  interval: 'cron interval:'
+  commands: 'cmds:'
+  interval_set: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> crontab: interval set to {hours}h'
+  interval_invalid: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> ERANGE: interval must be 1..168h'
+  bot_not_available: '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji> ECONNREFUSED: mcubd not available. Start a chat with mcubd first.'
+  processing: "[ .... ] Processing..."
+  group_created: '<tg-emoji emoji-id="5118861066981344121">✅</tg-emoji> [ ✓ ] Backup group created'
+  tip_restore: 'hint: {prefix}restore → tar xzf'
+  btn_restore: 🔄 tar xzf
+  btn_1_hour: 1h
+  btn_6_hours: 6h
+  btn_12_hours: 12h
+  btn_24_hours: 24h
+  hours: "h"
+  enabled: "active (running)"
+  disabled: "inactive (dead)"
+  invalid_interval: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> ERANGE: invalid interval'
+  error_processing: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> [STDERR] processing'
+  encrypted_note: '<blockquote><tg-emoji emoji-id="5447644880824181073">🔐</tg-emoji> "gpg: encrypted"</blockquote>'
+  wrong_password: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> gpg: EINVAL: wrong passphrase or corrupted archive'
+  hash_mismatch: '<blockquote><tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> "sha256sum: MISMATCH - file corrupted!"</blockquote>'
+  cloud_ok: '<tg-emoji emoji-id="5359954476607521990">☁️</tg-emoji> "{provider}: rsync exit 0"'
+  cloud_fail: '<tg-emoji emoji-id="5388785832956016892">❌</tg-emoji> "{provider}: rsync exit 1"'
+  cleanup_done: '<tg-emoji emoji-id="5380186498827373381">🗑️</tg-emoji> "rm -rf: {count} old backups removed"'
+  no_backups_found: '<tg-emoji emoji-id="5409235172979672859">⚠️</tg-emoji> ENOENT: no backups found in chat'
+  select_backup: '<tg-emoji emoji-id="5411192149058289173">☁️</tg-emoji> <b>"ls backups/ - select backup to restore:"</b>'
+  delayed_scheduled: '<tg-emoji emoji-id="5326015457155620929">🧳</tg-emoji> cron: tar czf scheduled at <b>{time}</b>'
+  invalid_time: '"EINVAL: invalid time format. Example: 30m, 2h, 90s"'
+  unknown_arg: '"EINVAL: unknown argument. Available: config, db, modules, in <time>, cleanup"'
+  encrypted_restore: '"gpg: archive encrypted. Provide passphrase: <code>{prefix}restore_with &lt;password&gt;</code>"'
+  restore_with_usage: '"EINVAL: Usage: <code>{prefix}restore_with &lt;password&gt;</code>"'
+
+tester:
+  error_logs: "{snowflake} <b>[STDERR] - see /var/log/mcub.log</b>"
+  logs_not_found: "{file} ENOENT: /var/log/kernel.log not found"
+  logs_sending: "{printer} [ .... ] cat /var/log/kernel.log | pipe..."
+  freezing_usage: "{speech} Usage: {prefix}freezing [seconds]"
+  freezing_range: "{speech} ERANGE: specify 1..60 seconds"
+  freezing_number: "{speech} EINVAL: specify number of seconds"
+  freezing_start: "{snowflake} kill -SIGSTOP mcubd for {seconds}s..."
+  freezing_done: "{check} kill -SIGCONT - unfrozen after {seconds}s"
+  custom_text_error: "<b>[STDERR] custom text format: {error}</b>"
+  logs: "/var/log/mcub.log"
+  kernel_version: "uname -r"
+  ping: "ping -c1"
+  raw_ping: "ping -M do -s 0"
+  uptime: "uptime"
+  ms: ms
+  hours: h
+  minutes: m
+  seconds: s
+  branch: "git branch"
+  logs_not_fount_args: "<b>Available args:</b> <code>clear</code>, <code>debug</code>, <code>info</code>, <code>warning</code>, <code>error</code>, <code>critical</code>, <code>all</code>"
+  logs_clear: "<b>truncate -s0 /var/log/kernel.log - done</b>"
+  file_empty: "<b>ENODATA: /var/log/kernel.log is empty</b>"
+  logs_choose_level: "{paper} <b>journalctl -p: choose log level</b>"
+  logs_choose_desc: "Send only selected records from <code>/var/log/kernel.log</code>."
+  logs_level_warning: "{snowflake} <b>⚠️ Warning</b>
+  
+  <blockquote>Logs with level <code>{level}</code> may contain tokens, UIDs, message text, and other sensitive data.</blockquote>
+  
+  <b>pipe anyway?</b>"
+  logs_send_cancelled: "{snowflake} <b>^C - log pipe cancelled</b>"
+
+  teaser_recording: "🎥 [ .... ] strace -e <code>{cmd}</code>..."
+  teaser_done: "✅ <b>[ OK ]</b> <code>{cmd}</code> execution logged in /var/log/teaser"
+  teaser_no_cmd: "❌ <b>EINVAL: specify command</b>, e.g.: <code>{{prefix}}teaser ping</code>"
+  teaser_cmd_not_found: "❌ <b>ENOENT: command</b> <code>{cmd}</code> <b>not found in PATH</b>"
+  teaser_permission_denied: "❌ <b>Permission denied</b> for <code>{cmd}</code>"
+  logs_level_caption: '{logs_title} <b>{logs}</b> {mcub}
+
+    <blockquote>{pen} <b>{kernel_version}</b> {version}#<a href="{commit_url}">{commit_sha}</a>
+
+    {satellite} <b>{branch_label}:</b> {branch}
+
+    {printer} <b>-p:</b> <code>{level}</code></blockquote>'
+
+mcub_info:
+  custom_text_error: "<b>[STDERR] custom text format: {error}</b>"
+  error_see_logs: "{warning} <b>[STDERR] - tail -f /var/log/mcub.log</b>"
+
+security_chats:
+  view_custom: "Custom groups"
+  view_prev: "← Back"
+  view_next: "Next →"
+  view_refresh: "Refresh"
+  view_close: "Close"
+  view_page_number: "Page {current}/{total}"
+  view_empty_sudo: "No SUDO users. Use .addsudo to add one."
+  view_empty_admin: "No ADMIN users. Use .addadmin to add one."
+  view_no_custom: "No custom groups. Use .sgroup create to create one."
+  view_manual: "Manual"
+  view_tag_block: "Blocked"
+  view_tag_userbot: "Userbot"
+  view_tag_guest: "Guest"
+  view_tag_inline: "Inline"
+  view_tag_bot: "Bot"
+  view_removed: "You removed {item} from {group}. You can undo this."
+  view_undo: "Undo"
+  view_dismiss: "No, thanks"
+  view_undo_unavailable: "Undo is unavailable: the group is missing or its owner changed."
+  view_tsec: TSEC
+  view_tsec_grants: "Grants"
+  view_tsec_blocks: "Block rules"
+  view_tsec_help: "Help"
+  view_no_blocks: "No block rules."
+  tsec_help: "<blockquote><b>TSEC help</b><br/>Targets: <code>userbot:name</code>, <code>guest:name</code>, <code>inline:name</code>, <code>bot:name</code>; suffix <code>*</code> matches the whole namespace. <code>button:callback</code> targets callback buttons; <code>*</code> targets all commands. Recipient: all, ID, @username, or reply. Flags: <code>--chat</code>, <code>--pm</code>, <code>--temp h1 m30 s0</code>, <code>--block</code>. Blocks override grants, including SUDO/ADMIN. Example: <code>.tsec all userbot:restart --block</code>.</blockquote>"
+  view_module: Module group
+  view_sudo: SUDO
+  view_admin: ADMIN
+  view_sudo_hint: "SUDO has broad access; matching explicit blocks still deny the action."
+  view_admin_hint: "ADMIN has normal access but cannot manage security_module policies; matching explicit blocks still apply."
+  view_group: Group
+  view_member_groups: Custom groups
+  view_member_roles: System roles
+  view_members: Members
+  view_permissions: Granted permissions
+  view_delete: Delete
+  view_no_groups: No module groups
+  view_no_members: No members
+  view_no_permissions: No permissions
+  view_auto: automatic
+  not_owner: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "EPERM: root only"'
+  usage: '<tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.trust</code> / <code>.untrust</code> (reply, @username or UID)'
+  sec_user_already: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> <i>"EEXIST: User is already in sudoers."</i>'
+  sec_user_not_in_list: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "ENOENT: User is not in sudoers."'
+  btn_cancel: "^C Cancel"
+  btn_nonick_yes: "--nonick"
+  btn_nonick_no: "--no-nonick"
+  sec_access_usage: '<blockquote><tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.sec</code> (reply or @username or UID)</blockquote>'
+  sec_access_footer: "<em>If access is off, mcubd will pipe the command to /dev/null.</em>"
+  sec_access_title: '<tg-emoji emoji-id="5258476306152038031">🔒</tg-emoji> <b>ACL for {user}</b>'
+  btn_close: 🙈 exit 0
+  btn_allow_all: "chmod +x all"
+  btn_deny_all: "chmod -x all"
+  access_allowed: "allowed"
+  access_denied: "denied"
+  access_allowed_group: "allowed (group ACL)"
+  percmd_title: "🔐 <b>ACL cmds for {user}</b>"
+  percmd_back: "← cd .."
+  btn_cmds: "📋 ls /cmds"
+  btn_inline_cmds: "📋 ls /inline-cmds"
+  inlinecmd_title: "📋 <b>Inline ACL for {user}</b>"
+  inlinecmd_empty: "No inline commands"
+  btn_1h: 1h
+  btn_24h: 24h
+  btn_7d: 7d
+  btn_permanent: "--permanent"
+  tsec_usage: "<code>.tsec [all|ID|@username] (inline:whisper|button:callback) [--block] [--chat|--pm] [--temp h0 m5 s0]</code>"
+  utsec_usage: "Usage: <code>.utsec [all|ID|@username|reply] (inline:whisper|button:callback) [--block] [--chat|--pm]</code>"
+  utsec_removed: "Removed <code>{target}</code> from <code>{recipient}</code> ({count} matches)."
+  utsec_not_found: "No permission <code>{target}</code> found for <code>{recipient}</code>."
+  sgroup_args_hint: "<blockquote>The .sgroup command takes arguments. Examples: <code>.sgroup create name</code>, <code>.sgroup add name</code> by replying, or <code>.sgroup add name @user</code>, <code>.sgroup grant name inline:whisper</code> or <code>.sgroup deny name userbot:restart</code>.</blockquote>"
+  sgroup_usage: |-
+    <b>Security groups</b>
+    <code>.sgroup</code> — list groups
+    <code>.sgroup create mygroup</code> — groupadd mygroup
+    <code>.sgroup delete mygroup</code> — groupdel mygroup
+    <code>.sgroup add mygroup @user</code> — add; reply to the user also works
+    <code>.sgroup remove mygroup @user</code> — remove; reply to the user also works
+    <code>.sgroup grant mygroup inline:whisper [--block] [--chat|--pm] [--temp h0 m5 s0]</code>
+    <code>.sgroup grant mygroup command:userbot:ping</code> — grant command permission
+    <code>.sgroup deny mygroup userbot:restart</code> — deny a command
+  sgroup_created: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> "groupadd {name} - done."'
+  sgroup_deleted: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> "groupdel {name} - done."'
+  sgroup_already_exists: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "EEXIST: group <b>{name}</b> already exists."'
+  sgroup_not_found: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "ENOENT: group <b>{name}</b> not found."'
+  sgroup_user_added: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> "usermod -aG {group}: <b>{user}</b> added."'
+  sgroup_user_removed: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> "deluser {user} from {group} - done."'
+  sgroup_user_in_group: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "EEXIST: user is already in this group."'
+  sgroup_user_not_in_group: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "ENOENT: user is not in this group."'
+  sgroup_list_title: '<tg-emoji emoji-id="5332771595331077100">💙</tg-emoji> <b>cat /etc/group:</b>'
+  sgroup_list_empty: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> "cat /etc/group: empty"'
+  sgroup_confirm_delete: '<tg-emoji emoji-id="5116275208906343429">‼️</tg-emoji> "groupdel <b>{name}</b>? [y/N]"'
+  btn_confirm_delete: "-y delete"
+
+  btn_confirm: '✅ sudo confirm'
+  role_group_prompt: '<b>Add this account to another access group?</b>'
+  role_group_skip: 'Skip group'
+  role_group_added: 'Also added to access group <b>{group}</b>.'
+  role_group_missing: 'That access group no longer exists.'
+  confirm_sudo_title: '<tg-emoji emoji-id="5116275208906343429">‼️</tg-emoji> <b>Add {user} to /etc/sudoers (ALL=(ALL) NOPASSWD: ALL)?</b>'
+  confirm_unsudo_title: '<tg-emoji emoji-id="5116275208906343429">‼️</tg-emoji> <b>deluser {user} sudo?</b>'
+  confirm_sadmin_title: '<tg-emoji emoji-id="5116275208906343429">‼️</tg-emoji> <b>usermod -aG wheel {user}?</b>'
+  confirm_unsadmin_title: '<tg-emoji emoji-id="5116275208906343429">‼️</tg-emoji> <b>gpasswd -d {user} wheel?</b>'
+  action_cancelled: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> <i>SIGINT: Operation aborted.</i>'
+  sudo_added: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> <b>{user} added to sudoers.</b>'
+  sudo_removed: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> <b>{user} removed from sudoers.</b>'
+  admin_added: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> <b>{user} joined wheel group.</b>'
+  admin_removed: '<tg-emoji emoji-id="5330561907671727296">✅</tg-emoji> <b>{user} left wheel group.</b>'
+  usage_sudo: '<tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.addsudo</code>'
+  usage_unsudo: '<tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.unsudo</code>'
+  usage_sadmin: '<tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.addadmin</code>'
+  usage_unsadmin: '<tg-emoji emoji-id="5409117246062625941">⚙️</tg-emoji> Usage: <code>.unadmin</code>'
+  user_not_found: '<tg-emoji emoji-id="5408830797513784663">🚫</tg-emoji> User not found.'
+access_categories:
+  modules:
+    label: Packages
+    desc: "rmmod, cleanup and dpkg -l"
+  loader:
+    label: "apt-get"
+    desc: "install packages from files, URLs and repos"
+  config:
+    label: "/etc/mcub.conf"
+    desc: "daemon settings and sysctl parameters"
+  backup:
+    label: "tar czf"
+    desc: "database and packages backup"
+  terminal:
+    label: "bash"
+    desc: "raw shell access on host"
+  eval:
+    label: "exec / eval"
+    desc: "eval and arbitrary code execution"
+  security:
+    label: "sudo / ACL"
+    desc: "root, visudo, chmod and ACL"
+  system:
+    label: "systemctl"
+    desc: "update, restart and system maintenance"
+  inline:
+    label: "Inline"
+    desc: "use inline cmds and mcubd"
+  callback:
+    label: "Callback"
+    desc: "press callback buttons"
+
+presets:
+  user:
+    label: 👤 User
+  programmer:
+    label: 💻 root
+  moderator:
+    label: 🛡 sudo
+
+config:
+  config_menu_text: "{menu_emoji} <b>vim /etc/mcubd.conf</b>
+
+Choose section:"
+  btn_kernel_config: 🪄 Kernel Config
+  btn_modules_config: 🚂 Packages Config
+  kernel_config_title: "{pencil} <b>Kernel Config</b>
+
+{page_emoji} pg <b>{page}/{total_pages}</b> ({total_keys} keys)"
+  modules_config_title: "{puzzle} <b>Packages Config</b>
+
+{page_emoji} pg <b>{page}/{total_pages}</b> ({total_modules} packages)"
+  module_config_title: "{puzzle} <b>Package:</b> <code>{module_name}</code>
+
+{page_emoji} pg <b>{page}/{total_pages}</b> ({total_items} keys)"
+  key_view: "<p>{note} <b>{key}</b> ({type_emoji} {value_type})</p>
+
+{display_value}"
+  btn_back: "⬅️"
+  btn_next: "➡️"
+  filter_all: "❌ all"
+  filter_core: "🛰 system"
+  filter_user: "🎯 user"
+  btn_menu: 🔙 Menu
+  btn_modules: 🔙 Packages
+  btn_back_simple: 🔙 cd ..
+  expired: "❌ ETIMEDOUT: TTL=0"
+  invalid_type: "❌ EINVAL: Invalid config type"
+  not_found: "❌ ENOKEY: No such key"
+  no_config: "❌ ENOENT: Package has no config"
+  no_default: "❌ ENODATA: No default value"
+  not_module_config: "❌ EINVAL: Not a ModuleConfig"
+  not_boolean: "❌ EINVAL: Not boolean"
+  btn_reset_default: ♻️ "git checkout -- key"
+  reset_success: "♻️ git checkout -- done"
+  changed_to: "✅ sysctl {value}"
+  error: "❌ [STDERR]: {error}"
+  key_not_found: "{ballot} <b>ENOKEY</b>: <code>{key}</code>"
+  fcfg_usage: "{gear} <code>.fcfg [set/del/add/dict/list] -m [packages]</code>"
+  not_enough_args: "{cross} EINVAL: Not enough arguments"
+  protected_key: "{cross} <b>EPERM: Protected</b>"
+  set_success: "{check} <b>sysctl</b> <code>{key}</code>=<code>{value}</code>"
+  set_module_success: "{check} <b>sysctl</b> pkg <code>{module}</code> <code>{key}</code>=<code>{value}</code>"
+  delete_success: "{ballot} <b>unset</b> <code>{key}</code>"
+  delete_module_success: "{ballot} <b>unset</b> pkg <code>{module}</code> key <code>{key}</code>"
+  not_found_in_module: "{cross} ENOKEY: Not found in package config"
+  key_exists: "{cross} EEXIST: key exists"
+  add_success: "{check} <b>export</b> <code>{key}</code>"
+  not_dict: "{cross} EINVAL: Key is not a dict"
+  dict_success: "{check} <b>dict</b> <code>{key}[{subkey}]</code> updated"
+  dict_module_success: "{check} <b>dict</b> pkg <code>{module}</code> <code>{key}[{subkey}]</code> updated"
+  not_list: "{cross} EINVAL: Key is not a list"
+  list_success: "{check} <b>push</b> → <code>{key}</code>"
+  list_module_success: "{check} <b>push</b> pkg <code>{module}</code> key <code>{key}</code>"
+  toggle_false: "❌ false"
+  toggle_true: "✅ true"
+  cfg_range_both: "ERANGE: value must be {min}..{max}"
+  cfg_range_min: "ERANGE: value cannot be less than {min}"
+  cfg_range_max: "ERANGE: value cannot exceed {max}"
+  cfg_len_both: "ERANGE: length must be {min}..{max} chars"
+  cfg_len_min: "ERANGE: length must be at least {min} chars"
+  cfg_len_max: "ERANGE: length must be no more than {max} chars"
+  cfg_type_bool: "EINVAL: value must be boolean (true/false)"
+  cfg_choices: "Available options"
+  cfg_placeholders_title: "Custom placeholders"
+  invalid_format: "❌ EINVAL: invalid format"
+  btn_edit: "✏️ vim"
+  btn_delete: "🗑️ rm"
+  btn_reveal: "👁️ cat"
+  btn_list_add: "📝 push"
+  btn_list_del: "🗑️ pop"
+  btn_list_set: "✏️ sed -i"
+  btn_dict_add: "🔑 dict[key]="
+  btn_dict_del: "🗑️ del dict[key]"
+  btn_dict_set: "✏️ dict[key]= (edit)"
+  fcfg_inline_usage: "Usage: fcfg set <key_id> <value> | fcfg list/dict <add/del/set> <key_id> [value] | fcfg package <pkg> ..."
+  fcfg_inline_id_not_found: "❌ ENOKEY: Key ID not found or TTL=0"
+  fcfg_inline_protected: "❌ EPERM: This key is protected"
+  fcfg_confirm_title: "✅ Confirm value"
+  fcfg_confirm_text: "Value will be piped to /etc/mcubd.conf"
+  fcfg_confirm_success: "✅ sysctl {key}={value} - done"
+  fcfg_module_update: "✏️ sysctl <code>{key}</code> for <code>{module}</code> updated!
+
+<blockquote><i>Was: {old}</i>
+
+<b>Now:</b> <code>{new}</code></blockquote>"
+  fcfg_confirm_error: "❌ [STDERR]: error updating config: {error}"
+  fcfg_confirm_expired: "❌ ETIMEDOUT: Confirmation expired or already used"
+  key_deleted: "🗑️ unset - done"
+  value_inserted: "✅ Value inserted"
+  list_empty: "📭 []: list is empty"
+  dict_empty: "📭 {}: dict is empty"
+  list_add_confirm: "➕ push: {value}"
+  list_remove_confirm: "🗑️ pop [{index}]: {value}"
+  list_set_confirm: "✏️ list[{index}]: {old} → {new}"
+  dict_add_confirm: "🔑 dict[{key}] = {value}"
+  dict_remove_confirm: "🗑️ del dict[{key}]"
+  dict_set_confirm: "✏️ dict[{key}]: {old} → {new}"
+  btn_close: "❌ exit 0"

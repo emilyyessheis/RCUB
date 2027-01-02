@@ -1,10 +1,18 @@
 {
   "hotfixes": [
     {
-      "id": "2027-01-02-ataraxia-inlinebot",
+      "id": "2027-01-02-client-api-conversation",
       "min_core_version": "2.4.46",
       "channel": "stable",
       "files": [
+        {
+          "path": "sidecar.py",
+          "sha256": "c0db491c61e227277be23e092bc983c1d8061c0f50307bb80e1e976e19be3b16"
+        },
+        {
+          "path": "compats/hikka/module.py",
+          "sha256": "f23071e4a125d3563b3b52365e9a0df26c5c1bd33ed687e7c410739326119434"
+        },
         {
           "path": "compats/ataraxia/inline_bot.py",
           "sha256": "a9c89100e968caaf88d7986bd5c7cec24aa04b8e91f240111f1b1d2f2103008a"
