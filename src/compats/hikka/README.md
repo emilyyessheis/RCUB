@@ -39,7 +39,7 @@ WebDebugger` (honest: no server), and the inline mixin
 submodules `inline.{form,gallery,list,query_gallery,events,
 bot_pm,token_obtainment}` delegating to the live inline
 proxy. Relative `..log` keeps `HerokuException/
-HikkaException` after the elys compat re-registers it.
+HikkaException` after later compats re-register it.
 Known limits: `dispatcher/configurator/qr` internals are not
 module surface (ImportError), inline token obtainment and
 web debugger are Rust-owned/absent, `set_avatar` needs a

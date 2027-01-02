@@ -885,7 +885,7 @@ pub fn is_framework_package(spec: &str) -> bool {
     matches!(
         norm.as_str(),
         "hikka" | "hikkatl" | "heroku"
-            | "herokutl" | "elys" | "elystl" | "ataraxia"
+            | "herokutl" | "ataraxia"
             | "ataraxiatl" | "ftg" | "friendly-telegram"
             | "friendly_telegram" | "mcub" | "core"
             | "core-inline" | "mcub-utils" | "rcub-modules"
@@ -893,6 +893,7 @@ pub fn is_framework_package(spec: &str) -> bool {
             // blocking: never let pip install the real Pyrogram
             // or a foreign tetko/pixelazer package silently.
             | "dragon" | "dragon-userbot" | "pyrogram" | "tetko"
+            | "elys" | "elystl" | "hotaru"
             | "tetko-userbot" | "pixelazer" | "pixelazertl"
             | "pixelazer-tl" | "hotaru" | "hotaru-sdk"
     )
@@ -1173,7 +1174,7 @@ pub fn strip_empty_meta(text: &str, version: &str, author: &str) -> String {
 }
 
 /// Framework a module was written for, by imports/manifest:
-/// ftg/ataraxia/elys/heroku/hikka, else mcub.
+/// ftg/ataraxia/heroku/hikka, else mcub.
 /// (Dragon/TETKO/Pixelazer compats were removed: their modules
 /// detect as mcub/hikka and fail honestly on import.)
 pub fn detect_framework(source: &str) -> &'static str {
@@ -1185,7 +1186,7 @@ pub fn detect_framework(source: &str) -> &'static str {
     // itself uses the relative Hikka form (`from .. import loader`):
     // XCdn is Ataraxia because it imports ataraxiatl.*, not Hikka.
     // Word-boundary match, so `import ataraxiatlx` does not count.
-    for (tl, fw) in [("ataraxiatl", "ataraxia"), ("elystl", "elys"),
+    for (tl, fw) in [("ataraxiatl", "ataraxia"),
                      ("hikkatl", "hikka"), ("herokutl", "heroku")] {
         for line in head.lines() {
             let l = line.trim_start();
@@ -1197,7 +1198,7 @@ pub fn detect_framework(source: &str) -> &'static str {
             }
         }
     }
-    for fw in ["friendly_telegram", "ftg", "ataraxia", "elys",
+    for fw in ["friendly_telegram", "ftg", "ataraxia",
                "heroku", "hikka"] {
         for line in head.lines() {
             let l = line.trim_start();
@@ -1208,7 +1209,6 @@ pub fn detect_framework(source: &str) -> &'static str {
                 return match fw {
                     "friendly_telegram" | "ftg" => "ftg",
                     "ataraxia" => "ataraxia",
-                    "elys" => "elys",
                     "heroku" => "heroku", _ => "hikka",
                 };
             }
@@ -1893,7 +1893,7 @@ mod tests {
         // and fail honestly on import.
         assert_eq!(detect_framework("HOTARU = {}\n"), "mcub");
         assert_eq!(detect_framework("from ataraxia import loader\n"), "ataraxia");
-        assert_eq!(detect_framework("from elys import loader\n"), "elys");
+        assert_eq!(detect_framework("from elys import loader\n"), "mcub");
         assert_eq!(detect_framework("from pixelazer import loader\n"), "mcub");
         // TETKO compat removed: core.tetko modules detect as
         // mcub and fail honestly on import.
@@ -1922,7 +1922,7 @@ mod tests {
                  from ataraxiatl.tl.types import Message\n\
                  from .. import loader, utils\n"),
             "ataraxia");
-        for (tl, fw) in [("elystl", "elys"), ("hikkatl", "hikka"),
+        for (tl, fw) in [("hikkatl", "hikka"),
                          ("herokutl", "heroku"),
                          ] {
             assert_eq!(

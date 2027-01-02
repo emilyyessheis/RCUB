@@ -46,7 +46,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const VERSION: &str = "2.4.45";
+pub const VERSION: &str = "2.4.46";
 
 /// Command names handle_system answers (plain owner channel). Channel
 /// forms "bot:<name>" / "guest:<name>" are accepted in addition.
@@ -10167,17 +10167,17 @@ fn compats_text() -> String {
     // Ataraxia ships both dialects: Ethene and Rise, both stable.
     const ORDER: &[(&str, &str)] = &[
         ("mcub", "MCUB"),
-        ("hikka", "Hikka"),
-        ("heroku", "Heroku"),
+        // Heroku is a Hikka fork: one merged compat surface,
+        // both hikka.* and heroku.* imports work.
+        ("hikka", "Hikka/Heroku"),
         ("ftg", "FTG"),
-        ("elys", "Elys"),
         ("ataraxia", "Ataraxia Ethene"),
         ("ataraxia-rise", "Ataraxia Rise"),
     ];
     // Internal surfaces, not module-framework compats: never listed.
-    const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon", "tetko"];
+    const HIDDEN: &[&str] = &["telethon", "pixelazer", "dragon", "tetko", "heroku", "elys"];
     // Stable per src/compats/<name>/README.md; the rest are beta.
-    const STABLE: &[&str] = &["mcub", "hikka", "heroku", "ftg", "elys",
+    const STABLE: &[&str] = &["mcub", "hikka", "ftg",
                               "ataraxia", "ataraxia-rise"];
     let names: Vec<&str> = crate::pymodules::compat_names()
         .into_iter()
@@ -11297,8 +11297,8 @@ mod tests {
         let out = handle_system("compats", "", ".", "ru").unwrap();
         // Module-framework compats only: Telethon is
         // internal surfaces and stay hidden visually.
-        assert!(out.contains("Current compats: 7"), "{out}");
-        for name in ["MCUB", "Hikka", "Heroku", "FTG", "Elys",
+        assert!(out.contains("Current compats: 5"), "{out}");
+        for name in ["MCUB", "Hikka/Heroku", "FTG",
                      "Ataraxia Ethene", "Ataraxia Rise"] {
             assert!(out.contains(name), "{name} missing in {out}");
         }
@@ -11311,7 +11311,7 @@ mod tests {
             format!("<a href=\"tg://emoji?id={id}\">{fb}</a>");
         assert!(out.contains(&format!("{} MCUB — stable",
             href("5118861066981344121", "✅"))), "{out}");
-        assert!(out.contains(&format!("{} Hikka — stable",
+        assert!(out.contains(&format!("{} Hikka/Heroku — stable",
             href("5118861066981344121", "✅"))), "{out}");
         assert!(out.contains(&format!("{} Ataraxia Ethene — stable",
             href("5118861066981344121", "✅"))), "{out}");
@@ -11321,6 +11321,7 @@ mod tests {
             href("5118861066981344121", "✅"))), "{out}");
         assert!(!out.contains("beta"), "{out}");
         assert!(!out.contains("Hotaru"), "{out}");
+        assert!(!out.contains("Elys"), "{out}");
         assert!(out.contains("tg://emoji?id=5359785904535774578"), "{out}");
         assert!(!out.contains("🟡"), "{out}");
         // No ChatGPT green-circle / MCUB orange ids in .compats:

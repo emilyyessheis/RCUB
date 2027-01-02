@@ -112,7 +112,7 @@ class HikkaComplex(loader.Module):
             and self.db.pointer("scalar", 9) == 5
             and self.db.get("bucket_key") == 7,
             # Relative ..database/..inline.core resolve through
-            # the shared rcub_modules tree (Elys facades), so
+            # the shared rcub_modules tree (hikka facades), so
             # identity with loader.* is not required there.
             "loader_surface": loader.Database is not None
             and Database is not None

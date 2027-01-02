@@ -92,7 +92,7 @@ def _hh_generate_markup(markup=None, custom_map=None,
 
 class _MarkupRows(list):
     """process_buttons result: rows list (Hikka) that also
-    answers markup-dict access (Elys relative tree shares
+    answers markup-dict access (the relative tree shares
     rcub_modules.inline.utils)."""
 
     def get(self, key, default=None):

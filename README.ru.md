@@ -35,8 +35,8 @@ Heroku и других ставятся одинаково: ответом `.im`
 - ⚡ **Быстрый рестарт** — ленивые компаты, кэши байткода и метаданных,
   параллельный lifecycle модулей; строка `[boot]` показывает, куда
   ушла каждая миллисекунда.
-- 🧩 **Компаты модулей** — MCUB, Hikka и Heroku стабильны; Ataraxia,
-  Elys и Hotaru (`.hmod` / `.hkernel` / `.hbk`) в бете. Каждый компат —
+- 🧩 **Компаты модулей** — MCUB, Hikka и Heroku стабильны; Ataraxia
+  и Hotaru (`.hmod` / `.hkernel` / `.hbk`) в бете. Каждый компат —
   настоящий многофайловый пакет в `src/compats/`.
 - 🔃 **Каналы обновлений** — Stable или Fast, выбор инлайн-формой.
   Хотфиксы Python-части едут с ветки `hotfixes` и применяются **без
@@ -59,7 +59,7 @@ Heroku и других ставятся одинаково: ответом `.im`
 | Ядро | Rust (grammers MTProto) | Python (Telethon) | Python (Telethon) |
 | Язык модулей | Python (сайдкар) | Python | Python |
 | Свои модули | нативные MCUB | нативные MCUB | нативные Hikka |
-| Чужие модули | компаты Hikka, Heroku, Ataraxia, Elys, Hotaru | компат Hikka | — |
+| Чужие модули | компаты Hikka, Heroku, Ataraxia, Hotaru | компат Hikka | — |
 | Обновления | каналы Stable/Fast, хотфиксы без рестарта ядра, проверка digest | git / релиз | git |
 | Платформы | Termux arm64, Linux x86_64, Docker | Linux, Termux, Docker | Linux, Termux, Docker |
 | Формат конфига | `config.json` от MCUB | `config.json` от MCUB | свой |
@@ -159,7 +159,6 @@ cp target/release/rcub ./rcub
 | `src/compats/hikka` | Hikka | 🟢 stable |
 | `src/compats/heroku` | Heroku | 🟢 stable |
 | `src/compats/ataraxia` | Ataraxia | 🟡 beta |
-| `src/compats/elys` | Elys | 🟡 beta |
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, через `.im` / `.um`) | 🟡 beta |
 
 Каждый компат лежит в своей папке со своим README.

@@ -37,8 +37,8 @@ def _hh_patch_stub_finder():
     finder_cls.find_spec = find_spec
     # Relative imports resolve to rcub_modules.*: allow the
     # Hikka/Heroku-only submodules there too.
-    known = getattr(finder_cls, "_ELYS_KNOWN", frozenset())
-    finder_cls._ELYS_KNOWN = known | _HH_KNOWN_SUBMODULES
+    known = getattr(finder_cls, "_RCUB_KNOWN", frozenset())
+    finder_cls._RCUB_KNOWN = known | _HH_KNOWN_SUBMODULES
 
 
 def _hh_patch_lifecycle():
@@ -175,19 +175,18 @@ def _hh_patch_shared(shared):
     if proxy_cls is not None:
         _hh_patch_allmodules(proxy_cls, restrict_aliases=True)
     _hh_patch_stub_finder()
-    # The elys compat re-registers rcub_modules.inline.utils
-    # (relative imports) with its own process_buttons=dict-form;
-    # restore the dual-shape Hikka one there so relative
-    # `from ..inline.utils import process_buttons` works for
-    # both dialects.
+    # Later compats re-register rcub_modules.inline.utils
+    # (relative imports); restore the dual-shape Hikka one there
+    # so relative `from ..inline.utils import process_buttons`
+    # works for every dialect.
     if not getattr(_make_module, "_hh_wrapped", False):
         original_make = _make_module
 
         def make_module(name, *args, **kwargs):
             module = original_make(name, *args, **kwargs)
             if name.endswith("._internal"):
-                # elys re-registers rcub_modules._internal after
-                # hikka; relative `from .._internal import
+                # Later compats re-register rcub_modules._internal
+                # after hikka; relative `from .._internal import
                 # redact/private_write/...` must keep working.
                 for _key, _value in (
                         ("redact", _hh_redact),
@@ -209,7 +208,7 @@ def _hh_patch_shared(shared):
                 if _log_mod is not None:
                     module.log = _log_mod
             if name.endswith(".log") or name == "rcub_modules.log":
-                # elys re-registers rcub_modules.log after hikka;
+                # Later compats re-register rcub_modules.log;
                 # relative `from ..log import HerokuException`
                 # must keep working for every dialect.
                 if not hasattr(module, "HerokuException"):
@@ -220,8 +219,7 @@ def _hh_patch_shared(shared):
                     name.rpartition(".")[0])
                 if _parent is not None:
                     _parent.log = module
-            if name in ("rcub_modules.inline.utils",
-                        "elys.inline.utils"):
+            if name == "rcub_modules.inline.utils":
                 module.process_buttons = _hh_process_buttons
                 module.generate_markup = _hh_generate_markup
                 module.InlineMarkupBuilder = \

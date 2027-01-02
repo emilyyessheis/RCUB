@@ -76,8 +76,7 @@ def _entity_extra_attrs():
         deadline = time.time() + timeout
         while time.time() < deadline:
             channel_id = _DB.get(
-                "ataraxia.forums", "channel_id", None) or _DB.get(
-                    "elys.forums", "channel_id", None)
+                "ataraxia.forums", "channel_id", None)
             if channel_id:
                 return channel_id
             await asyncio.sleep(0.5)

@@ -36,7 +36,7 @@ MCUB, Hikka, Heroku and more install the same way: reply with `.im`.
 - ⚡ **Fast restart** — lazy compats, bytecode and metadata caches,
   parallel module lifecycle; a one-line `[boot]` summary shows where
   every millisecond went.
-- 🧩 **Module compats** — MCUB, Hikka, Heroku, FTG, Elys and
+- 🧩 **Module compats** — MCUB, Hikka, Heroku, FTG and
   Ataraxia (Ethene and Rise) modules are all stable.
   Each compat is a real multi-file package under `src/compats/`.
 - 🔃 **Update channels** — Stable or Fast, picked in an inline form.
@@ -59,7 +59,7 @@ MCUB, Hikka, Heroku and more install the same way: reply with `.im`.
 | Kernel | Rust (grammers MTProto) | Python (Telethon) | Python (Telethon) |
 | Module language | Python (sidecar) | Python | Python |
 | Own modules | MCUB native | MCUB native | Hikka native |
-| Foreign modules | Hikka, Heroku, FTG, Ataraxia, Elys compats | Hikka compat | — |
+| Foreign modules | Hikka, Heroku, FTG, Ataraxia compats | Hikka compat | — |
 | Updates | Stable/Fast channels, hotfixes without core restart, digest-verified | git / release update | git update |
 | Platforms | Termux arm64, Linux x86_64, Docker | Linux, Termux, Docker | Linux, Termux, Docker |
 | Config format | MCUB `config.json` | MCUB `config.json` | own |
@@ -161,7 +161,6 @@ version.
 | `src/compats/heroku` | Heroku | 🟢 stable |
 | `src/compats/ftg` | FTG (Friendly Telegram) | 🟢 stable |
 | `src/compats/ataraxia` | Ataraxia Ethene + Rise | 🟢 stable |
-| `src/compats/elys` | Elys | 🟢 stable |
 
 Each compat lives in its own folder with its own README.
 
@@ -180,6 +179,11 @@ Python-side fixes (compats, sidecar) ship as **hotfixes** from the
 restart and automatic rollback — the core never restarts for them.
 Format and promotion process: [`HOTFIXES.md`](HOTFIXES.md). Core
 updates download the asset for your CPU and verify its SHA256 digest.
+
+## What's new in 2.4.46
+
+- Live rich forms: a bot rich form now edits in place while the module handler is still running (inline_message_id tracked from the chosen inline result), so streaming answers and the final edit land in the same form instead of sticking on the loading text.
+- Rust compat (opt-in, `RCUB_RUST_COMPAT=1`): embedded CPython via PyO3 with MCUB, Hikka/Heroku, FTG and Ataraxia Rise/Ethene surfaces defined in Rust; the sidecar remains the default.
 
 ## What's new in 2.4.45
 

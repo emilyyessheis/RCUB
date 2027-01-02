@@ -20,10 +20,11 @@ def _attach_db_asset_methods(owner_key):
     already provide them). Assets live in the content channel
     recorded under <owner_key>.forums, upstream-style; without it
     the honest NoAssetsChannel/NoContentChannel is raised."""
-    elys_db_mod = sys.modules.get("elys.database")
-    no_assets = getattr(elys_db_mod, "NoAssetsChannel", None) or \
+    # Same exception classes the hikka compat registers on
+    # rcub_modules.database (identity across dialects).
+    no_assets = globals().get("NoAssetsChannel") or \
         type("NoAssetsChannel", (Exception,), {})
-    no_content = getattr(elys_db_mod, "NoContentChannel", None) or \
+    no_content = globals().get("NoContentChannel") or \
         type("NoContentChannel", (Exception,), {})
 
     def _channel_and_topic():

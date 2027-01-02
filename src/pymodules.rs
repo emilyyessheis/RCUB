@@ -200,6 +200,8 @@ pub struct PyModules {
     meta_fp: Arc<RwLock<String>>,
     base_dir: PathBuf,
     hotfix_restarting: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "rust-compat")]
+    embedded: Arc<std::sync::Mutex<Option<crate::rust_compat::RustCompat>>>,
 }
 
 struct Inner {
@@ -283,6 +285,8 @@ impl PyModules {
             base_dir: base_dir.clone(),
             hotfix_restarting: Arc::new(
                 std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "rust-compat")]
+            embedded: Arc::new(std::sync::Mutex::new(None)),
         };
         this.load_all().await?;
         // A hotfix applied just before a core restart: the overlay
@@ -921,7 +925,191 @@ impl PyModules {
         self.hotfix_restarting.store(false, Ordering::SeqCst);
     }
 
+
+    /// Embedded Rust-compat backend (RCUB_RUST_COMPAT=1): module
+    /// load/dispatch/watcher/callback/inline/ping/meta run in-process
+    /// through PyO3 Rust classes; sidecar stays fallback otherwise.
+    #[cfg(feature = "rust-compat")]
+    async fn embedded_request(&self, req: &Value) -> Option<Result<Value, String>> {
+        let kind = req.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+        let modules_dir = { self.inner.lock().await.modules_dir.clone() };
+        let embedded = self.embedded.clone();
+        let req = req.clone();
+        // Client RPC bridge: embedded ClientProxy calls land in
+        // the same ActionHandler (grammers) the sidecar uses.
+        {
+            let handler = self.handler.read().ok().and_then(|h| h.clone());
+            let handle = tokio::runtime::Handle::current();
+            crate::rust_compat::set_action_handler(handler.map(|h| {
+                let handle = handle.clone();
+                std::sync::Arc::new(move |action: Value| {
+                    let h = h.clone();
+                    handle.block_on(async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(180),
+                            h(action),
+                        )
+                        .await
+                        .map_err(|_| "client rpc timeout".to_string())?
+                    })
+                }) as crate::rust_compat::SyncActionHandler
+            }));
+        }
+        let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            let mut guard = embedded.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(crate::rust_compat::RustCompat::new());
+            }
+            let compat = guard.as_mut().unwrap();
+            let outputs = |edits: Vec<String>, replies: Vec<String>, compat: &crate::rust_compat::RustCompat| {
+                let mut outs: Vec<Value> = Vec::new();
+                for e in edits { outs.push(json!({"kind":"edit","html":e,"text":e})); }
+                for r in replies { outs.push(json!({"kind":"reply","html":r,"text":r})); }
+                for (kind, text, buttons) in compat.drain_forms() {
+                    let rows: Value = serde_json::from_str(&buttons).unwrap_or(json!([]));
+                    outs.push(json!({"kind": if kind=="rich_form" {"rich_form"} else {"inline_form"},
+                        "html": text, "text": text, "buttons": rows}));
+                }
+                outs
+            };
+            match kind.as_str() {
+                "load_all" => {
+                    *compat = crate::rust_compat::RustCompat::new();
+                    let results = compat.load_dir(&modules_dir);
+                    let mut errors = Vec::new();
+                    let mut modules = Vec::new();
+                    for (name, res) in results {
+                        match res { Ok(_) => modules.push(name),
+                            Err(e) => errors.push(format!("{name}: {e}")) }
+                    }
+                    Ok(json!({"type":"ready","commands":compat.command_names(),
+                        "modules":modules,"errors":errors,"watchers":compat.watcher_count(),
+                        "command_meta":[],"module_meta":[],"conflicts":[],"events":[],
+                        "event_handlers":0,"meta_fp":"embedded"}))
+                }
+                "command" => {
+                    let name = req.get("name").and_then(Value::as_str).unwrap_or("");
+                    if !compat.command_names().iter().any(|c| c == name) {
+                        return Ok(json!({"type":"result","found":false,"outputs":[]}));
+                    }
+                    let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.dispatch_text(name, text, chat_id, sender_id, message_id) {
+                        Ok((edits, replies, _deleted)) => Ok(json!({"type":"result","found":true,
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => Ok(json!({"type":"result","found":true,"outputs":[
+                            {"kind":"edit","html":format!("<b>❌ {e}</b>"),"text":e}]})),
+                    }
+                }
+                "watcher" => {
+                    let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    let outgoing = req.get("outgoing").and_then(Value::as_bool).unwrap_or(true);
+                    match compat.dispatch_watchers_text(text, chat_id, sender_id, message_id, outgoing) {
+                        Ok((edits, replies)) => Ok(json!({"type":"result",
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => { eprintln!("[embedded] watcher: {e}");
+                            Ok(json!({"type":"result","outputs":[]})) }
+                    }
+                }
+                "callback" => {
+                    let token = req.get("token").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.run_callback(token, chat_id, sender_id, message_id) {
+                        Ok((edits, replies)) => Ok(json!({"type":"result",
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => { eprintln!("[embedded] callback: {e}");
+                            Ok(json!({"type":"result","outputs":[]})) }
+                    }
+                }
+                "event" => {
+                    let event_type = req.get("event_type").and_then(Value::as_str).unwrap_or("");
+                    let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.dispatch_event(event_type, text, chat_id, sender_id, message_id) {
+                        Ok((edits, replies)) => Ok(json!({"type":"result",
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => { eprintln!("[embedded] event: {e}");
+                            Ok(json!({"type":"result","outputs":[]})) }
+                    }
+                }
+                "eval" => {
+                    let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.eval_code(code, chat_id, sender_id, message_id) {
+                        Ok(text) => Ok(json!({"type":"result","outputs":[
+                            {"kind":"eval","text":text,"html":text}]})),
+                        Err(e) => Ok(json!({"type":"result","outputs":[
+                            {"kind":"eval","text":e,"html":e}]})),
+                    }
+                }
+                "inline" => {
+                    let query = req.get("query").and_then(Value::as_str).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.run_inline(query, chat_id, sender_id) {
+                        Ok((edits, replies)) => Ok(json!({"type":"result",
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => { eprintln!("[embedded] inline: {e}");
+                            Ok(json!({"type":"result","outputs":[]})) }
+                    }
+                }
+                "chosen" => {
+                    let token = req.get("temp_id").and_then(Value::as_str)
+                        .or_else(|| req.get("token").and_then(Value::as_str)).unwrap_or("");
+                    let typed = req.get("typed_text").and_then(Value::as_str)
+                        .or_else(|| req.get("query").and_then(Value::as_str)).unwrap_or("");
+                    let chat_id = req.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+                    let sender_id = req.get("sender_id").and_then(Value::as_i64).unwrap_or(0);
+                    let message_id = req.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                    match compat.run_chosen(token, typed, chat_id, sender_id, message_id) {
+                        Ok((edits, replies)) => Ok(json!({"type":"result",
+                            "outputs": outputs(edits, replies, compat)})),
+                        Err(e) => { eprintln!("[embedded] chosen: {e}");
+                            Ok(json!({"type":"result","outputs":[]})) }
+                    }
+                }
+                "atx_install" => {
+                    let path = req.get("path").and_then(Value::as_str).unwrap_or("");
+                    match compat.atx_install_path(path, &modules_dir) {
+                        Ok(v) => Ok(v),
+                        Err(e) => Ok(json!({"ok":false,"error":e})),
+                    }
+                }
+                "ping" => Ok(json!({"type":"result","text":"pong"})),
+                "meta" => Ok(json!({"type":"ready","commands":compat.command_names(),
+                    "modules":compat.module_names(),"errors":[],"watchers":compat.watcher_count(),
+                    "command_meta":[],"module_meta":[],"conflicts":[],"events":[],
+                    "event_handlers":0,"meta_fp":"embedded"})),
+                "set_prefix" | "set_language" => Ok(json!({"type":"result","outputs":[]})),
+                _ => Err(format!("embedded: unsupported request {kind}")),
+            }
+        }).await;
+        match result {
+            Ok(Ok(v)) => Some(Ok(v)),
+            Ok(Err(e)) if e.starts_with("embedded: unsupported") => None,
+            Ok(Err(e)) => Some(Err(e)),
+            Err(e) => Some(Err(format!("embedded task: {e}"))),
+        }
+    }
+
     async fn request(&self, req: &Value, timeout: Duration) -> Result<Value, String> {
+        #[cfg(feature = "rust-compat")]
+        if crate::rust_compat::enabled() {
+            if let Some(result) = self.embedded_request(req).await {
+                return result;
+            }
+        }
         if hotfix_pending(&self.base_dir)
             && !self.hotfix_restarting.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -1740,21 +1928,6 @@ const COMPAT_FILES: &[(&str, &str)] = &[
     ("heroku/register.py", include_str!("compats/heroku/register.py")),
     ("heroku/surface.py", include_str!("compats/heroku/surface.py")),
     ("heroku/utils.py", include_str!("compats/heroku/utils.py")),
-    ("elys/compat.py", include_str!("compats/elys/compat.py")),
-    ("elys/assets.py", include_str!("compats/elys/assets.py")),
-    ("elys/configurator.py", include_str!("compats/elys/configurator.py")),
-    ("elys/database.py", include_str!("compats/elys/database.py")),
-    ("elys/dispatcher.py", include_str!("compats/elys/dispatcher.py")),
-    ("elys/emojis.py", include_str!("compats/elys/emojis.py")),
-    ("elys/inline.py", include_str!("compats/elys/inline.py")),
-    ("elys/inline_tl.py", include_str!("compats/elys/inline_tl.py")),
-    ("elys/internal.py", include_str!("compats/elys/internal.py")),
-    ("elys/log.py", include_str!("compats/elys/log.py")),
-    ("elys/pointers.py", include_str!("compats/elys/pointers.py")),
-    ("elys/qr.py", include_str!("compats/elys/qr.py")),
-    ("elys/register.py", include_str!("compats/elys/register.py")),
-    ("elys/storage.py", include_str!("compats/elys/storage.py")),
-    ("elys/surface.py", include_str!("compats/elys/surface.py")),
     ("mcub/compat.py", include_str!("compats/mcub/compat.py")),
     ("mcub/inline.py", include_str!("compats/mcub/inline.py")),
     ("mcub/loader.py", include_str!("compats/mcub/loader.py")),
@@ -1888,7 +2061,7 @@ try:
     _HANDLER_TIMEOUT = float(os.environ.get("RCUB_PY_TIMEOUT_SEC") or 170)
 except ValueError:
     _HANDLER_TIMEOUT = 170.0
-_VERSION = "2.4.45"
+_VERSION = "2.4.46"
 _VERSION_TUPLE = (2, 4, 25)
 _BOOT_TIMING = bool(os.environ.get("RCUB_BOOT_TIMING"))
 _UNSET = object()
@@ -3840,15 +4013,19 @@ class Database:
 
     # hikka-style sync API
     def _legacy_owners(self, owner):
-        # Elys Database._get_raw: elys.* falls back to the legacy
-        # heroku./hikka./legacy./ftg. owners (and ElysX -> HerokuX/
-        # HikkaX) so migrated installs keep their settings.
-        if isinstance(owner, str) and owner.startswith("elys."):
-            suffix = owner[5:]
+        # Ataraxia Database._get_raw: ataraxia.* falls back to the
+        # legacy elys./heroku./hikka./legacy./ftg. owners (and
+        # AtaraxiaX -> ElysX/HerokuX/HikkaX) so migrated installs
+        # keep their settings. The elys.* buckets are persisted
+        # data only (tsec rules, content channel); the Elys compat
+        # itself was removed and writes go to ataraxia.*.
+        if isinstance(owner, str) and owner.startswith("ataraxia."):
+            suffix = owner[9:]
             return [pfx + suffix for pfx in
-                    ("heroku.", "hikka.", "legacy.", "ftg.")]
-        if isinstance(owner, str) and owner.startswith("Elys"):
-            return ["Heroku" + owner[4:], "Hikka" + owner[4:]]
+                    ("elys.", "heroku.", "hikka.", "legacy.", "ftg.")]
+        if isinstance(owner, str) and owner.startswith("Ataraxia"):
+            return [pfx + owner[8:] for pfx in
+                    ("Elys", "Heroku", "Hikka")]
         return []
 
     def get(self, owner, key=None, default=None):
@@ -3869,7 +4046,7 @@ class Database:
         return default
 
     def update(self, *args, **kwargs):
-        """Elys dict-style update({owner: {...}}) plus the sidecar
+        """Ataraxia dict-style update({owner: {...}}) plus sidecar
         forms update(owner, {k: v}) / update(owner, key, value)."""
         if args and isinstance(args[0], str):
             owner = args[0]
@@ -3890,15 +4067,17 @@ class Database:
         return True
 
     async def init(self, *args, **kwargs):
-        """Elys Database.init: no redis/file re-read in RCUB (the
-        sidecar db is already loaded); report content-channel state
-        without creating anything at import/init time."""
-        return bool(self.get("elys.forums", "channel_id", None)
+        """Ataraxia Database.init: no redis/file re-read in RCUB
+        (the sidecar db is already loaded); report content-channel
+        state without creating anything at import/init time."""
+        return bool(self.get("ataraxia.forums", "channel_id", None)
                     or self.get("heroku.forums", "channel_id", None))
 
     def _content_channel_id(self):
-        for owner in ("elys.forums", "heroku.forums", "hikka.forums",
-                      "ataraxia.forums"):
+        # elys.forums last: legacy bucket from before the Elys
+        # compat was removed (read-only migration fallback).
+        for owner in ("ataraxia.forums", "heroku.forums",
+                      "hikka.forums", "elys.forums"):
             cid = self.get(owner, "channel_id", None)
             if cid:
                 return cid
@@ -3906,7 +4085,7 @@ class Database:
 
     async def ensure_content_channel(self, *args, **kwargs):
         """Existing content channel entity, creating the forum via
-        utils.asset_channel when none is recorded (Elys semantics).
+        utils.asset_channel when none is recorded.
         Returns the entity, or None when no client is available."""
         client = globals().get("_CLIENT")
         cid = self._content_channel_id()
@@ -3921,21 +4100,22 @@ class Database:
         if client is None or asset_channel is None:
             return None
         peer, _created = await asset_channel(
-            client, kwargs.get("title") or "elys-userbot",
+            client, kwargs.get("title") or "ataraxia-userbot",
             kwargs.get("description")
-            or "Content related to Elys will be here",
+            or "Content related to Ataraxia will be here",
             silent=True, invite_bot=True, forum=True,
             hide_general=True)
         peer_id = getattr(peer, "id", None) or peer
         if peer_id:
-            self.set("elys.forums", "channel_id", int(peer_id))
-            if not self.get("elys.forums", "forums_cache", None):
-                self.set("elys.forums", "forums_cache",
-                         {"elys-userbot": {}})
+            self.set("ataraxia.forums", "channel_id", int(peer_id))
+            if not self.get("ataraxia.forums", "forums_cache", None):
+                self.set("ataraxia.forums", "forums_cache",
+                         {"ataraxia-userbot": {}})
         return peer
 
     async def _assets_topic_id(self, channel_id):
-        cache = self.get("elys.forums", "forums_cache", {}) or {}
+        # Legacy elys.forums cache included via _legacy_owners.
+        cache = self.get("ataraxia.forums", "forums_cache", {}) or {}
         if isinstance(cache, dict):
             for topics in cache.values():
                 if isinstance(topics, dict) and topics.get("Assets"):
@@ -3954,8 +4134,9 @@ class Database:
         topic_id = getattr(topic, "id", None)
         if topic_id:
             cache = cache if isinstance(cache, dict) else {}
-            cache.setdefault("elys-userbot", {})["Assets"] = topic_id
-            self.set("elys.forums", "forums_cache", cache)
+            cache.setdefault("ataraxia-userbot", {})["Assets"] = \
+                topic_id
+            self.set("ataraxia.forums", "forums_cache", cache)
         return topic_id
 
     async def store_asset(self, message, *args, **kwargs):
@@ -8309,7 +8490,7 @@ class InlineMessage(Event):
         self.builder = _ArticleBuilder(self._collector)
         self.from_user = self.sender
         self._answered = False
-        # Elys InlineMessage surface: .form dict, ._units,
+        # Ataraxia InlineMessage surface: .form dict, ._units,
         # .inline_manager, .original_call on callback calls.
         # .form is the full unit snapshot (uid/id/message/top_msg_id
         # + text/chat/buttons/form) on messages AND callback calls
@@ -8460,6 +8641,34 @@ class InlineMessage(Event):
         return self
 
     async def edit_rich(self, html=None, text=None, **kwargs):
+        if getattr(self, "_live_form", False) \
+                and self.inline_message_id:
+            marker = self._inherit_unit_form(kwargs)
+            html = _screen_payload(html, kwargs)
+            if isinstance(text, Screen):
+                text = _screen_payload(text, kwargs)
+                html = html or text
+            buttons, spec = self._output_kwargs(kwargs)
+            self._finish_form_edit_spec(spec, marker)
+            rich = _rich_payload(html=html, text=text, kwargs=kwargs)
+            try:
+                await _rpc({
+                    "kind": "live_edit_rich",
+                    "inline_message_id": self.inline_message_id,
+                    "chat_id": self.chat_id,
+                    "text": rich.get("rich_html")
+                        or rich.get("rich_markdown") or text or "",
+                    "rich": rich,
+                    "buttons": _normalize_buttons_with(
+                        buttons, spec.get("_button_defaults")),
+                    "buttons_set": buttons is not None,
+                })
+                self.text = rich.get("rich_html") or self.text
+                return self
+            except Exception:
+                # Live edit failed: fall through to collector so
+                # the final render still lands after the handler.
+                self._live_form = False
         marker = self._inherit_unit_form(kwargs)
         html = _screen_payload(html, kwargs)
         if isinstance(text, Screen):
@@ -8498,12 +8707,10 @@ class InlineMessage(Event):
         return await self.delete(*args, **kwargs)
 
 
-# Elys/Hikka inline types (elys/inline/types.py): distinct classes,
-# not one alias. InlineCall/BotInlineCall are callback calls
-# (answer = toast), BotInlineMessage/BotMessage are bot-sent
-# messages (answer = send), InlineQuery answers inline queries.
-ElysReplyMarkup = list
-ELYS_VERSION = (0, 1, 1)
+# Hikka/Ataraxia inline types: distinct classes, not one alias.
+# InlineCall/BotInlineCall are callback calls (answer = toast),
+# BotInlineMessage/BotMessage are bot-sent messages (answer =
+# send), InlineQuery answers inline queries.
 import enum as _enum_mod
 class BotUpdateType(str, _enum_mod.Enum):
     Message = "message"
@@ -8560,7 +8767,7 @@ class BotInlineMessage(InlineMessage):
 
 
 class BotMessage(BotInlineMessage):
-    """Plain bot message proxy (elys BotMessage)."""
+    """Plain bot message proxy (ataraxia BotMessage)."""
 
 
 class BotInlineCall(BotInlineMessage):
@@ -8741,7 +8948,7 @@ def _download_https(url, timeout=30, max_bytes=5 * 1024 * 1024):
     _ssrf_check_url(url)
     opener = urllib.request.build_opener(_GuardedRedirect())
     request = urllib.request.Request(
-        url, headers={"User-Agent": "RCUB/2.4.45"})
+        url, headers={"User-Agent": "RCUB/2.4.46"})
     with opener.open(request, timeout=timeout) as response:
         _ssrf_check_url(response.geturl())
         data = response.read(max_bytes + 1)
@@ -8825,7 +9032,7 @@ async def _import_lib_locked(url, name, _did_requirements,
         if _did_requirements:
             raise
         # Shared requires parser: framework names (hikka/
-        # hikka/heroku/elys/ataraxia/ftg) are filtered inside
+        # hikka/heroku/ataraxia/ftg) are filtered inside
         # _pip_install, commas/versions/comments handled there.
         requirements = _parse_requires_text(code)
         if requirements:
@@ -10471,7 +10678,7 @@ class _InlineProxy:
     def __init__(self):
         self._bot_username = os.environ.get(
             "RCUB_INLINE_BOT_USERNAME") or ""
-        # Elys InlineManager state modules touch directly.
+        # InlineManager state modules touch directly.
         self._units = {}
         self._custom_map = {}
         self._me = None
@@ -10914,7 +11121,9 @@ class _InlineProxy:
                 media = kwargs[alias]
                 media_kind = media_kind or alias
         form_id = "form_" + uuid.uuid4().hex[:16]
-        ttl = kwargs.get("ttl", 200)
+        # Rich (live) forms stream during generation: 200s expired
+        # mid-answer and killed Stop/Steer/Actions. Default a day.
+        ttl = kwargs.get("ttl", 86400 if rich else 200)
         if ttl is None:
             ttl = 3600
         defaults = _button_defaults_from(kwargs) or {}
@@ -10994,13 +11203,42 @@ class _InlineProxy:
                     else None),
                 text=text, kwargs=kwargs, for_inline=True)
         kind = "rich_form" if rich else "inline_form"
-        collector.add(kind, text, chat_id, buttons, **spec)
+        live_inline_id = None
+        if rich and form["auto_send"]:
+            # Live rich form: kernel creates the bot form NOW and
+            # returns its inline_message_id, so edit_rich during
+            # the handler (streaming status, final answer) edits
+            # the same form in Telegram instead of collapsing
+            # into a collector output rendered after return.
+            try:
+                result = await _rpc({
+                    "kind": "live_rich_form",
+                    "form_id": form_id,
+                    "chat_id": chat_id,
+                    "text": _text_of(text),
+                    "rich": spec.get("rich"),
+                    "form": form,
+                    "buttons": _normalize_buttons_with(
+                        buttons, defaults),
+                    "buttons_set": buttons is not None,
+                })
+                if isinstance(result, dict) and result.get(
+                        "inline_message_id"):
+                    live_inline_id = result["inline_message_id"]
+            except Exception as live_err:
+                print("[live_rich_form] fallback:", live_err,
+                      flush=True)
+                live_inline_id = None
+        if live_inline_id is None:
+            collector.add(kind, text, chat_id, buttons, **spec)
         if detached:
             _STATE.pending_outputs.extend(collector.outputs)
         form_message = InlineMessage(
             text=_text_of(text), chat_id=chat_id or 0,
             collector=collector, unit_id=form_id,
+            inline_message_id=live_inline_id,
             sender_id=getattr(message, "sender_id", 0) or 0)
+        form_message._live_form = live_inline_id is not None
         self._units[form_id] = {
             "id": form_id, "text": _text_of(text),
             "buttons": buttons, "chat": chat_id,
@@ -11096,7 +11334,7 @@ class _InlineProxy:
                 media = item
             text = session.get("caption") or session.get("text") or ""
             if isinstance(text, (list, tuple)):
-                # Elys caption=[per-photo captions]
+                # caption=[per-photo captions] dialect
                 text = text[page] if page < len(text) else ""
             if callable(text):
                 try:
@@ -11209,7 +11447,7 @@ class _InlineProxy:
         if rows is None:
             rows = kwargs.get("media")
         if rows is None:
-            # Elys gallery(message=, next_handler=[urls]|callable,
+            # gallery(message=, next_handler=[urls]|callable,
             # caption=str|list|callable, custom_buttons=)
             rows = kwargs.get("next_handler")
         rest = list(args)
@@ -11330,7 +11568,7 @@ class _InlineProxy:
 
     async def query_gallery(self, query=None, items=None, *args,
                             **kwargs):
-        """Elys query_gallery(query, items=[{title, description,
+        """query_gallery(query, items=[{title, description,
         next_handler, caption}]) -> answer the inline query with
         one article per gallery; pressing opens via form buttons
         is approximated by the article text/caption."""
@@ -11429,7 +11667,7 @@ class _InlineProxy:
 
     def generate_markup(self, buttons=None, markup_obj=None,
                         **kwargs):
-        # Elys: generate_markup(markup_obj=[[{text, callback|url,
+        # generate_markup(markup_obj=[[{text, callback|url,
         # style, emoji_id, action, input}]]); Hikka positional.
         # Normalization registers callback tokens downstream, so
         # the returned markup is pressable, not dead.
@@ -12134,8 +12372,7 @@ def _raw_value(value):
             or "telethon" in type(value).__module__ \
             or "herokutl" in type(value).__module__ \
             or "hikkatl" in type(value).__module__ \
-            or "ataraxiatl" in type(value).__module__ \
-            or "elystl" in type(value).__module__:
+            or "ataraxiatl" in type(value).__module__:
         return {"__stub__": cls_name,
                 "module": type(value).__module__,
                 "args": [_raw_value(a)
@@ -12685,7 +12922,7 @@ class _ClientProxy(_ClientType):
 
     @property
     def dispatcher(self):
-        # elys/ataraxia modules reach security via
+        # ataraxia modules reach security via
         # client.dispatcher.security; it must be the SAME manager
         # object allmodules.security exposes, not a fresh checker
         # whose rules/sgroups would diverge.
@@ -13679,7 +13916,7 @@ class _AllModules:
             return False
         return await _unload_instance(instance)
 
-    # --- Modules management API (elys/ataraxia loader.Modules) ---
+    # --- Modules management API (ataraxia loader.Modules) ---
     def _instance_names(self, instance):
         return {getattr(instance, "name", ""), type(instance).__name__,
                 getattr(instance, "_rcub_stem", "")} - {""}
@@ -15304,7 +15541,7 @@ class _ModuleDbProxy:
         self._check_write(module)
         return _DB.mark_installed(module)
 
-    # Asset channel (hikka/heroku/elys Database surface): modules
+    # Asset channel (hikka/heroku/ataraxia Database surface):
     # call self.db.store_asset/fetch_asset/ensure_content_channel.
     async def store_asset(self, message, *args, **kwargs):
         return await _DB.store_asset(message, *args, **kwargs)
@@ -16099,7 +16336,9 @@ class SecurityChecker:
                     break
         return result
 
-    # --- SecurityManager rules API (elys/ataraxia security.py) ---
+    # --- SecurityManager rules API (ataraxia security.py;
+    # persisted under ataraxia.security, legacy elys.security
+    # bucket still read via Database._legacy_owners) ---
     def _db_or_default(self):
         return self.db if self.db is not None else _DB
 
@@ -16108,13 +16347,13 @@ class SecurityChecker:
         db supports it (mutations save), else a plain list copy."""
         db = self._db_or_default()
         try:
-            value = db.pointer("elys.security", kind, [])
+            value = db.pointer("ataraxia.security", kind, [])
             if isinstance(value, list):
                 return value
         except Exception:
             pass
         try:
-            raw = db.get("elys.security", kind, []) or []
+            raw = db.get("ataraxia.security", kind, []) or []
         except Exception:
             raw = []
         return list(raw) if isinstance(raw, list) else []
@@ -16122,7 +16361,7 @@ class SecurityChecker:
     def _save_rules(self, kind, rules):
         try:
             self._db_or_default().set(
-                "elys.security", kind, [dict(r) for r in rules
+                "ataraxia.security", kind, [dict(r) for r in rules
                                         if isinstance(r, dict)])
         except Exception:
             pass
@@ -16153,7 +16392,7 @@ class SecurityChecker:
             return self._default_value
         try:
             value = self._db_or_default().get(
-                "elys.security", "default", None)
+                "ataraxia.security", "default", None)
         except Exception:
             value = None
         return value if isinstance(value, int) else DEFAULT_PERMISSIONS
@@ -16162,7 +16401,8 @@ class SecurityChecker:
     def default(self, value):
         self._default_value = value
         try:
-            self._db_or_default().set("elys.security", "default", value)
+            self._db_or_default().set(
+                "ataraxia.security", "default", value)
         except Exception:
             pass
 
@@ -16174,7 +16414,7 @@ class SecurityChecker:
             return self._any_admin
         try:
             return bool(self._db_or_default().get(
-                "elys.security", "any_admin", False))
+                "ataraxia.security", "any_admin", False))
         except Exception:
             return False
 
@@ -17500,7 +17740,7 @@ async def _run_sync(func, *args, **kwargs):
         None, functools.partial(func, *args, **kwargs))
 
 
-# --- utils semantics (elys/utils/*.py __all__, Hikka/Heroku same) ---
+# --- utils semantics (ataraxia/utils/*.py __all__, Hikka same) ---
 _TG_HTML_TAGS = {
     "b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
     "code", "pre", "a", "tg-emoji", "tg-spoiler", "spoiler",
@@ -17630,7 +17870,7 @@ def _utils_get_topic(message):
 
 async def _utils_get_topic_id(db, topic_name):
     try:
-        cache = db.get("elys.forums", "forums_cache", {}) or {}
+        cache = db.get("ataraxia.forums", "forums_cache", {}) or {}
     except Exception:
         return None
     if not isinstance(cache, dict):
@@ -17718,7 +17958,7 @@ def _utils_unregister_placeholders(module_name=None, *args, **kw):
 
 
 def _rich_message_to_html(rich, *args, **kwargs):
-    """elys.utils.rich.rich_message_to_html: dict/str rich payload
+    """utils.rich.rich_message_to_html: dict/str rich payload
     -> HTML text (blocks joined, text fields escaped)."""
     if rich is None:
         return ""
@@ -18094,8 +18334,8 @@ def _utils_help_placeholders(module_name=None, *args, **kwargs):
 
 async def _utils_wait_for_content_channel(db=None, delay=10, **kwargs):
     db = db if db is not None else _DB
-    for owner in ("elys.forums", "heroku.forums", "hikka.forums",
-                  "ataraxia.forums"):
+    for owner in ("ataraxia.forums", "heroku.forums",
+                  "hikka.forums", "elys.forums"):
         try:
             cid = db.get(owner, "channel_id", None)
         except Exception:
@@ -18110,7 +18350,7 @@ async def _utils_wait_for_content_channel(db=None, delay=10, **kwargs):
             return cid
     while True:
         await asyncio.sleep(delay or 10)
-        cid = db.get("elys.forums", "channel_id", None)
+        cid = db.get("ataraxia.forums", "channel_id", None)
         if cid:
             return cid
 
@@ -18271,47 +18511,6 @@ def _is_port_open(host, port, timeout=2):
         return False
 
 
-# elys/utils/<sub>.py __all__ subsets for submodule mirrors.
-_UTILS_SUBMODULES = {
-    "args": ("iter_attrs", "validate_html", "get_kwargs", "get_args",
-             "get_args_raw", "get_args_html", "get_args_split_by",
-             "get_args_int", "get_args_bool"),
-    "elys": ("get_version_raw", "get_base_dir", "get_dir"),
-    "entity": ("get_lang_flag", "get_entity_url", "remove_emoji",
-               "remove_html", "check_url", "get_link",
-               "asset_channel", "asset_forum_topic", "get_topic_id",
-               "get_target", "get_user", "get_chat_id",
-               "get_entity_id", "escape_html", "escape_non_html",
-               "escape_quotes", "relocate_entities", "find_caller",
-               "dnd", "ascii_face", "wait_for_content_channel",
-               "set_avatar"),
-    "git": ("get_git_info", "get_git_hash", "get_commit_url",
-            "get_git_status", "get_last_commit_message",
-            "get_commit_count", "is_up_to_date"),
-    "messages": ("get_topic", "mime_type", "get_message_link",
-                 "smart_split", "array_sum", "answer", "answer_file",
-                 "censor", "is_serializable", "extract_urls",
-                 "has_media"),
-    "network": ("get_hostname", "resolve_domain", "is_port_open",
-                "get_network_interfaces"),
-    "other": ("ensure_child_watcher", "rand", "invite_inline_bot",
-              "run_sync", "run_async", "merge", "chunks", "atexit",
-              "format_file_size", "is_url", "get_iso_time",
-              "safe_getattr"),
-    "placeholders": ("get_loading_placeholder", "is_async_enabled",
-                     "register_placeholder", "get_placeholder",
-                     "get_placeholders", "unregister_placeholders",
-                     "config_placeholders", "module_placeholders",
-                     "help_placeholders", "debug_placeholders"),
-    "platform": ("get_named_platform", "get_named_platform_emoji",
-                 "get_platform_emoji", "uptime", "formatted_uptime",
-                 "get_ram_usage", "get_ram_usage_system",
-                 "get_swap_usage", "get_cpu_usage", "get_ip_address",
-                 "get_disk_usage"),
-    "rich": ("rich_message_to_html",),
-}
-
-
 # --------------------------------------------------------------------------
 # Fake packages in sys.modules: core.* (MCUB), hikka/heroku + relative
 # imports (rcub_modules.*), telethon/herokutl/hikkatl stubs.
@@ -18370,10 +18569,9 @@ class _Stub(_TLObject, metaclass=_StubMeta):
 
 # --- TL constructor registry (compats/telethon/tl_registry.py) ---
 # One canonical class per constructor across every alias top
-# (telethon/herokutl/hikkatl/ataraxiatl/elystl) and
+# (telethon/herokutl/hikkatl/ataraxiatl) and
 # across types/tl.types: identity and isinstance hold in stub mode.
-_TL_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl",
-            "elystl")
+_TL_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl")
 _TL_REGISTRY = None
 _TL_CLASSES = {}
 _TL_EXPLICIT = {}
@@ -18687,7 +18885,7 @@ class _StubFinder:
     `from telethon.tl.functions.account import CheckUsernameRequest`
     or `from heroku.inline.types import InlineCall`."""
 
-    _PREFIXES = ("telethon.", "herokutl.", "hikkatl.", "ataraxiatl.", "elystl.",
+    _PREFIXES = ("telethon.", "herokutl.", "hikkatl.", "ataraxiatl.",
                  "hikka.", "heroku.", "friendly_telegram.", "ftg.")
 
     # Known ataraxia tree (compats/ataraxia): anything else under
@@ -18708,34 +18906,25 @@ class _StubFinder:
         "runtime.module runtime.guard runtime.context "
         "runtime.source".split())
 
-    # Known elys tree (ZavozDevs/Elys elys/ + inline/ + utils/);
-    # anything else under elys./rcub_modules. is an honest
-    # ImportError instead of a silent stub package.
-    _ELYS_KNOWN = frozenset(
+    # Known rcub_modules tree (relative imports of hikka/heroku/
+    # ataraxia/mcub modules land here); anything else under
+    # rcub_modules. is an honest ImportError instead of a silent
+    # stub package. (Elys compat was removed: elys.* and its
+    # elys-only submodules no longer resolve at all.)
+    _RCUB_KNOWN = frozenset(
         "loader utils security validators types inline database "
-        "modules translations main version emojis geek libraries "
-        "pointers log tl_cache configurator dispatcher qr "
-        "_internal _types _local_storage secure mcub_compat "
-        "langpacks inline.types inline.core inline.form "
-        "inline.gallery inline.list inline.events inline.utils "
-        "inline.query_gallery inline.bot_pm inline.tl "
-        "inline.screens inline.manager "
-        "inline.token_obtainment utils.args utils.elys "
+        "translations main version geek libraries pointers log "
+        "tl_cache dispatcher client strings compat compat.geek "
+        "compat.dragon compat.pyroproxy web web.core web.debugger "
+        "_internal _local_storage inline.types inline.core "
+        "inline.form inline.gallery inline.list inline.events "
+        "inline.utils inline.query_gallery inline.bot_pm "
+        "inline.screens inline.manager inline.guest inline.bot "
+        "inline.botapi inline.convert inline.errors "
+        "inline.token_obtainment utils.args utils.ataraxia "
         "utils.entity utils.git utils.messages utils.network "
-        "utils.other utils.placeholders utils.platform utils.rich "
-        "_reference_finder secure.customtl secure.patcher "
-        "loaded".split())
-
-
-    # Known elys tree parts RCUB does NOT implement: honest
-    # ImportError on attribute access, never invented classes.
-    # (If a compat registers a real module first, sys.modules
-    # wins and this finder is never consulted for it.)
-    _ELYS_HONEST = frozenset(
-        "tl_cache configurator dispatcher qr _internal _types "
-        "_local_storage secure mcub_compat langpacks "
-        "inline.bot_pm inline.tl inline.screens inline.manager "
-        "inline.token_obtainment".split())
+        "utils.other utils.output utils.placeholders "
+        "utils.platform utils.rich _reference_finder loaded".split())
 
     def find_spec(self, fullname, path=None, target=None):
         if fullname in sys.modules:
@@ -18749,16 +18938,12 @@ class _StubFinder:
                         return importlib.util.spec_from_file_location(
                             fullname, _path)
             return None
-        for top in ("elys.", "rcub_modules."):
-            if fullname.startswith(top):
-                rest = fullname[len(top):]
-                if rest in self._ELYS_HONEST:
-                    return importlib.util.spec_from_loader(
-                        fullname, _HonestLoader(), is_package=True)
-                if rest in self._ELYS_KNOWN:
-                    return importlib.util.spec_from_loader(
-                        fullname, _StubLoader(), is_package=True)
-                return None
+        if fullname.startswith("rcub_modules."):
+            rest = fullname[len("rcub_modules."):]
+            if rest in self._RCUB_KNOWN:
+                return importlib.util.spec_from_loader(
+                    fullname, _StubLoader(), is_package=True)
+            return None
         if fullname.startswith("ataraxia."):
             if fullname[len("ataraxia."):] in self._ATARAXIA_KNOWN:
                 return importlib.util.spec_from_loader(
@@ -19489,8 +19674,7 @@ class _TelegramClientStub:
 _TELETHON_PROXIES = {}
 _TELETHON_LOADED = None
 _TELETHON_FINDER = None
-_TELETHON_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl",
-                  "elystl")
+_TELETHON_TOPS = ("telethon", "herokutl", "hikkatl", "ataraxiatl")
 _TELETHON_SUBS = ("events", "errors", "tl", "tl.types",
                   "tl.functions", "types", "utils", "extensions",
                   "extensions.html", "extensions.richparser")
@@ -19565,7 +19749,7 @@ def _import_real_telethon():
     try:
         import telethon  # noqa: F401
         real = sys.modules["telethon"]
-        for alias in ("herokutl", "hikkatl", "ataraxiatl", "elystl"):
+        for alias in ("herokutl", "hikkatl", "ataraxiatl"):
             sys.modules[alias] = real
             for sub in ("events", "errors", "tl", "tl.types",
                         "tl.functions", "types", "utils"):
@@ -19963,7 +20147,7 @@ def _get_watchers(mod=None):
     return _types_registry(mod, "watchers")
 
 
-# --- loader extras (elys/loader.py, hikka/heroku same names) ---
+# --- loader extras (ataraxia/loader.py, hikka/heroku same) ---
 def _ratelimit(func=None, *args, **kwargs):
     """@loader.ratelimit (bare, upstream) and @loader.ratelimit(5)
     both mark the command; dispatch enforces owner-only anyway,
@@ -19979,7 +20163,7 @@ def _ratelimit(func=None, *args, **kwargs):
 
 
 def _need_update(*update_types, **kwargs):
-    """Elys @loader.need_update("message", ...): bot-update
+    """@loader.need_update("message", ...): bot-update
     handler, NOT a version check. Marks the method; registration
     collects it into _STATE.bot_update_handlers and inline/callback
     dispatch fires matching types. Bare form also accepted."""
@@ -19999,7 +20183,7 @@ def _need_update(*update_types, **kwargs):
 
 
 class ConfigCategory(Group):
-    """elys.types.ConfigCategory(name, *ConfigValue, doc=): a
+    """types.ConfigCategory(name, *ConfigValue, doc=): a
     named config group; ModuleConfig registers its children."""
 
     def __init__(self, name="", *config_values, doc="No description",
@@ -20021,7 +20205,7 @@ class ConfigCategory(Group):
 
 
 class StringLoader:
-    """elys.types.StringLoader(data, origin): source loader over a
+    """types.StringLoader(data, origin): source loader over a
     string (importlib SourceLoader shape)."""
 
     def __init__(self, data="", origin="<string>"):
@@ -20114,7 +20298,7 @@ def _translations_fmt(text, kwargs=None, **kw):
 
 
 class Translator:
-    """elys.translations.Translator(client, db) / external
+    """translations.Translator(client, db) / external
     translator: gettext/getkey over RCUB langpacks, key fallback."""
 
     def __init__(self, client=None, db=None, *args, **kwargs):
@@ -20174,7 +20358,7 @@ _LATIN_MOCK_WORDS = ["Amor", "Astra", "Caelum", "Cogito", "Cresco",
 
 
 class _SuperList(list):
-    """elys.main.SuperList: attr access fans out to items."""
+    """ataraxia.main.SuperList: attr access fans out to items."""
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -20194,7 +20378,7 @@ class _InteractiveAuthRequired(Exception):
     pass
 
 
-_FRAMEWORK_VERSIONS = {"elys": (0, 1, 1), "ataraxia": "Ethene"}
+_FRAMEWORK_VERSIONS = {"ataraxia": "Ethene"}
 
 
 def _caller_framework():
@@ -20224,8 +20408,8 @@ def _caller_framework():
 
 class _FrameworkIdentityModule(types.ModuleType):
     """rcub_modules.version/main: relative imports must report the
-    importing module's framework identity (elys (0,1,1), ataraxia
-    "Rise"), not silently RCUB's version."""
+    importing module's framework identity (ataraxia "Ethene"),
+    not silently RCUB's version."""
 
     def __getattribute__(self, name):
         if name in ("__version__", "version"):
@@ -20257,20 +20441,19 @@ def _wrap_framework_identity(name):
 
 
 def _main_attrs(top):
-    """<top>.main: main.elys.ready (set Event), main.__version__,
+    """<top>.main: main.ataraxia.ready (set Event), main.__version__,
     BASE_PATH, get_config_key/save_config_key over kernel config."""
     ready = asyncio.Event()
     ready.set()
-    elys_ns = types.SimpleNamespace(
+    state_ns = types.SimpleNamespace(
         ready=ready, proxy=None, conn=None,
         api_token=types.SimpleNamespace(ID=0, HASH=""),
         save_client_session=lambda *a, **k: True)
     base = os.path.dirname(os.path.abspath(_DB_PATH))
-    version = {"elys": (0, 1, 1), "ataraxia": "Ethene"}.get(
-        top, _VERSION_TUPLE)
-    elys_ns.clients = [_CLIENT]
-    elys_ns.sessions = []
-    elys_ns.arguments = types.SimpleNamespace(
+    version = {"ataraxia": "Ethene"}.get(top, _VERSION_TUPLE)
+    state_ns.clients = [_CLIENT]
+    state_ns.sessions = []
+    state_ns.arguments = types.SimpleNamespace(
         phone=None, qr_login=False, no_git=True)
 
     def get_config_key(key):
@@ -20290,7 +20473,7 @@ def _main_attrs(top):
         return True
 
     return {
-        "elys": elys_ns, "ataraxia": elys_ns,
+        "ataraxia": state_ns,
         "__version__": version,
         "BASE_DIR": base,
         "BASE_PATH": pathlib.Path(base),
@@ -20315,10 +20498,10 @@ def _main_attrs(top):
                        "Valor", "Veritas", "Verus", "Via", "Victoria",
                        "Vita", "Vox", "Vultus", "Zephyrus"],
         "clients": [_CLIENT], "sessions": [],
-        "arguments": elys_ns.arguments,
+        "arguments": state_ns.arguments,
         "SuperList": _SuperList,
         "InteractiveAuthRequired": _InteractiveAuthRequired,
-        "parse_arguments": lambda *a, **k: elys_ns.arguments,
+        "parse_arguments": lambda *a, **k: state_ns.arguments,
         "get_config_key": get_config_key,
         "save_config_key": save_config_key,
         "get_app_name": lambda: "RCUB",
@@ -20379,7 +20562,7 @@ def _compat_attrs():
         "LOADED_MODULES_DIR": os.path.abspath(_MODULES_DIR),
         "LOADED_MODULES_PATH": pathlib.Path(
             os.path.abspath(_MODULES_DIR)),
-        # Elys loader extras (elys/loader.py __all__)
+        # Ataraxia loader extras (ataraxia/loader.py __all__)
         "need_update": _need_update,
         "ratelimit": _ratelimit,
         "owner": sec_owner, "sudo": sec_sudo, "support": sec_support,
@@ -20469,7 +20652,6 @@ def _compat_attrs():
         "BotMessage": BotMessage,
         "InlineQuery": InlineQuery,
         "InlineUnit": InlineUnit,
-        "ElysReplyMarkup": ElysReplyMarkup,
         "LoadError": LoadError,
         "CoreOverwriteError": CoreOverwriteError,
         "CoreUnloadError": CoreUnloadError,
@@ -20514,8 +20696,7 @@ def _register_top_package(top, shared):
         BotInlineCall=BotInlineCall,
         BotInlineMessage=BotInlineMessage,
         InlineQuery=InlineQuery, InlineUnit=InlineUnit,
-        InlineResults=InlineResults,
-        ElysReplyMarkup=ElysReplyMarkup)
+        InlineResults=InlineResults)
     _make_module(top + ".inline.types",
                  InlineCall=InlineCall,
                  InlineMessage=InlineMessage,
@@ -20524,8 +20705,7 @@ def _register_top_package(top, shared):
                  BotInlineMessage=BotInlineMessage,
                  InlineQuery=InlineQuery,
                  InlineUnit=InlineUnit,
-                 InlineResults=InlineResults,
-                 ElysReplyMarkup=ElysReplyMarkup)
+                 InlineResults=InlineResults)
     shared[top + ".geek"] = _make_module(
         top + ".geek", compat=lambda code: code)
     shared[top + ".translations"] = _make_module(
@@ -20671,7 +20851,7 @@ _SHARED_ALLMODULES_METHODS = {
 # Dependency expansion keeps the original fixed load order for
 # whatever subset loads, so identity/aliasing semantics match the
 # old eager boot. RCUB_LAZY_COMPATS=0 restores eager loading.
-_COMPAT_ORDER = ("telethon", "hikka", "heroku", "elys",
+_COMPAT_ORDER = ("telethon", "hikka", "heroku",
                  "mcub", "ataraxia", "ftg")
 # mcub needs shared["hikka.loader"]; heroku aliases hikka
 # objects; ftg reuses hikka classes + the ftg.tl alias.
@@ -20679,7 +20859,6 @@ _COMPAT_DEPS = {
     "telethon": (),
     "hikka": ("telethon", "mcub"),
     "heroku": ("hikka",),
-    "elys": ("hikka", "mcub"),
     "mcub": ("hikka",),
     "ataraxia": ("hikka", "mcub"),
     "ftg": ("telethon", "hikka", "mcub"),
@@ -20687,7 +20866,7 @@ _COMPAT_DEPS = {
 # top-level import name -> compat that provides it
 _COMPAT_TOPS = {
     "hikka": "hikka", "ftg": "ftg", "heroku": "heroku",
-    "elys": "elys", "ataraxia": "ataraxia",
+    "ataraxia": "ataraxia",
     "friendly_telegram": "ftg",
     "core": "mcub", "core_inline": "mcub", "mcub_utils": "mcub",
     "rcub_modules": "mcub",
@@ -20764,7 +20943,7 @@ def _ensure_framework(framework):
 
 
 class _LazyCompatFinder:
-    """First import of a framework top (hikka/heroku/elys/core/...)
+    """First import of a framework top (hikka/heroku/core/...)
     loads its compat, then answers with the real fake package.
     Installed ahead of the stub finder so a not-yet-loaded dialect
     is never masked by an invented stub submodule."""
@@ -20877,7 +21056,7 @@ def _compat_fixups(shared):
         if _mod is None:
             continue
         if _mod_name == "rcub_utils" or _mod_name.split(".")[0] in (
-                "hikka", "heroku", "elys", "ataraxia",
+                "hikka", "heroku", "ataraxia",
                 "rcub_modules") and (".utils" in _mod_name):
             for _key, _value in _SHARED_UTILS_ATTRS.items():
                 try:
@@ -20888,7 +21067,7 @@ def _compat_fixups(shared):
     # Main/translations identity: compat wrappers overwrite
     # LATIN_MOCK (str), BASE_PATH/CONFIG_PATH (str) and fmt
     # (str.format) for later tops incl. relative rcub_modules.*.
-    for _top in ("elys", "ataraxia", "rcub_modules"):
+    for _top in ("ataraxia", "rcub_modules"):
         _main_mod = sys.modules.get(_top + ".main")
         if _main_mod is not None:
             _base = os.path.dirname(os.path.abspath(_DB_PATH))
@@ -20917,7 +21096,7 @@ def _compat_fixups(shared):
     _InlineProxy._bot = _SHARED_INLINE_BOT
     _InlineProxy.answer_guest = _SHARED_ANSWER_GUEST
     # Validators module-level names on every top: hikka compat
-    # sets them only on hikka/heroku; elys/ataraxia/
+    # sets them only on hikka/heroku; ataraxia/
     # rcub_modules validators modules were missing them (late
     # compats overwrite the shared validators module). Same
     # objects everywhere, values from hikka compat.
@@ -20939,7 +21118,7 @@ def _compat_fixups(shared):
     if _localized is None:
         _vm = sys.modules.get("hikka.validators")
         _localized = getattr(_vm, "LocalizedText", None)
-    for _top in ("hikka", "heroku", "elys", "ataraxia",
+    for _top in ("hikka", "heroku", "ataraxia",
                  "rcub_modules"):
         _vm = sys.modules.get(_top + ".validators")
         if _vm is None:
@@ -21048,7 +21227,7 @@ def _compat_fixups(shared):
                 setattr(_parent, _child, _mod)
     # Relative imports (from .. import loader) land on
     # rcub_modules.loader: it must carry every framework's loader
-    # attributes (elys Database, ataraxia Screen, InlineManager),
+    # attributes (ataraxia Screen, InlineManager),
     # not just the generic mcub surface.
     # utils.rich etc as attributes of rcub_modules.utils
     _rel_utils = sys.modules.get("rcub_modules.utils")
@@ -21058,7 +21237,7 @@ def _compat_fixups(shared):
                 setattr(_rel_utils, _name.rpartition(".")[2], _mod)
     _rel_loader = sys.modules.get("rcub_modules.loader")
     if _rel_loader is not None:
-        for _fw in ("elys", "ataraxia", "hikka", "heroku", "ftg"):
+        for _fw in ("ataraxia", "hikka", "heroku", "ftg"):
             _fw_loader = sys.modules.get(_fw + ".loader")
             if _fw_loader is None:
                 continue
@@ -21877,7 +22056,7 @@ async def _run_lifecycle(instance, stem, errors=None):
 # and retries. RCUB_NO_PIP=1 disables installs (offline/tests).
 #
 # Framework names are NEVER pip packages here: hikka /
-# heroku / elys / ataraxia / ftg (+ their *tl forks, mcub, core
+# heroku / ataraxia / ftg (+ their *tl forks, mcub, core
 # shims) are provided by the RCUB compat layer, so a
 # module header like `# requires: hikka speedtest-cli` installs
 # only speedtest-cli. Installing the framework name from PyPI would
@@ -21891,18 +22070,19 @@ _PIP_SPEC_RE = re.compile(r"^[A-Za-z0-9_.\-]+(\[[A-Za-z0-9_,.\-]+\])?"
                           r"([<>=!~]=?[^,;\s]+(,[<>=!~]=?[^,;\s]+)*)?$")
 _FRAMEWORK_PACKAGES = frozenset({
     "hikka", "hikkatl", "heroku",
-    "herokutl", "elys", "elystl", "ataraxia", "ataraxiatl",
+    "herokutl", "ataraxia", "ataraxiatl",
     "ftg", "friendly-telegram", "friendly_telegram",
     "mcub", "core", "core-inline",
     "mcub-utils", "rcub-modules",
-    # Dragon/TETKO/Pixelazer compats were removed, but their
+    # Dragon/TETKO/Pixelazer/Elys compats were removed, but their
     # names stay blocked: pip must not silently install the
     # real Pyrogram or a foreign tetko/pixelazer package for a
     # module RCUB cannot run; it fails honestly on import.
     "dragon", "dragon-userbot", "pyrogram", "tetko",
     "tetko-userbot", "pixelazer", "pixelazertl", "pixelazer-tl",
-    "telethon", "heroku-tl", "hikka-tl", "elys-tl",
+    "telethon", "heroku-tl", "hikka-tl",
     "ataraxia-tl", "hotaru", "hotaru-sdk",
+    "elys", "elystl", "elys-tl",
 })
 _IMPORT_TO_PIP = {
     "PIL": "Pillow", "cv2": "opencv-python", "sklearn": "scikit-learn",
@@ -22927,7 +23107,7 @@ def _install_for_missing_import(error):
     if parts[0] in sys.stdlib_module_names:
         return False
     if _is_framework_package(parts[0]) or parts[0] in (
-            "telethon", "herokutl", "hikkatl", "elystl",
+            "telethon", "herokutl", "hikkatl",
             "ataraxiatl",
             # pyrogram/utils.* (Dragon-Userbot surface, compat
             # removed): an honest ImportError, never a pip install
@@ -23064,8 +23244,8 @@ async def _handle_atx_install(req):
 
 def _detect_framework(path):
     """Framework of a user module by its imports (man type line):
-    ftg/ataraxia/elys/heroku/hikka, else mcub.
-    (Dragon/TETKO/Pixelazer compats were removed: their
+    ftg/ataraxia/heroku/hikka, else mcub.
+    (Dragon/TETKO/Pixelazer/Elys compats were removed: their
     modules detect as mcub/hikka and fail honestly on import.)"""
     cached = _FRAMEWORK_CACHE.get(path)
     if cached:
@@ -23084,11 +23264,11 @@ def _detect_framework_src(src):
     # Telethon-fork imports name the framework even with the
     # relative Hikka form (XCdn: ataraxiatl + from .. import loader
     # is Ataraxia, not Hikka).
-    for tl, fw in (("ataraxiatl", "ataraxia"), ("elystl", "elys"),
+    for tl, fw in (("ataraxiatl", "ataraxia"),
                    ("hikkatl", "hikka"), ("herokutl", "heroku")):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + tl + r"\b", src):
             return fw
-    for fw in ("friendly_telegram", "ftg", "ataraxia", "elys",
+    for fw in ("friendly_telegram", "ftg", "ataraxia",
                "heroku", "hikka"):
         if re.search(r"(?m)^\s*(?:from|import)\s+" + fw + r"\b", src) \
                 or re.search(r"(?m)^\s*from\s+\.\.+\s+import\s+.*\b"
@@ -24824,7 +25004,7 @@ async def _handle_inline(req):
 
 
 async def _fire_bot_update(update_type, event, collector):
-    """Elys @loader.need_update handlers for bot update types the
+    """@loader.need_update handlers for bot update types the
     sidecar actually receives (inline_query/callback_query/
     chosen_inline_result). Other types have no Rust transport yet
     and stay registered-only."""
@@ -25329,8 +25509,8 @@ mod tests {
             "_EVENT_BUILDERS",
             "class Screen",
             "_PIP_TO_IMPORTS[_norm_dist(\"Pillow\")] = [\"PIL\"]",
-            "elys.database",
-            "register_elys_compat",
+            "ataraxia.database",
+            "register_ataraxia_compat",
             "class InlineCall(InlineMessage):",
             "def _form_snapshot",
             "def _exec_compat_parts",
@@ -25569,167 +25749,75 @@ class HikkaMod(loader.Module):
     }
 
     #[tokio::test]
-    async fn elys_compat_loads_upstream_module_surface() {
+    async fn elys_removed_honest_import_error_legacy_buckets_read() {
         if !python3_available() {
             return;
         }
-        let base = temp_base("elys");
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("elys-removed");
         let modules = base.join("modules_loaded");
-        // ZavozDevs/Elys module patterns (elys/modules/*.py):
-        // relative loader/utils/main/security/translations/version/
-        // emojis, inline.types, database, inline.form, utils.rich;
-        // absolute elys.inline.* / elys.database; elystl types.
+        // Persisted legacy buckets from before the removal: tsec
+        // rules + content channel under elys.* must stay readable
+        // through the ataraxia.* owners (no orphaned user data).
         std::fs::write(
-            modules.join("elys_mod.py"),
+            base.join(".rcub_db.json"),
+            r#"{"db": {"elys.security": {"tsec_user": [
+                {"user": 5142169912, "action": "block"}]},
+              "elys.forums": {"channel_id": 12345}},
+             "config": {}, "installed": []}"#,
+        )
+        .unwrap();
+        // Elys module: no compat anymore, honest import error,
+        // and pip must not install a foreign elys/elystl package.
+        std::fs::write(
+            modules.join("old_elys.py"),
+            "# requires: elys elystl\n\
+             from elys import loader, utils\n",
+        )
+        .unwrap();
+        std::fs::write(
+            modules.join("old_elystl.py"),
+            "from elystl.tl.types import Message\n",
+        )
+        .unwrap();
+        // Ataraxia (the dependent compat) still loads and runs.
+        std::fs::write(
+            modules.join("atx_alive.py"),
             r#"
-from .. import loader, utils, main, security, translations, version, emojis
-from ..inline.types import InlineCall, BotInlineCall, BotInlineMessage
-from ..types import ElysReplyMarkup
-from ..security import DEFAULT_PERMISSIONS, SecurityGroup
-from ..loader import LOADED_MODULES_PATH
-from ..version import __version__
-from ..database import Database
-from ..inline.form import Form
-from ..utils.rich import rich_message_to_html
-from elys.inline.gallery import Gallery
-from elys.inline.list import List
-from elys.inline.core import InlineManager, BotUpdateType
-from elys.database import Database as AbsDatabase
-from elystl.tl.types import Message
-import elystl
+from ataraxia import loader, utils
+from ataraxia.database import Database
+from ataraxia.pointers import BaseSerializingMiddlewareDict
+from ataraxia.security import SecurityManager
 
 @loader.tds
-class ElysMod(loader.Module):
-    strings = {"name": "ElysMod", "hi": "hi {}"}
-    strings_ru = {"hi": "privet {}"}
+class AtxAlive(loader.Module):
+    strings = {"name": "AtxAlive"}
 
-    def __init__(self):
-        self.config = loader.ModuleConfig(
-            loader.ConfigCategory(
-                "cat",
-                loader.ConfigValue("greeting", "yo", "greeting",
-                                   validator=loader.validators.String()),
-                doc="category"),
-            loader.ConfigValue("count", 3, "count",
-                               validator=loader.validators.Integer(minimum=1)))
-
-    @loader.command()
-    @loader.ratelimit
-    async def elyscmd(self, message: Message):
-        db = Database(self._client)
-        db.set("ElysMod", "k", 41)
-        same = db is AbsDatabase(None) and db.get("ElysMod", "k") == 41
-        await utils.answer(message, "elys:%s:%s:%s:%s:%s:%s" % (
-            ".".join(map(str, __version__)), same,
-            utils.validate_html("<b>x</b><script>y</script>"),
-            utils.remove_emoji("a\U0001F600b"),
-            utils.get_lang_flag("ru"),
-            self.config["greeting"]))
-
-    @loader.command()
-    @loader.ratelimit(5)
-    async def elysformcmd(self, message):
-        markup = self.inline.generate_markup(markup_obj=[
-            [{"text": "go", "callback": self._go, "args": (7,)},
-             {"text": "site", "url": "https://example.com",
-              "style": "primary", "emoji_id": "123"}],
-            [{"text": "close", "action": "close"}]])
-        form = await self.inline.form(
-            "formtext", message, reply_markup=markup, force_me=True)
-        await utils.answer(message, "form:%s:%s" % (
-            bool(form), self.inline.sanitise_text(
-                "<emoji id=1>x</emoji>y")))
-
-    async def _go(self, call: InlineCall, value):
-        await call.answer("went %s" % value)
-
-    @loader.command()
-    async def elysgallerycmd(self, message):
-        ok = await self.inline.gallery(
-            message=message,
-            next_handler=["https://example.com/1.jpg",
-                          "https://example.com/2.jpg"],
-            caption=["one", "two"], force_me=True)
-        await utils.answer(message, "gallery:%s" % bool(ok))
-
-    @loader.command()
-    async def elyslistcmd(self, message):
-        ok = await self.inline.list(
-            message, ["a", "b", "c", "d", "e", "f"])
-        await utils.answer(message, "list:%s" % bool(ok))
-
-    @loader.command()
-    async def elysutilscmd(self, message):
-        await utils.answer(message, "utils:%s:%s:%s:%s:%s" % (
-            utils.get_args_bool(message),
-            utils.check_url("https://x.y"),
-            utils.escape_quotes('<a "b">'),
-            utils.get_topic(message), main.elys.ready.is_set()))
-
-    @loader.need_update("callback_query")
-    async def on_bot_update(self, call):
-        self.set("bot_update", (self.get("bot_update") or 0) + 1)
-
-    @loader.inline_handler()
-    async def elys_inline_handler(self, query):
-        await query.answer([query.builder.article(
-            title="t", text="article-text")])
+    async def atxalivecmd(self, message):
+        db = Database(None)
+        rules = SecurityManager().tsec_user
+        await utils.answer(message, "atx:%s:%s:%s" % (
+            db.get("ataraxia.forums", "channel_id"),
+            [r.get("user") for r in rules],
+            BaseSerializingMiddlewareDict.__name__))
 "#,
         )
         .unwrap();
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
-        assert!(base.join("compats/elys/compat.py").exists());
-        assert!(py.load_errors().is_empty(),
+        assert!(!base.join("compats/elys").exists(),
+                "elys compat must not be synced");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("old_elys") && e.contains("elys")),
                 "errors: {:?}", py.load_errors());
-        for expected in ["elys", "elysform", "elysgallery",
-                         "elyslist", "elysutils"] {
-            assert!(py.commands().contains(&expected.to_string()),
-                    "missing {expected} in {:?}", py.commands());
-        }
-        let out = py.dispatch("elys", "", ".elys", 555, 777)
-            .await.expect("elys dead");
-        // Relative ..version for an elys module is elys (0,1,1),
-        // not RCUB's version (2.4.26 compat completeness).
-        assert!(out.contains("elys:0.1.1:True:"), "got {out}");
-        assert!(out.contains("<b>x</b>y:ab:"), "got {out}");
-        assert!(out.contains(":yo"), "got {out}");
-        let outputs = py.dispatch_full(
-            "elysform", "", ".elysform", 555, 777, 10).await
-            .expect("elysform outputs");
-        let form = outputs.iter()
-            .find(|o| o.kind == "inline_form")
-            .expect("inline form output");
-        assert_eq!(form.buttons.len(), 2, "got {form:?}");
-        assert_eq!(form.buttons[0][1].url.as_deref(),
-                   Some("https://example.com"));
-        let token = form.buttons[0][0].data.clone()
-            .expect("callback token");
-        let pressed = py.callback(&token, 555, 777, 10, None).await;
-        assert!(pressed.iter().any(|o| o.kind == "callback_answer"
-            && o.text.contains("went 7")), "got {pressed:?}");
-        for (cmd, want) in [
-            ("elysgallery", "one"),
-            ("elyslist", "list:True"),
-        ] {
-            let out = py.dispatch(cmd, "", &format!(".{cmd}"), 555, 777)
-                .await.unwrap_or_else(|| panic!("{cmd} dead"));
-            assert!(out.contains(want), "{cmd}: got {out}");
-        }
-        let out = py.dispatch(
-            "elysutils", "on off maybe", ".elysutils on off maybe",
-            555, 777).await.expect("elysutils dead");
-        assert!(out.contains("utils:[True, False]:True:"),
-                "got {out}");
-        assert!(out.contains(":None:True"), "got {out}");
-        let articles = py.inline("elys", 555, 777).await;
-        assert!(articles.iter().any(|o| o.html.contains("article-text")),
-                "got {articles:?}");
+        assert!(py.load_errors().iter().any(|e|
+                    e.contains("old_elystl") && e.contains("elystl")),
+                "errors: {:?}", py.load_errors());
+        let out = py.dispatch("atxalive", "", ".atxalive", 555, 777)
+            .await.expect("atxalive output");
+        assert!(out.contains("atx:12345:[5142169912]:"),
+                "legacy buckets: {out}");
+        assert!(out.contains("MiddlewareDict"), "pointers: {out}");
         drop(py);
-        // Database writes persist across sidecar restart.
-        let db_text = std::fs::read_to_string(base.join(".rcub_db.json"))
-            .unwrap_or_default();
-        assert!(db_text.contains("\"k\": 41"), "db: {db_text}");
-        assert!(db_text.contains("bot_update"), "db: {db_text}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -26236,6 +26324,10 @@ class XCdnLikeMod(loader.Module):
                                 "mime_type": "application/x-tgsticker",
                                 "size": 10, "attributes": []}}}],
                         "total": 1}),
+                    "live_rich_form" => json!({
+                        "ok": true,
+                        "form_id": action.get("form_id").cloned().unwrap_or(json!("")),
+                        "inline_message_id": "live-inline-id-1"}),
                     _ => json!(true),
                 })
             })
@@ -26338,6 +26430,10 @@ class XCdnLikeMod(loader.Module):
                                           "text": "disc", "sender_id": 4242}]}),
                         _ => json!(true),
                     },
+                    "live_rich_form" => json!({
+                        "ok": true,
+                        "form_id": action.get("form_id").cloned().unwrap_or(json!("")),
+                        "inline_message_id": "live-inline-id-1"}),
                     _ => json!(true),
                 })
             })
@@ -26670,8 +26766,7 @@ class LibMod(ModuleBase):
         let modules = base.join("modules_loaded");
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("examples/guest-bot");
-        for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "ftg"] {
+        for fw in ["mcub", "hikka", "heroku", "ataraxia", "ftg"] {
             let src = examples.join(format!("{fw}_guest_bot.py"));
             std::fs::copy(&src, modules.join(format!("{fw}_guest_bot.py")))
                 .unwrap_or_else(|e| panic!("copy {src:?}: {e}"));
@@ -26679,8 +26774,7 @@ class LibMod(ModuleBase):
         let py = PyModules::start(base.to_str().unwrap()).await.unwrap();
         assert!(py.load_errors().is_empty(),
                 "errors: {:?}", py.load_errors());
-        for fw in ["mcub", "hikka", "heroku", "ataraxia", "elys",
-                   "ftg"] {
+        for fw in ["mcub", "hikka", "heroku", "ataraxia", "ftg"] {
             // Owner channel.
             let out = py.dispatch(&format!("{fw}ping"), "",
                                   &format!(".{fw}ping"), 555, 777)
@@ -27709,6 +27803,70 @@ class ActionsMod(ModuleBase):
 
 
     #[tokio::test]
+    async fn live_rich_form_edits_mid_handler() {
+        if !python3_available() {
+            return;
+        }
+        std::env::set_var("RCUB_NO_PIP", "1");
+        let base = temp_base("liveform");
+        std::fs::write(
+            base.join("modules_loaded/live_mod.py"),
+            r#"
+from .. import loader
+
+class LiveMod(loader.Module):
+    strings = {"name": "LiveMod"}
+
+    async def livecmd(self, message):
+        ok, form = await self.inline.rich_form(
+            "<p>writing the answer</p>", message=message,
+            buttons=[[{"text": "Stop", "callback": self._stop}]])
+        await form.edit_rich(html="<p>final answer</p>")
+        await message.edit("live=%s id=%s" % (ok, form.inline_message_id))
+
+    async def _stop(self, call):
+        await call.answer("stopped")
+"#,
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let py = PyModules::start_with_handler(
+            base.to_str().unwrap(),
+            Some(fake_handler(Arc::clone(&seen))),
+        )
+        .await
+        .unwrap();
+        assert!(py.load_errors().is_empty(), "{:?}", py.load_errors());
+        let outputs = py
+            .dispatch_full("live", "", ".live", 555, 777, 10)
+            .await
+            .expect("live outputs");
+        let html = join_html(&outputs);
+        assert!(html.contains("live=True id=live-inline-id-1"), "got {html}");
+        // No collector rich_form/edit_rich outputs: both went live.
+        assert!(
+            !outputs.iter().any(|o| o.kind == "rich_form" || o.kind == "edit_rich"),
+            "live form leaked collector outputs: {outputs:?}"
+        );
+        let actions = seen.lock().unwrap().clone();
+        let kinds: Vec<String> = actions
+            .iter()
+            .filter_map(|a| a.get("kind").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        assert_eq!(kinds[..2], ["live_rich_form", "live_edit_rich"], "{kinds:?}");
+        assert_eq!(
+            actions[1].get("inline_message_id").and_then(Value::as_str),
+            Some("live-inline-id-1")
+        );
+        assert!(
+            actions[1].to_string().contains("final answer"),
+            "final edit payload: {}", actions[1]
+        );
+        drop(py);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn complex_modules_register() {
         if !python3_available() {
             return;
@@ -28264,12 +28422,22 @@ class ProbeP0(ModuleBase):
             .dispatch_full("p0rich", "", ".p0rich", 555, 777, 10)
             .await
             .expect("p0rich outputs");
-        let rich = outs.iter().find(|o| o.kind == "rich_form")
-            .expect("rich_form output");
-        assert_eq!(rich.buttons.len(), 1, "buttons: {:?}", rich.buttons);
-        assert_eq!(rich.buttons[0].len(), 3);
-        assert_eq!(rich.buttons[0][0].text, "Go");
-        assert_eq!(rich.buttons[0][1].url.as_deref(),
+        // Live rich form: created mid-handler via RPC, so the
+        // form + rich buttons arrive as a live_rich_form action,
+        // not a collector rich_form output.
+        let actions = seen.lock().unwrap().clone();
+        let rich = actions.iter()
+            .find(|a| a.get("kind").and_then(Value::as_str)
+                == Some("live_rich_form"))
+            .expect("live_rich_form action");
+        let buttons = rich.get("buttons").and_then(Value::as_array)
+            .expect("live buttons");
+        assert_eq!(buttons.len(), 1, "buttons: {buttons:?}");
+        let row = buttons[0].as_array().expect("button row");
+        assert_eq!(row.len(), 3, "row: {row:?}");
+        assert_eq!(row[0].get("text").and_then(Value::as_str),
+                   Some("Go"));
+        assert_eq!(row[1].get("url").and_then(Value::as_str),
                    Some("https://example.com"));
         assert!(join_html(&outs).contains("rich-ok=True mode=a"),
                 "got {:?}", join_html(&outs));
@@ -28458,25 +28626,25 @@ class AuditP0(loader.Module):
         )
         .unwrap();
         std::fs::write(
-            base.join("modules_loaded/audit_p0_elys.py"),
+            base.join("modules_loaded/audit_p0_ataraxia.py"),
             r#"
-from elys import loader, utils
+from ataraxia import loader, utils
 
 @loader.tds
-class AuditP0Elys(loader.Module):
-    strings = {"name": "AuditP0Elys"}
+class AuditP0Ataraxia(loader.Module):
+    strings = {"name": "AuditP0Ataraxia"}
 
-    @loader.guest_command("p0elys")
-    async def guest_elys(self, message):
-        await utils.answer(message, "elys-guest-ok")
+    @loader.guest_command("p0ataraxia")
+    async def guest_ataraxia(self, message):
+        await utils.answer(message, "ataraxia-guest-ok")
 
-    async def elyscmd(self, message):
-        from elys.database import Database
+    async def ataraxiacmd(self, message):
+        from ataraxia.database import Database
         db = Database(None)
-        db.set("AuditP0Elys", "k", 42)
-        await message.edit("elys-db=%s guest=%s" % (
-            db.get("AuditP0Elys", "k"),
-            "p0elys" in loader.get_guest_handlers()))
+        db.set("AuditP0Ataraxia", "k", 42)
+        await message.edit("ataraxia-db=%s guest=%s" % (
+            db.get("AuditP0Ataraxia", "k"),
+            "p0ataraxia" in loader.get_guest_handlers()))
 "#,
         )
         .unwrap();
@@ -28509,21 +28677,23 @@ class AuditP0Elys(loader.Module):
         assert!(out.contains(
             "validators=True flags=True lib=FooLib/lib-hello/True \
              ssrf=True lookup=True"), "check: {out}");
-        let out = py.dispatch("elys", "", ".elys", 555, 777).await
-            .expect("elys output");
-        assert!(out.contains("elys-db=42 guest=True"), "elys: {out}");
-        // Guest channel: registered via hikka/elys loader decorators,
+        let out = py.dispatch("ataraxia", "", ".ataraxia", 555, 777)
+            .await.expect("ataraxia output");
+        assert!(out.contains("ataraxia-db=42 guest=True"),
+                "ataraxia: {out}");
+        // Guest channel: registered via hikka/ataraxia decorators,
         // reachable only on the guest channel.
         let guest = py.dispatch_channel(
             "guest", "p0guest", "", "@bot p0guest", 555, 999, 4, json!({}))
             .await;
         assert!(join_html(&guest.outputs).contains("guest-ok"),
             "guest: {:?}", guest.outputs);
-        let elys_guest = py.dispatch_channel(
-            "guest", "p0elys", "", "@bot p0elys", 555, 999, 5, json!({}))
-            .await;
-        assert!(join_html(&elys_guest.outputs).contains("elys-guest-ok"),
-            "elys guest: {:?}", elys_guest.outputs);
+        let ataraxia_guest = py.dispatch_channel(
+            "guest", "p0ataraxia", "", "@bot p0ataraxia", 555, 999, 5,
+            json!({})).await;
+        assert!(join_html(&ataraxia_guest.outputs)
+                    .contains("ataraxia-guest-ok"),
+                "ataraxia guest: {:?}", ataraxia_guest.outputs);
         drop(py);
         let _ = std::fs::remove_dir_all(&base);
     }

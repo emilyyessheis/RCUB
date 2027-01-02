@@ -35,8 +35,8 @@ Python-модулі далі працюють — вони крутяться в
 - ⚡ **Швидкий рестарт** — ліниві компати, кеші байткоду та метаданих,
   паралельний lifecycle модулів; рядок `[boot]` показує, куди пішла
   кожна мілісекунда.
-- 🧩 **Компати модулів** — MCUB, Hikka та Heroku стабільні; Ataraxia,
-  Elys та Hotaru (`.hmod` / `.hkernel` / `.hbk`) у беті. Кожен компат —
+- 🧩 **Компати модулів** — MCUB, Hikka та Heroku стабільні; Ataraxia
+  та Hotaru (`.hmod` / `.hkernel` / `.hbk`) у беті. Кожен компат —
   справжній багатофайловий пакет у `src/compats/`.
 - 🔃 **Канали оновлень** — Stable або Fast, вибір інлайн-формою.
   Хотфікси Python-частини їдуть із гілки `hotfixes` і застосовуються
@@ -59,7 +59,7 @@ Python-модулі далі працюють — вони крутяться в
 | Ядро | Rust (grammers MTProto) | Python (Telethon) | Python (Telethon) |
 | Мова модулів | Python (сайдкар) | Python | Python |
 | Свої модулі | нативні MCUB | нативні MCUB | нативні Hikka |
-| Чужі модулі | компати Hikka, Heroku, Ataraxia, Elys, Hotaru | компат Hikka | — |
+| Чужі модулі | компати Hikka, Heroku, Ataraxia, Hotaru | компат Hikka | — |
 | Оновлення | канали Stable/Fast, хотфікси без рестарту ядра, перевірка digest | git / реліз | git |
 | Платформи | Termux arm64, Linux x86_64, Docker | Linux, Termux, Docker | Linux, Termux, Docker |
 | Формат конфіга | `config.json` від MCUB | `config.json` від MCUB | свій |
@@ -159,7 +159,6 @@ cp target/release/rcub ./rcub
 | `src/compats/hikka` | Hikka | 🟢 stable |
 | `src/compats/heroku` | Heroku | 🟢 stable |
 | `src/compats/ataraxia` | Ataraxia | 🟡 beta |
-| `src/compats/elys` | Elys | 🟡 beta |
 | `src/compats/hotaru` | Hotaru (`.hmod` / `.hkernel` / `.hbk`, через `.im` / `.um`) | 🟡 beta |
 
 Кожен компат лежить у своїй теці зі своїм README.

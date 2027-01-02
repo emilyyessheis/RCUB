@@ -26,15 +26,17 @@ def register_ataraxia_compat(shared):
 
     # --- database / pointers ---
     no_assets, no_content = _attach_db_asset_methods("ataraxia")
-    elys_pointers = sys.modules.get("elys.pointers")
-    middleware_dict = getattr(
-        elys_pointers, "BaseSerializingMiddlewareDict", PointerDict)
-    middleware_list = getattr(
-        elys_pointers, "BaseSerializingMiddlewareList", PointerList)
-    namedtuple_dict = getattr(
-        elys_pointers, "NamedTupleMiddlewareDict", middleware_dict)
-    namedtuple_list = getattr(
-        elys_pointers, "NamedTupleMiddlewareList", middleware_list)
+    # Pointer middleware classes come from the hikka compat
+    # (ataraxia depends on it); same objects rcub_modules.pointers
+    # exposes, so identity holds across relative/absolute imports.
+    middleware_dict = globals().get(
+        "_BaseSerializingMiddlewareDict", PointerDict)
+    middleware_list = globals().get(
+        "_BaseSerializingMiddlewareList", PointerList)
+    namedtuple_dict = globals().get(
+        "_NamedTupleMiddlewareDict", middleware_dict)
+    namedtuple_list = globals().get(
+        "_NamedTupleMiddlewareList", middleware_list)
     database_cls = _ataraxia_database_class()
     database_mod = _make_module(
         "ataraxia.database", Database=database_cls,
@@ -255,8 +257,7 @@ def register_ataraxia_compat(shared):
     if not hasattr(utils_mod, "duration"):
         utils_mod.duration = _duration
     # Ataraxia identity on the flat surface: is_up_to_date is
-    # async upstream (elys keeps the sync shared one on its own
-    # utils module), get_version_raw returns "Rise".
+    # async upstream, get_version_raw returns "Rise".
     utils_mod.is_up_to_date = _git_extra_attrs()["is_up_to_date_async"]
     utils_mod.get_version_raw = lambda: _ATARAXIA_VERSION
     utils_mod.version = utils_mod.get_version_raw
@@ -279,8 +280,9 @@ def register_ataraxia_compat(shared):
     main_mod.CONFIG_PATH = pathlib.Path(base_dir) / "config.json"
     main_mod.LATIN_MOCK = list(_ATARAXIA_LATIN_MOCK)
     main_mod.__version__ = _ATARAXIA_VERSION
+    _state_ns = getattr(main_mod, "ataraxia", None)
     main_mod.ataraxia = types.SimpleNamespace(
-        ready=getattr(getattr(main_mod, "elys", None), "ready", None))
+        ready=getattr(_state_ns, "ready", None))
     package.Screen = Screen
     package.__version__ = _ATARAXIA_VERSION
     for name, mod in (("database", database_mod),
@@ -293,13 +295,14 @@ def register_ataraxia_compat(shared):
     # rcub_modules.loaded.<stem>, so `from ..inline.screens import
     # Screen` lands on rcub_modules.inline.screens. Mirror the
     # ataraxia-only submodules there as the SAME objects. Names
-    # elys already mirrors (database/log/pointers/dispatcher,
-    # inline.list/utils/events/form) stay elys-owned in the shared
+    # hikka already mirrors (database/log/pointers/dispatcher,
+    # inline.list/utils/events/form) stay hikka-owned in the shared
     # relative namespace; absolute ataraxia.* imports always get
     # the ataraxia objects above. ---
-    # inline.core/manager are shared relative names: keep the
-    # elys-only attrs (BotPM/TokenObtainment/bot-update registry)
-    # on the ataraxia modules that take over the mirror.
+    # inline.core/manager are shared relative names: keep any
+    # attrs earlier compats put there (BotPM/TokenObtainment/
+    # bot-update registry) on the ataraxia modules that take
+    # over the mirror.
     for shared_name, mod in (
             ("rcub_modules.inline.core", core_mod),
             ("rcub_modules.inline.manager", manager_mod)):
@@ -332,7 +335,7 @@ def register_ataraxia_compat(shared):
     rcub_inline = sys.modules.get("rcub_modules.inline")
     if rcub_inline is not None:
         rcub_inline.Screen = Screen
-    # Relative ..log/..database stay elys-owned mirrors; add the
+    # Relative ..log/..database stay hikka-owned mirrors; add the
     # ataraxia-only names there so `from ..log import
     # ataraxiaException` resolves in the shared namespace too.
     rcub_log = sys.modules.get("rcub_modules.log")

@@ -1,6 +1,6 @@
 def _hh_patch_main_translations():
     """Wrap _main_attrs/_translations_attrs so EVERY later top
-    (hikka/heroku/elys/rcub_modules relative imports) carries
+    (hikka/heroku/rcub_modules relative imports) carries
     the Hikka main/translations surface."""
     if getattr(_main_attrs, "_hh_wrapped", False):
         return

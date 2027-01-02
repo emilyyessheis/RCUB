@@ -122,8 +122,6 @@ class _TelegramLogsHandler(logging.Handler):
     def emit(self, record):
         if not hasattr(record, "ataraxia_caller"):
             record.ataraxia_caller = None
-        if not hasattr(record, "elys_caller"):
-            record.elys_caller = None
         self.buffer.append(record)
         overflow = len(self.buffer) + len(self.handledbuffer) \
             - self.capacity

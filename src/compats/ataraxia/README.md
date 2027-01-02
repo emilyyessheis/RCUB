@@ -37,7 +37,7 @@ Folder structure:
 - `register.py` — `register_ataraxia_compat` (loaded last)
 
 Loader surface is the shared `_register_top_package` one (same as
-hikka/heroku/elys): `Module/Library/tds/command/watcher/
+hikka/heroku): `Module/Library/tds/command/watcher/
 inline_handler/callback_handler/loop/tag/on/raw_handler/
 debug_method/placeholder/ModuleConfig/ConfigValue/ConfigCategory/
 Command/InlineMessage/InlineCall/validators/need_update/ratelimit/
@@ -121,7 +121,7 @@ Relative imports share one `rcub_modules.*` namespace across
 frameworks: ataraxia-only names (`client`, `inline.screens/
 manager/bot/botapi/convert/errors/guest/core`) mirror there;
 `database/log/pointers/dispatcher` and `inline.list/utils/events/
-form` relative imports land on the elys-owned mirrors (same
+form` relative imports land on the hikka-owned mirrors (same
 proxy-backed surface, `ataraxiaException`/`flush_all` added).
 Absolute `ataraxia.*` imports always get ataraxia objects.
 

@@ -1,7 +1,7 @@
 # FTG registration: friendly_telegram.* / friendly-telegram.*
 # / ftg.* tops + additive rcub_modules.* relative mirrors.
 #
-# Non-clobbering rules (FTG loads next to hikka/heroku/elys):
+# Non-clobbering rules (FTG loads next to hikka/heroku):
 #   * a sys.modules entry that already exists is never
 #     replaced; only missing attributes are added to it;
 #   * `ftg` currently aliases herokutl (telethon fork) when

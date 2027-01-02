@@ -1,6 +1,6 @@
 [package]
 name = "rcub"
-version = "2.4.45"
+version = "2.4.46"
 edition = "2021"
 rust-version = "1.89"
 authors = ["@buthot"]
@@ -15,6 +15,11 @@ grammers-tl-types = "0.12"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+pyo3 = { version = "0.30", features = ["auto-initialize"], optional = true }
+zstd = { version = "0.13", optional = true }
+
+[features]
+rust-compat = ["dep:pyo3", "dep:zstd"]
 
 [profile.release]
 opt-level = 3

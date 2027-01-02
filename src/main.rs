@@ -7,6 +7,8 @@ mod inline;
 mod loader;
 mod pymodules;
 mod registry;
+#[cfg(feature = "rust-compat")]
+mod rust_compat;
 mod system;
 mod web;
 use registry::COMMANDS;
@@ -26,7 +28,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const VERSION: &str = "2.4.45";
+const VERSION: &str = "2.4.46";
 // ---------------------------------------------------------------------------
 // Terminal design: MCUB-style console (branding RCUB): " [booting]: ..."
 // lines, gradient ASCII banner, " [tag] ..." runtime diagnostics.
@@ -867,6 +869,10 @@ struct ActionCtx {
     me_json: tokio::sync::Mutex<Option<Json>>,
     bot_username: tokio::sync::Mutex<Option<String>>,
     uploaded: tokio::sync::Mutex<HashMap<String, UploadedHandle>>,
+    /// Live rich forms: set once InlineShared exists so module
+    /// rich_form/edit_rich RPCs can create/edit the bot form
+    /// mid-handler and track its inline_message_id.
+    inline_shared: std::sync::Mutex<Option<Arc<inline::InlineShared>>>,
 }
 
 impl ActionCtx {
@@ -2476,8 +2482,7 @@ fn module_loaded_text(
                 || loader::is_ataraxia_ethene_source(source) =>
                 "Ataraxia Ethene",
             "ataraxia" => "Ataraxia",
-            "elys" => "Elys",
-            "heroku" => "Heroku",
+            "heroku" => "Hikka/Heroku",
             _ => "Hikka",
         };
         if lang.starts_with("ru") || lang.starts_with("uk") {
@@ -3037,6 +3042,101 @@ async fn install_atx_url(
 
 /// loader `.iload` (+im/loadmod/lm): reply .py / URL -> install core
 /// with the original Install Log, progress and final design.
+/// Attachment carried by a message `.im` can install: a plain
+/// document media, or a document embedded in a rich message
+/// (`pageBlockDocument` referencing `RichMessage.documents`).
+/// Returns (file name, size, downloadable media). Rich documents
+/// named .py/.atx win over other attachments in the same message.
+fn message_attachment(
+    msg: &Message,
+) -> Option<(String, i64, grammers_client::media::Media)> {
+    if let Some(grammers_client::media::Media::Document(doc)) = msg.media() {
+        if let Some(name) = doc.name().filter(|n| !n.trim().is_empty()) {
+            return Some((
+                name.to_string(),
+                doc.size().unwrap_or(0) as i64,
+                grammers_client::media::Media::Document(doc),
+            ));
+        }
+    }
+    let rich = msg.rich_message()?;
+    rich_message_attachment(rich)
+}
+
+fn rich_message_attachment(
+    rich: &grammers_tl_types::enums::RichMessage,
+) -> Option<(String, i64, grammers_client::media::Media)> {
+    use grammers_tl_types::enums::{Document as DocEnum, PageBlock as B};
+    let grammers_tl_types::enums::RichMessage::Message(t) = rich;
+    fn collect_ids(block: &B, out: &mut Vec<i64>) {
+        match block {
+            B::Document(d) => out.push(d.document_id),
+            B::Cover(c) => collect_ids(&c.cover, out),
+            B::Collage(c) => c.items.iter().for_each(|b| collect_ids(b, out)),
+            B::Slideshow(c) => c.items.iter().for_each(|b| collect_ids(b, out)),
+            B::Details(c) => c.blocks.iter().for_each(|b| collect_ids(b, out)),
+            B::EmbedPost(c) => c.blocks.iter().for_each(|b| collect_ids(b, out)),
+            B::BlockquoteBlocks(c) => {
+                c.blocks.iter().for_each(|b| collect_ids(b, out))
+            }
+            B::List(c) => {
+                for item in &c.items {
+                    if let grammers_tl_types::enums::PageListItem::Blocks(x) = item {
+                        x.blocks.iter().for_each(|b| collect_ids(b, out));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut referenced = Vec::new();
+    for block in &t.blocks {
+        collect_ids(block, &mut referenced);
+    }
+    let mut candidates: Vec<(String, i64, DocEnum)> = Vec::new();
+    for doc in &t.documents {
+        let DocEnum::Document(inner) = doc else { continue };
+        if !referenced.is_empty() && !referenced.contains(&inner.id) {
+            continue;
+        }
+        let name = inner.attributes.iter().find_map(|attr| match attr {
+            grammers_tl_types::enums::DocumentAttribute::Filename(f) => {
+                Some(f.file_name.clone())
+            }
+            _ => None,
+        });
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            candidates.push((name, inner.size, doc.clone()));
+        }
+    }
+    candidates.sort_by_key(|(name, _, _)| {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".py") || lower.ends_with(".atx") {
+            0
+        } else {
+            1
+        }
+    });
+    let (name, size, doc) = candidates.into_iter().next()?;
+    let media = grammers_client::media::Media::Document(
+        grammers_client::media::Document {
+            raw: grammers_tl_types::types::MessageMediaDocument {
+                nopremium: false,
+                spoiler: false,
+                video: false,
+                round: false,
+                voice: false,
+                document: Some(doc),
+                alt_documents: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            },
+        },
+    );
+    Some((name, size, media))
+}
+
 async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, prefix: &str, lang: &str) {
     let arg = args.trim();
     let lower_arg = arg.to_lowercase();
@@ -3080,13 +3180,9 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
             return;
         }
     };
-    let (file_name, file_size) = match reply.media() {
-        Some(grammers_client::media::Media::Document(doc)) => {
-            (doc.name().map(|n| n.to_string()), doc.size().unwrap_or(0))
-        }
-        _ => (None, 0),
-    };
-    let Some(file_name) = file_name.filter(|n| !n.trim().is_empty()) else {
+    let Some((file_name, file_size, attachment_media)) =
+        message_attachment(&reply)
+    else {
         edit(msg, &reply_to_py).await;
         return;
     };
@@ -3109,7 +3205,7 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos()).unwrap_or(0)));
-        match download_message_media_resilient(client, &reply, &temp).await {
+        match download_media_resilient(client, &attachment_media, &temp, (file_size > 0).then_some(file_size as u64)).await.map(|_| true) {
             Ok(true) => {
                 let outcome = install_atx_file(
                     st, &temp, prefix, lang, None).await;
@@ -3159,7 +3255,7 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
             &[("module_name", &stem)])).await;
         return;
     }
-    if file_size > loader::MAX_MODULE_BYTES {
+    if file_size > loader::MAX_MODULE_BYTES as i64 {
         let mut log = loader::InstallLog::new(lang);
         log.add_key("log_critical",
                     &[("error", "module file too large")]);
@@ -3179,7 +3275,7 @@ async fn iload_cmd(client: &Client, msg: &Message, st: &Arc<State>, args: &str, 
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos()).unwrap_or(0)));
-    match download_message_media_resilient(client, &reply, &temp).await {
+    match download_media_resilient(client, &attachment_media, &temp, (file_size > 0).then_some(file_size as u64)).await.map(|_| true) {
         Ok(true) => {}
         other => {
             let err = match other {
@@ -5244,6 +5340,7 @@ async fn async_main() -> R<()> {
         bot_username: tokio::sync::Mutex::new(
             cfg.inline_bot_username.clone()),
         uploaded: tokio::sync::Mutex::new(HashMap::new()),
+        inline_shared: std::sync::Mutex::new(None),
     });
     let handler: pymodules::ActionHandler = {
         let action_client = client.clone();
@@ -5261,6 +5358,7 @@ async fn async_main() -> R<()> {
     // from the store immediately; events queue for the handler.
     let inline_shared = Arc::new(
         inline::InlineShared::with_owner(cfg_owner_id));
+    *ctx.inline_shared.lock().unwrap() = Some(Arc::clone(&inline_shared));
     for id in cfg.admins.iter().chain(cfg.sudo.iter()) {
         inline_shared.add_admin(*id);
     }
@@ -8839,15 +8937,35 @@ async fn edit_inline_rich(
 ) -> Result<(), String> {
     let parsed = inline::InlineMessageId::parse(inline_id)
         .ok_or_else(|| format!("bad inline_message_id {inline_id:?}"))?;
-    let client = inline::mtproto_bot_client()
-        .unwrap_or_else(|| user_client.clone());
+    // The bot MTProto client starts with inline polling; a live form
+    // can race it. Editing as the user account is BOT_METHOD_INVALID,
+    // so wait for the bot client instead of falling back silently.
+    let mut client = inline::mtproto_bot_client();
+    for _ in 0..30 {
+        if client.is_some() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        client = inline::mtproto_bot_client();
+    }
+    let client = client.unwrap_or_else(|| user_client.clone());
     api_gate("EditInlineBotMessage")?;
-    inline::mtproto_edit_inline_rich_message(
-        &client, &parsed, rich, fallback, markup,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    // MESSAGE_ID_INVALID can race the chosen-result propagation;
+    // retry the same edit a few times before reporting failure.
+    let mut last = String::new();
+    for attempt in 0..4 {
+        match inline::mtproto_edit_inline_rich_message(
+            &client, &parsed, rich.clone(), fallback, markup.clone(),
+        ).await {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                if attempt < 3 {
+                    tokio::time::sleep(
+                        std::time::Duration::from_millis(700)).await;
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 fn admin_rights_json(rights: &grammers_tl_types::types::ChatAdminRights) -> Json {
@@ -9232,6 +9350,147 @@ async fn execute_py_action(
                 }
                 Err(e) => Err(e.to_string()),
             }
+        }
+        "live_rich_form" => {
+            // Mid-handler live rich form: create the bot form now,
+            // send the inline result into the chat, wait for the
+            // chosen inline_message_id, hand it back so the module
+            // can edit_rich the same form while it keeps running.
+            let shared = ctx.inline_shared.lock().unwrap().clone()
+                .ok_or("live_rich_form: inline bot not ready")?;
+            let bot_name = ctx.bot_username.lock().await.clone()
+                .or_else(|| shared.bot_username())
+                .ok_or("live_rich_form: no inline bot configured")?;
+            let chat_id = action.get("chat_id").and_then(Json::as_i64).unwrap_or(0);
+            if chat_id == 0 {
+                return Err("live_rich_form: no chat_id".into());
+            }
+            let form_id = payload_str(&action, "form_id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("form_{}", chat_id));
+            let html = action.get("rich")
+                .and_then(|r| r.get("rich_html"))
+                .and_then(Json::as_str)
+                .or_else(|| payload_str(&action, "text"))
+                .unwrap_or_default()
+                .to_string();
+            let mut session = inline::FormSession::rich(
+                inline::patch_module_rich_html(&html, ctx.premium()));
+            session.id = form_id.clone();
+            session.chat_id = Some(chat_id);
+            session = session.with_owner(ctx.owner_id());
+            let buttons = action_buttons(&action);
+            if !buttons.is_empty() {
+                session = session.with_keyboard(py_keyboard(&buttons));
+            }
+            // Live form: never expire during generation (module
+            // default is 200s); a day minimum, ttl=0 stays never.
+            let ttl = action.get("form")
+                .and_then(|f| f.get("ttl")).and_then(Json::as_u64)
+                .unwrap_or(inline::DEFAULT_MODULE_FORM_TTL);
+            session = session.with_ttl(inline::live_form_ttl(ttl));
+            let registered = shared.forms.create(session);
+            let bot_ref = resolve_peer_ref(&client, &ctx.session,
+                &json!({"username": bot_name.trim_start_matches('@')})).await?;
+            let peer_ref = peer(&action).await?;
+            let bot_input: grammers_tl_types::enums::InputUser = bot_ref.into();
+            let peer_input: grammers_tl_types::enums::InputPeer = peer_ref.into();
+            let mut last_err = String::new();
+            let mut sent = false;
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(
+                        300 * (1u64 << (attempt - 1)))).await;
+                }
+                api_gate("GetInlineBotResults")?;
+                let results = match inline::mtproto_get_inline_bot_results(
+                    &client, bot_input.clone(), peer_input.clone(),
+                    &registered, "",
+                ).await {
+                    Ok(r) => r,
+                    Err(e) => { last_err = e.to_string(); continue; }
+                };
+                let grammers_tl_types::enums::messages::BotResults::Results(results) = results;
+                let result_id = results.results.iter().find_map(|r| {
+                    let (id, title) = match r {
+                        grammers_tl_types::enums::BotInlineResult::Result(t) =>
+                            (&t.id, t.title.clone().unwrap_or_default()),
+                        grammers_tl_types::enums::BotInlineResult::BotInlineMediaResult(t) =>
+                            (&t.id, t.title.clone().unwrap_or_default()),
+                    };
+                    if id == &registered
+                        && (title == "Inline Form" || title == "Media") {
+                        Some(id.clone())
+                    } else { None }
+                });
+                let Some(result_id) = result_id else {
+                    last_err = "live form query answered by another poller".into();
+                    continue;
+                };
+                api_gate("SendInlineBotResult")?;
+                inline::mtproto_send_inline_bot_result(
+                    &client, peer_input.clone(), results.query_id,
+                    &result_id, false,
+                ).await.map_err(|e| e.to_string())?;
+                sent = true;
+                break;
+            }
+            if !sent {
+                return Err(format!("live_rich_form: {last_err}"));
+            }
+            // Chosen inline result records inline_message_id on
+            // the form session (polling); wait for it.
+            let rx = shared.forms.wait_inline_id(&registered);
+            let inline_id = tokio::time::timeout(
+                Duration::from_secs(15), rx).await
+                .map_err(|_| "live_rich_form: chosen inline result timeout".to_string())?
+                .map_err(|_| "live_rich_form: form waiter dropped".to_string())?;
+            // Initial rich render in place (article was plain).
+            let buttons = action_buttons(&action);
+            if let Ok((rich, fallback)) =
+                build_rich(&client, &ctx, &action, &[]).await
+            {
+                let markup = py_keyboard(&buttons).to_reply_markup();
+                let _ = edit_inline_rich(
+                    &client, &inline_id, rich, &fallback, markup).await;
+            }
+            Ok(json!({
+                "ok": true, "form_id": registered,
+                "inline_message_id": inline_id,
+            }))
+        }
+        "live_edit_rich" => {
+            let inline_id = payload_str(&action, "inline_message_id")
+                .ok_or("live_edit_rich: no inline_message_id")?
+                .to_string();
+            let buttons = action_buttons(&action);
+            let (rich, fallback) =
+                build_rich(&client, &ctx, &action, &[]).await?;
+            let markup = if action.get("buttons_set")
+                .and_then(Json::as_bool).unwrap_or(false)
+                && buttons.is_empty()
+            {
+                Some(grammers_tl_types::enums::ReplyMarkup::ReplyInlineMarkup(
+                    grammers_tl_types::types::ReplyInlineMarkup {
+                        force_reply: false, rows: Vec::new() },
+                ))
+            } else {
+                py_keyboard(&buttons).to_reply_markup()
+            };
+            edit_inline_rich(&client, &inline_id, rich, &fallback, markup)
+                .await?;
+            // Keep the kernel session in sync for callbacks.
+            if let Some(shared) = ctx.inline_shared.lock().unwrap().clone() {
+                if let Some(html) = action.get("rich")
+                    .and_then(|r| r.get("rich_html"))
+                    .and_then(Json::as_str)
+                {
+                    shared.forms.apply_edit_by_inline_message_id(
+                        &inline_id, None, None,
+                        Some(Some(html.to_string())), None, None);
+                }
+            }
+            Ok(json!(true))
         }
         "get_rich_message" => {
             let peer_ref = peer(&action).await?;
@@ -14380,6 +14639,7 @@ fn form_session_from_output(
     let form = &o.form;
     let ttl = form.get("ttl").and_then(Json::as_u64)
         .unwrap_or(inline::DEFAULT_MODULE_FORM_TTL);
+    let ttl = if rich { inline::live_form_ttl(ttl) } else { ttl };
     let mut session = if rich {
         // Original rich_form: rich_text/rich_message is the page,
         // buttons= is separate reply markup, rich_buttons= are page
@@ -23728,6 +23988,13 @@ fn main() {
         for c in COMMANDS { println!("{} {} {} {}", c.module, c.channel, c.name, c.doc_en); }
         return;
     }
+    #[cfg(feature = "rust-compat")]
+    if rust_compat::enabled() {
+        match rust_compat::init() {
+            Ok(()) => term_info("rust compat: PyO3 embedded CPython, compat surface defined in Rust (sidecar remains fallback)"),
+            Err(e) => term_warn(&format!("rust compat init failed, sidecar only: {e}")),
+        }
+    }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     if let Err(e) = rt.block_on(async_main()) {
         term_error(&format!("{e}"));
@@ -24549,6 +24816,74 @@ mod integrator_tests {
         let targets: Vec<&str> = rules.iter()
             .filter_map(|r| r["target"].as_str()).collect();
         assert_eq!(targets, ["userbot:ping", "userbot:mymod", "inline:search"]);
+    }
+
+
+    #[test]
+    fn im_finds_rich_message_attachment() {
+        use grammers_tl_types::{enums as e, types as t};
+        let doc = |id: i64, name: &str, size: i64| {
+            e::Document::Document(t::Document {
+                id,
+                access_hash: 7,
+                file_reference: vec![1, 2, 3],
+                date: 0,
+                mime_type: "text/x-python".into(),
+                size,
+                thumbs: None,
+                video_thumbs: None,
+                dc_id: 2,
+                attributes: vec![e::DocumentAttribute::Filename(
+                    t::DocumentAttributeFilename {
+                        file_name: name.into(),
+                    },
+                )],
+            })
+        };
+        let caption = t::PageCaption {
+            text: e::RichText::TextEmpty,
+            credit: e::RichText::TextEmpty,
+        };
+        let rich = e::RichMessage::Message(t::RichMessage {
+            rtl: false,
+            part: false,
+            blocks: vec![
+                e::PageBlock::Paragraph(t::PageBlockParagraph {
+                    text: e::RichText::TextPlain(t::TextPlain {
+                        text: "module below".into(),
+                    }),
+                }),
+                e::PageBlock::Details(t::PageBlockDetails {
+                    open: true,
+                    blocks: vec![e::PageBlock::Document(
+                        t::PageBlockDocument {
+                            document_id: 42,
+                            caption: e::PageCaption::Caption(caption.clone()),
+                        },
+                    )],
+                    title: e::RichText::TextEmpty,
+                }),
+            ],
+            photos: vec![],
+            documents: vec![doc(41, "notes.txt", 10), doc(42, "cluetest.py", 1234)],
+        });
+        let (name, size, media) = rich_message_attachment(&rich)
+            .expect("rich attachment");
+        assert_eq!(name, "cluetest.py");
+        assert_eq!(size, 1234);
+        assert!(matches!(
+            media,
+            grammers_client::media::Media::Document(_)
+        ));
+        // No documents at all -> nothing to install.
+        let empty = e::RichMessage::Message(t::RichMessage {
+            rtl: false,
+            part: false,
+            blocks: vec![],
+            photos: vec![],
+            documents: vec![],
+        });
+        assert!(rich_message_attachment(&empty).is_none());
     }
 
     #[test]

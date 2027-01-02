@@ -856,8 +856,7 @@ def _hh_patch_utils_attrs():
         "get_prefixes": _hh_get_prefixes,
         "debug_placeholders": _hh_debug_placeholders,
         # inline.utils names also ride _UTILS_ATTRS so the
-        # relative `..inline.utils` module (registered by the
-        # elys compat from _UTILS_ATTRS) carries them too.
+        # relative `..inline.utils` module carries them too.
         "InlineMarkupBuilder": _InlineMarkupBuilder,
         "VALID_BUTTON_STYLES": {"danger", "primary", "success"},
         "generate_markup": _hh_generate_markup,

@@ -149,6 +149,14 @@ pub const DEFAULT_FORM_TTL: u64 = 3600;
 /// Default TTL of the module-facing `subinline.form`/`rich_form` (200s in
 /// the original) — use this in wiring, not `DEFAULT_FORM_TTL`.
 pub const DEFAULT_MODULE_FORM_TTL: u64 = 200;
+/// Live rich forms stream for as long as generation runs and keep
+/// working buttons (Stop/Steer/Actions) afterwards; the 200s module
+/// default expired mid-generation. Live/rich forms live a day;
+/// explicit ttl=0 (never) is preserved.
+pub const LIVE_FORM_TTL: u64 = 86400;
+pub fn live_form_ttl(requested: u64) -> u64 {
+    if requested == 0 { 0 } else { requested.max(LIVE_FORM_TTL) }
+}
 /// Default temporary-callback TTL in seconds (`register_inline_callback(ttl=900)`).
 pub const DEFAULT_CALLBACK_TTL: u64 = 900;
 /// Prefix of the "why no access" denial callback (`why_inline:<token>`).

@@ -1,6 +1,6 @@
 # telethon compat
 
-Telethon/HikkaTL/HerokuTL/ElysTL/AtaraxiaTL compat.
+Telethon/HikkaTL/HerokuTL/AtaraxiaTL compat.
 
 Loaded by the sidecar from `compats/telethon/compat.py` (written by Rust from `src/compats/telethon/`).
 
@@ -27,7 +27,7 @@ Unknown names in fixed-surface modules (`utils`, `custom`,
 `AttributeError` instead of inventing truthy stubs.
 
 2.4.26 audit: import probe over every telethon/herokutl/
-hikkatl/elystl/ataraxiatl name used by the cloned upstream
+hikkatl/ataraxiatl name used by the cloned upstream
 module sets found 11 missing fixed-surface names, now added
 in compat.py for every alias top: `utils.get_username/
 get_usernames`, `extensions.BinaryReader` (real

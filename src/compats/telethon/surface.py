@@ -1,11 +1,11 @@
-# Telethon/HikkaTL/HerokuTL/ElysTL/AtaraxiaTL/PixelazerTL compat.
+# Telethon/HikkaTL/HerokuTL/AtaraxiaTL compat.
 #
 # The stub universe itself lives in the sidecar
 # (_install_telethon_stubs, tl_registry.py). This file adds the
 # fixed-surface names that upstream modules in the cloned
 # userbots actually import but the stub modules lacked
-# (2.4.26 audit probe over hikka/heroku/mcub/elys/
-# ataraxia module imports: 11 missing names, all below).
+# (2.4.26 audit probe over hikka/heroku/mcub/ataraxia
+# module imports: 11 missing names, all below).
 # Real implementations where possible; session classes are
 # honest in-memory stand-ins like MemorySession/StringSession.
 
