@@ -1,13 +1,13 @@
 {
   "hotfixes": [
     {
-      "id": "2027-01-02-fheta-big",
+      "id": "2027-01-02-fheta-big-2",
       "min_core_version": "2.4.46",
       "channel": "stable",
       "files": [
         {
           "path": "sidecar.py",
-          "sha256": "c57de261368d579e0fc3c9894a376bd7dcf8ba0f5c985124b3bf358aa09e0aaa"
+          "sha256": "162885eab87cc5f6d2848df2679ac4d8b5cc1dfd52adbc5b1380fba13c2e98b8"
         },
         {
           "path": "compats/hikka/module.py",

@@ -5215,6 +5215,31 @@ class Collector:
                 form_override["ttl"] = defaults.get("ttl")
             if form_override:
                 output["form"] = form_override
+        # rich_media/files passed straight to a collector output
+        # (edit/form without an explicit rich= payload) must reach
+        # the kernel as rich.files, or tg://photo?id=... refs in
+        # the HTML dangle and the form dies in plain fallback.
+        _rich_media = spec_kwargs.get("rich_media") \
+            or spec_kwargs.get("files")
+        if _rich_media:
+            if isinstance(output.get("rich"), dict):
+                _rich = dict(output["rich"])
+                _have = {str(f.get("ref"))
+                         for f in (_rich.get("files") or [])
+                         if isinstance(f, dict)}
+                _rich["files"] = list(_rich.get("files") or []) + [
+                    f for f in _rich_files_payload(_rich_media)
+                    if str(f.get("ref")) not in _have]
+                _normalize_rich_files(_rich)
+                output["rich"] = _rich
+            else:
+                output["rich"] = _rich_payload(
+                    html=spec_kwargs.get("rich_html"),
+                    text=text, kwargs=spec_kwargs)
+        elif isinstance(output.get("rich"), dict):
+            _rich = dict(output["rich"])
+            _normalize_rich_files(_rich)
+            output["rich"] = _rich
         if "send_as" in spec:
             output["send_as"] = spec["send_as"]
         for key, value in spec_kwargs.items():
@@ -5226,7 +5251,7 @@ class Collector:
                                     "rich_markdown", "rich_text",
                                     "rich_buttons", "rich_parse_mode",
                                     "rtl", "noautolink", "fallback",
-                                    "rich_media", "file"):
+                                    "rich_media", "files", "file"):
                 output[key] = _jsonable(value)
         if self.closed:
             # Background task writing after the result was sent:
@@ -8182,6 +8207,102 @@ def _parse_rich_html(html):
                             "fields": {"text": _strip_html(html or "")}}}})]
 
 
+_RICH_REF_RE = re.compile(
+    r"tg://(photo|video|audio|document)\?id=([A-Za-z0-9_.\-]+)")
+
+_RICH_KIND_EXTS = {
+    "photo": (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"),
+    "video": (".mp4", ".mov", ".webm", ".mkv"),
+    "audio": (".mp3", ".ogg", ".oga", ".m4a", ".wav", ".flac"),
+}
+
+
+def _rich_ref_kinds(*texts):
+    """id -> kind for tg://<kind>?id=<id> refs in rich html/md."""
+    kinds = {}
+    for text in texts:
+        if isinstance(text, str):
+            for kind, ref in _RICH_REF_RE.findall(text):
+                kinds.setdefault(ref, kind)
+    return kinds
+
+
+def _strip_dangling_rich_refs(text, supplied):
+    """Drop tg://<kind>?id=<id> media refs with no supplied file:
+    the kernel rejects the whole form (plain article fallback)
+    over one dangling ref; a form without the picture is honest."""
+    if not isinstance(text, str) or "tg://" not in text:
+        return text
+
+    def _dangling(ref):
+        return ref not in supplied
+
+    # Whole media tags first: <img src="tg://photo?id=x"/> etc.
+    def _tag(match):
+        ref = _RICH_REF_RE.search(match.group(0))
+        return "" if ref and _dangling(ref.group(2)) else match.group(0)
+
+    text = re.sub(
+        r"<(?:img|video|audio|source|tg-media|media)\b[^>]*"
+        r"tg://(?:photo|video|audio|document)\?id=[^>]*>",
+        _tag, text, flags=re.I)
+    # Markdown image/link forms: ![alt](tg://photo?id=x)
+    text = re.sub(
+        r"!?\[[^\]]*\]\(tg://(?:photo|video|audio|document)"
+        r"\?id=([A-Za-z0-9_.\-]+)\)",
+        lambda m: "" if _dangling(m.group(1)) else m.group(0), text)
+    # Any bare leftover reference.
+    text = _RICH_REF_RE.sub(
+        lambda m: "" if _dangling(m.group(2)) else m.group(0), text)
+    return text
+
+
+def _normalize_rich_files(rich):
+    """Normalize rich.files entries (ref + media_kind matching the
+    tg:// reference / file extension, sane file_name for bytes)
+    and strip dangling media refs from the rich texts."""
+    if not isinstance(rich, dict):
+        return rich
+    files = [f for f in (rich.get("files") or [])
+             if isinstance(f, dict)]
+    ref_kinds = _rich_ref_kinds(
+        rich.get("rich_html"), rich.get("rich_markdown"),
+        rich.get("rich_blocks_html"))
+    for entry in files:
+        ref = entry.get("ref") or entry.get("id")
+        if ref is not None:
+            entry["ref"] = str(ref)
+        kind = entry.get("media_kind")
+        if kind in (None, "", "auto"):
+            kind = ref_kinds.get(str(ref)) if ref is not None else None
+        if kind in (None, "", "auto"):
+            name = str(entry.get("file_path")
+                       or entry.get("file_url")
+                       or entry.get("file_name") or "").lower()
+            name = name.split("?")[0].split("#")[0]
+            kind = "document"
+            for cand, exts in _RICH_KIND_EXTS.items():
+                if name.endswith(exts):
+                    kind = cand
+                    break
+        entry["media_kind"] = kind
+        # Bytes with a generic name resolve as document in the
+        # kernel; name them after the ref/kind so photo refs match.
+        fname = entry.get("file_name")
+        if entry.get("file_b64") and kind in _RICH_KIND_EXTS and (
+                not fname or "." not in str(fname)
+                or str(fname).lower().endswith(".bin")):
+            entry["file_name"] = "%s%s" % (
+                ref or "file", _RICH_KIND_EXTS[kind][0])
+    rich["files"] = files
+    supplied = {str(f["ref"]) for f in files if f.get("ref")}
+    for key in ("rich_html", "rich_markdown", "rich_blocks_html"):
+        if isinstance(rich.get(key), str):
+            rich[key] = _strip_dangling_rich_refs(
+                rich[key], supplied)
+    return rich
+
+
 def _rich_payload(html=None, text=None, kwargs=None, for_inline=False):
     kwargs = kwargs or {}
     raw_rich = kwargs.get("rich_message")
@@ -8236,7 +8357,7 @@ def _rich_payload(html=None, text=None, kwargs=None, for_inline=False):
                                 item_fields.get("file_reference") or [],
                         },
                     })
-    return {
+    return _normalize_rich_files({
         "rich_blocks_html": "\n".join(
             _rich_block_to_html(b) for b in blocks) or None,
         "rich_html": rich_html,
@@ -8252,7 +8373,7 @@ def _rich_payload(html=None, text=None, kwargs=None, for_inline=False):
         "fallback": kwargs.get("fallback", True) is not False,
         "fallback_text": kwargs.get("fallback_text"),
         "files": files_payload,
-    }
+    })
 
 
 def _rich_buttons_html(rows):
@@ -8317,10 +8438,31 @@ def _rich_files_payload(files):
         if isinstance(item, (list, tuple)) and len(item) == 2 \
                 and key is None:
             key, item = item
-        entry = _media_payload(item, {})
+        if isinstance(item, dict) and any(
+                item.get(k) for k in ("file_path", "file_url",
+                                      "file_b64", "media_ref",
+                                      "uploaded_token")):
+            # Already a payload entry: keep it, just normalize.
+            entry = dict(item)
+        elif isinstance(item, dict) and (
+                item.get("path") or item.get("url")
+                or item.get("b64") or item.get("bytes")):
+            entry = _media_payload(
+                item.get("path") or item.get("url")
+                or item.get("b64") or item.get("bytes"),
+                {"file_name": item.get("file_name")
+                 or item.get("name"),
+                 "media_kind": item.get("media_kind")
+                 or item.get("kind")})
+        else:
+            entry = _media_payload(item, {})
         if key is not None:
             entry["ref"] = str(key)
+        elif entry.get("id") is not None and not entry.get("ref"):
+            entry["ref"] = str(entry["id"])
         payload.append(entry)
+    # media_kind/file_name normalization happens in
+    # _normalize_rich_files once the referencing HTML is known.
     return payload
 
 
