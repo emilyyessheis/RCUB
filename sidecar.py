@@ -5020,6 +5020,50 @@ async def _close_form_handler(call):
         pass
 
 
+def _is_inline_message_id(value):
+    """Bot API inline_message_id (b64url 20/24 bytes) or MCUB
+    positional dc:owner:id:hash. FHeta passes it as the entity
+    to inline.bot.edit_message, which used to die in the kernel
+    with Cannot find any entity corresponding to "AgAAA..."."""
+    if not isinstance(value, str) or not value:
+        return False
+    parts = value.split(":")
+    if len(parts) in (3, 4) and all(
+            part.lstrip("-").isdigit() for part in parts):
+        return True
+    if len(value) < 20 or any(c.isspace() for c in value) \
+            or "@" in value or "/" in value or "." in value:
+        return False
+    try:
+        import base64 as _b64
+        raw = _b64.urlsafe_b64decode(
+            value + "=" * (-len(value) % 4))
+    except Exception:
+        return False
+    return len(raw) in (20, 24)
+
+
+async def _edit_inline_message(inline_id, text, kwargs):
+    """Edit an inline-bot message by inline_message_id through
+    the kernel edit_rich_message RPC (plain edit_message has no
+    inline route in Rust; rich path falls back to plain HTML)."""
+    kwargs = dict(kwargs or {})
+    buttons = kwargs.pop("buttons", None)
+    if buttons is None:
+        buttons = kwargs.pop("reply_markup", None)
+    else:
+        kwargs.pop("reply_markup", None)
+    for key in ("chat_id", "message_id", "inline_message_id",
+                "parse_mode", "disable_web_page_preview",
+                "link_preview_options"):
+        kwargs.pop(key, None)
+    return await _CLIENT.edit_rich_message(
+        0, None, html=_text_of(text) if text is not None else "",
+        inline_message_id=str(inline_id), buttons=buttons,
+        buttons_set=buttons is not None, **kwargs)
+
+
+
 def _normalize_buttons(buttons):
     """Rows of buttons. A flat list is one button per row (original
     handlers/loader semantics); nested lists are rows; a rich row
@@ -7093,6 +7137,10 @@ async def _import_lib_locked(url, name, _did_requirements,
         _BaseModule.__init__(lib)
     lib.source_url = url
     try:
+        object.__setattr__(lib, "__origin__", url)
+    except Exception:
+        pass
+    try:
         lib.internal_init()
     except Exception:
         sys.modules.pop(module_name, None)
@@ -8801,11 +8849,31 @@ class _InlineProxy:
                     "bot.invoke needs a raw TL request")
             return await _CLIENT(request, *args, **kwargs)
 
+        async def _bot_edit_message(*args, **kwargs):
+            # aiogram/Hikka bot dialect: edit_message(
+            # inline_message_id, text, reply_markup=...) or
+            # edit_message(text=..., inline_message_id=...);
+            # telethon dialect: edit_message(entity, msg, text).
+            inline_id = kwargs.get("inline_message_id")
+            args = list(args)
+            if inline_id is None and args and \
+                    _is_inline_message_id(args[0]):
+                inline_id = args.pop(0)
+            if inline_id is not None:
+                text = kwargs.pop("text", None)
+                if text is None and args:
+                    # (inline_id, text) or (chat, msg, text) leftovers
+                    text = args[-1] if len(args) > 1 else args[0]
+                return await _edit_inline_message(
+                    inline_id, text, kwargs)
+            return await _CLIENT.edit_message(*args, **kwargs)
+
         return types.SimpleNamespace(
             username=self.bot_username, id=self.bot_id,
             send_message=_CLIENT.send_message,
-            edit_message=_CLIENT.edit_message,
-            edit_message_text=_CLIENT.edit_message,
+            edit_message=_bot_edit_message,
+            edit_message_text=_bot_edit_message,
+            edit_message_reply_markup=_bot_edit_message,
             send_rich_message=_CLIENT.send_rich_message,
             edit_rich_message=_CLIENT.edit_rich_message,
             get_rich_message=_CLIENT.get_rich_message,
@@ -10990,6 +11058,16 @@ class _ClientProxy(_ClientType):
                 entity, file, caption=text, **{
                     k: v for k, v in kwargs.items()
                     if k not in ("file", "caption")})
+        if not _strip_html(_text_of(text)).strip():
+            # MESSAGE_EMPTY guard (FHeta lolicmd sends empty text):
+            # no file here (handled above). With buttons Telegram
+            # still needs text -> placeholder; without -> no-op.
+            if kwargs.get("buttons") or kwargs.get("reply_markup"):
+                text = "\u2026"
+            else:
+                return Event(text="",
+                             chat_id=_chat_id_from_ref(entity) or 0,
+                             collector=self._collector())
         spec = _msg_spec(text, kwargs)
         result = await _rpc({
             "kind": "send_message", **_peer_ref_fields(entity),
@@ -11024,6 +11102,16 @@ class _ClientProxy(_ClientType):
 
     async def edit_message(self, entity, message=None, text=None,
                            *args, **kwargs):
+        inline_id = kwargs.get("inline_message_id")
+        if inline_id is None and _is_inline_message_id(entity):
+            inline_id = entity
+            entity = 0
+        if inline_id is not None:
+            if text is None:
+                text = message if isinstance(message, str) else (
+                    args[0] if args else kwargs.get("caption"))
+            return await _edit_inline_message(
+                inline_id, text, kwargs)
         if isinstance(entity, Event) and message is None:
             entity, message = entity.chat_id, entity
         if text is None and isinstance(message, str):
@@ -11082,6 +11170,7 @@ class _ClientProxy(_ClientType):
             "rich": rich,
             "buttons": _normalize_buttons(
                 kwargs.get("buttons") or kwargs.get("rich_buttons")),
+            "buttons_set": kwargs.get("buttons_set", True),
             "link_preview": kwargs.get("link_preview", True) is not False,
         })
         return _event_from_dict(result, self._collector()) or Event(
@@ -13017,12 +13106,18 @@ class _BotClientProxy(_ClientType):
 
     async def edit_message(self, entity=None, message=None, text=None,
                            *args, **kwargs):
+        if kwargs.get("inline_message_id") is None and \
+                _is_inline_message_id(entity):
+            kwargs["inline_message_id"] = entity
+            entity = 0
+            if text is None and isinstance(message, str):
+                text, message = message, None
         if kwargs.get("inline_message_id") is None:
             raise NotImplementedError(
                 "bot_client.edit_message needs inline_message_id in RCUB; "
                 "plain bot edits are not wired through the sidecar")
-        return await _CLIENT.edit_rich_message(
-            entity or 0, message, text, *args, **kwargs)
+        return await _edit_inline_message(
+            kwargs["inline_message_id"], text, kwargs)
 
     async def edit_rich_message(self, entity=None, message=None,
                                 *args, **kwargs):
@@ -13663,12 +13758,17 @@ class _ModuleDbProxy:
         return _DB.update(*args, **kwargs)
 
     def __getattr__(self, name):
+        if name == "__origin__":
+            return "<file>"
         if name in _DB_DANGEROUS_METHODS or name.startswith("_"):
             self._deny(name)
         raise AttributeError(
             "db.%s is not available to modules in RCUB" % name)
 
     def __setattr__(self, name, value):
+        if name == "__origin__":
+            object.__setattr__(self, name, value)
+            return
         self._deny(name)
 
     def __repr__(self):
@@ -13702,6 +13802,8 @@ class _ModuleClientProxy(_ClientType):
             return object.__getattribute__(self, name)
         if name in _CLIENT_DANGEROUS_METHODS:
             object.__getattribute__(self, "_deny")(name)
+        if name == "__origin__":
+            return getattr(_CLIENT, name, "<file>")
         if name.startswith("_") and name not in \
                 object.__getattribute__(self, "_ALLOWED_PRIVATE"):
             if name.startswith("__") and name.endswith("__"):
@@ -13713,12 +13815,19 @@ class _ModuleClientProxy(_ClientType):
         return await _CLIENT(request, *args, **kwargs)
 
     def __setattr__(self, name, value):
-        if name in object.__getattribute__(self, "_SETTABLE"):
+        if name == "__origin__" or name in \
+                object.__getattribute__(self, "_SETTABLE"):
             setattr(_CLIENT, name, value)
             return
         object.__getattribute__(self, "_deny")(name)
 
     def __delattr__(self, name):
+        if name == "__origin__":
+            try:
+                delattr(_CLIENT, name)
+            except AttributeError:
+                pass
+            return
         object.__getattribute__(self, "_deny")(name)
 
     def __repr__(self):
@@ -13783,6 +13892,9 @@ class _ModuleRegisterProxy(_RegisterType):
         return getattr(_REGISTER, name)
 
     def __setattr__(self, name, value):
+        if name == "__origin__":
+            object.__setattr__(self, name, value)
+            return
         object.__getattribute__(self, "_deny")(name)
 
     def __repr__(self):
@@ -15165,6 +15277,11 @@ class _BaseModule:
         self._bind_config()
 
     def __getattr__(self, name):
+        if name == "__origin__":
+            ensure = globals().get("_rcub_ensure_origin")
+            if ensure is not None:
+                return ensure(self)
+            return "<file>"
         # Complex modules touch self.inline/db/client in __init__
         # without super().__init__(): set up on first access.
         if name in ("inline", "subinline", "db", "client", "kernel",
@@ -19087,7 +19204,183 @@ def _install_fake_packages():
     return shared["utils_mod"]
 
 
+def _rcub_origin_for(instance, stem=None):
+    """Hikka instance.__origin__: download URL when known,
+    else the module file path, else "<file>". Upstream sets
+    ret.__origin__ = origin in register_module; modules read
+    it in client_ready (FHeta persist_install) and RCUB never
+    set it, so client_ready died with AttributeError and the
+    hikka lifecycle wrapper unloaded the module."""
+    d = getattr(instance, "__dict__", {}) or {}
+    for value in (d.get("__origin__"), d.get("source_url")):
+        if isinstance(value, str) and value:
+            return value
+    stem = stem or d.get("_rcub_stem")
+    keys = [stem, type(instance).__name__, d.get("name")]
+    try:
+        urls = _DB.get("LoaderMod", "loaded_modules", {}) or {}
+    except Exception:
+        urls = {}
+    if isinstance(urls, dict):
+        for key in keys:
+            value = urls.get(key) if key else None
+            if isinstance(value, str) and value.startswith("http"):
+                return value
+    mod = sys.modules.get(getattr(type(instance), "__module__", ""))
+    file = getattr(mod, "__file__", "") or ""
+    if isinstance(file, str) and file and not file.startswith("<"):
+        return file
+    if stem:
+        return os.path.join(_MODULES_DIR, str(stem) + ".py")
+    return "<file>"
+
+
+def _rcub_ensure_origin(instance, stem=None):
+    try:
+        current = instance.__dict__.get("__origin__")
+    except Exception:
+        current = None
+    if not (isinstance(current, str) and current):
+        try:
+            object.__setattr__(
+                instance, "__origin__",
+                _rcub_origin_for(instance, stem))
+        except Exception:
+            pass
+    return instance.__dict__.get("__origin__", "<file>")
+
+
+def _api_getter(self):
+    # Module-assigned api (self.api = FHetaAPI(self)) wins;
+    # otherwise self.api.call(request): raw TL via client.api.
+    # Defined in the sidecar itself, not only in
+    # compats/hikka/module.py: the kernel sync heals external
+    # compat files back to the embedded generation on boot
+    # unless they are in the hotfix overlay state, so a
+    # module.py-only fix never reaches the device.
+    if "_hh_api" in self.__dict__:
+        return self.__dict__["_hh_api"]
+    client = (self.__dict__.get("client")
+              or self.__dict__.get("_client")
+              or getattr(self, "client", None))
+    return getattr(client, "api", None)
+
+
+def _api_setter(self, value):
+    object.__setattr__(self, "_hh_api", value)
+
+
+def _rcub_fix_api_property(*classes):
+    """Repair a setter-less `api` property on module classes.
+
+    The embedded hikka compat installed
+    `cls.api = property(_api_getter)` with no setter, so a
+    module doing `self.api = FHetaAPI(self)` in client_ready
+    died with "property '_api_getter' ... has no setter".
+    Replace that property (and any setter-less api property)
+    with the sidecar _api_getter/_api_setter pair, on the
+    given classes, their MRO and their subclasses."""
+    seen = set()
+    stack = [c for c in classes if isinstance(c, type)]
+    if not stack:
+        stack = [globals().get(n) for n in
+                 ("HikkaModule", "Library", "_BaseModule")]
+        stack = [c for c in stack if isinstance(c, type)]
+    while stack:
+        cls = stack.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        stack.extend(cls.__subclasses__())
+        for klass in cls.__mro__:
+            if klass in seen and klass is not cls:
+                continue
+            seen.add(klass)
+            prop = klass.__dict__.get("api")
+            if not isinstance(prop, property):
+                continue
+            if prop.fget is _api_getter and prop.fset is _api_setter:
+                continue
+            if prop.fset is None or getattr(
+                    prop.fget, "__name__", "") == "_api_getter":
+                try:
+                    klass.api = property(_api_getter, _api_setter)
+                except Exception:
+                    pass
+
+
+def _rcub_allow_origin_proxy():
+    """No protection for __origin__ on module-object proxies.
+
+    FHeta Install reads __origin__ off a looked-up module
+    (allmodules/lookup -> _McubModuleObjectProxy), whose
+    underscore rule raised CallInsecure('__origin__'). Patch
+    the proxy class here in the sidecar too, so the fix holds
+    even if compats/mcub/loader.py heals back to the embedded
+    generation: __origin__ reads/writes/deletes go straight
+    to the target, everything else keeps the old rules."""
+    cls = globals().get("_McubModuleObjectProxy")
+    if not isinstance(cls, type):
+        return
+    if getattr(cls, "_rcub_origin_allowed", False):
+        return
+    orig_get = cls.__getattribute__
+    orig_set = cls.__setattr__
+    orig_del = cls.__delattr__
+
+    def __getattribute__(self, name):
+        if name == "__origin__":
+            target = object.__getattribute__(self, "_target")
+            try:
+                return _rcub_ensure_origin(target)
+            except Exception:
+                return getattr(target, "__origin__", "<file>")
+        return orig_get(self, name)
+
+    def __setattr__(self, name, value):
+        if name == "__origin__":
+            setattr(object.__getattribute__(self, "_target"),
+                    name, value)
+            return
+        return orig_set(self, name, value)
+
+    def __delattr__(self, name):
+        if name == "__origin__":
+            try:
+                delattr(object.__getattribute__(self, "_target"),
+                        name)
+            except AttributeError:
+                pass
+            return
+        return orig_del(self, name)
+
+    cls.__getattribute__ = __getattribute__
+    cls.__setattr__ = __setattr__
+    cls.__delattr__ = __delattr__
+    cls._rcub_origin_allowed = True
+
+
 def _compat_fixups(shared):
+    # Setter-less api property from the embedded hikka compat:
+    # repair it here, in the sidecar, after every compat load.
+    _rcub_fix_api_property()
+    # hikka.loader.load_module(source, None, origin=..., **opts):
+    # FHeta Install calls it on the loader module, where it was
+    # missing (only allmodules had it). Real loader: exec source,
+    # register instance, lifecycle; stem from origin URL/path.
+    _hh_load = globals().get("_hh_load_module")
+    if callable(_hh_load):
+        for _ln in ("hikka.loader", "heroku.loader", "loader",
+                    "rcub_modules.loader"):
+            _lm = sys.modules.get(_ln)
+            if _lm is not None:
+                _lm.load_module = _hh_load
+                if callable(globals().get("_hh_register_module")):
+                    _lm.register_module = \
+                        globals()["_hh_register_module"]
+    # __origin__ is unprotected on module-object proxies
+    # (FHeta Install); patch after every compat load.
+    _rcub_allow_origin_proxy()
     # Compat patches (hikka) replace several _AllModules methods
     # with weaker versions (register_watchers that registers
     # nothing, dispatch without alias args, check_security on a
@@ -20111,6 +20404,9 @@ async def _run_lifecycle(instance, stem, errors=None):
     """Hikka/MCUB lifecycle order: on_install (first time) ->
     on_dlmod -> config_complete -> on_load -> client_ready.
     SelfUnload/SelfSuspend at any stage removes the module."""
+    # Belt and braces: client_ready may assign self.api.
+    _rcub_fix_api_property(type(instance))
+    _rcub_ensure_origin(instance, stem)
     stages = []
     if not _DB.is_installed(instance.name):
         stages.append(("on_install", instance.on_install, ()))
@@ -20133,6 +20429,16 @@ async def _run_lifecycle(instance, stem, errors=None):
         except SelfSuspend:
             await _unload_instance(instance, suspend=True)
             return False
+        except asyncio.CancelledError:
+            # Hotfix restart / lifecycle timeout cancels a stage
+            # mid-RPC (FHeta conversation send_message): that is
+            # not a module failure. Keep the module registered,
+            # record no client_ready error (the hikka wrapper
+            # unloads on those), just stop this lifecycle run;
+            # the restarted sidecar reruns it.
+            _log("[%s] %s cancelled (restart/timeout), "
+                 "module kept" % (instance.name, stage))
+            return True
         except Exception as e:
             _log("[%s] %s failed:\n%s"
                  % (instance.name, stage, traceback.format_exc()))
@@ -21971,6 +22277,7 @@ async def _load_all():
                         if not getattr(obj, "_rcub_setup", False):
                             _BaseModule.__init__(obj)
                         obj._rcub_stem = stem
+                        _rcub_ensure_origin(obj, stem)
                         obj._rcub_framework = _detect_framework(path)
                         obj._bind_config()
                         instances.append(obj)
@@ -22057,6 +22364,7 @@ async def _load_all():
                     if not getattr(instance, "_rcub_setup", False):
                         _BaseModule.__init__(instance)
                     instance._rcub_stem = stem
+                    _rcub_ensure_origin(instance, stem)
                     instance._rcub_framework = _detect_framework(path)
                     instance._bind_config()
                     instances.append(instance)
@@ -22209,9 +22517,10 @@ async def _load_all():
             if _STATE.pending_registrations:
                 _apply_pending(stem)
         except asyncio.CancelledError:
-            # Lifecycle timeout (or shutdown): let wait_for see
-            # it instead of recording a bogus module error.
-            raise
+            # Hotfix restart / shutdown / timeout: not a module
+            # error, do not record one and do not unload.
+            _log("lifecycle %s cancelled (restart/timeout), "
+                 "module kept" % filename)
         except BaseException as e:
             errors.append("%s: %s: %s" % (filename, type(e).__name__, e))
             _log("lifecycle %s failed:\n%s"
@@ -22229,11 +22538,11 @@ async def _load_all():
                 else:
                     await _lifecycle_one(*entry)
         except asyncio.TimeoutError:
-            errors.append(
-                "%s: lifecycle timed out after %.0fs"
-                % (filename, _life_timeout))
-            _log("lifecycle %s timed out after %.0fs, cancelled"
-                 % (filename, _life_timeout))
+            _log("lifecycle %s timed out after %.0fs, cancelled, "
+                 "module kept" % (filename, _life_timeout))
+        except asyncio.CancelledError:
+            _log("lifecycle %s cancelled (restart/timeout), "
+                 "module kept" % filename)
         except BaseException as e:
             errors.append("%s: %s: %s"
                           % (filename, type(e).__name__, e))

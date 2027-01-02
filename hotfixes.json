@@ -1,13 +1,13 @@
 {
   "hotfixes": [
     {
-      "id": "2027-01-02-client-api-conversation-2",
+      "id": "2027-01-02-fheta-big",
       "min_core_version": "2.4.46",
       "channel": "stable",
       "files": [
         {
           "path": "sidecar.py",
-          "sha256": "c0db491c61e227277be23e092bc983c1d8061c0f50307bb80e1e976e19be3b16"
+          "sha256": "c57de261368d579e0fc3c9894a376bd7dcf8ba0f5c985124b3bf358aa09e0aaa"
         },
         {
           "path": "compats/hikka/module.py",
@@ -18,12 +18,28 @@
           "sha256": "7f769237e1ee6541739030d577b7a98aa9e7796db098c98431949cbc682f16ed"
         },
         {
+          "path": "compats/hikka/allmodules.py",
+          "sha256": "c58522b077ab8eaa32f98554931105bcb688d9d3480f64c9cf99462c4275e482"
+        },
+        {
+          "path": "compats/hikka/register.py",
+          "sha256": "db9b03c3cd410f61ebff3ff892673eed01cb54b330ec56ac652b79faa723440e"
+        },
+        {
+          "path": "compats/hikka/inline.py",
+          "sha256": "9f5891a6c20dae8125b662089e390f0f80896ff288f24cd3fb26b5f0e808a6c2"
+        },
+        {
           "path": "compats/ataraxia/inline_bot.py",
           "sha256": "a9c89100e968caaf88d7986bd5c7cec24aa04b8e91f240111f1b1d2f2103008a"
         },
         {
           "path": "compats/ataraxia/tree.py",
           "sha256": "bc59eb22efa5744cca2091db88bde5d2dea7368b678bbde535dfccec76e9f7ec"
+        },
+        {
+          "path": "compats/mcub/loader.py",
+          "sha256": "ec6658734da34bc67de01d81a569eaca7f0acf9c5f4e4917a9d42c4238cda25a"
         }
       ]
     }
